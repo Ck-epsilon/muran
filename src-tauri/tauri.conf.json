@@ -39,7 +39,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIyOTgzMEJCM0E1ODdDQTMKUldTamZGZzZ1ekNZc2lKczZVdENuQSt0WVZMMDF4Yy9IZC8yWEJWT2NnUjFaUWV2ejBsTzdqUkMK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYyNzg5M0I0QzFBRjRDOEUKUldTT1RLL0J0Sk40WXFmNk9KcXFvVWdUU3Y2MVdlZjhsRnArSHlLQWphWDBHbmZ3b1pHU0Z4SW0K",
       "endpoints": [
         "https://github.com/Ck-epsilon/muran/releases/latest/download/latest.json"
       ],
