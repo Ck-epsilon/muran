@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    name: Build and publish Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install locked JavaScript dependencies
+        run: npm ci
+
+      - name: Verify tag and all package versions match
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json
+          $lock = Get-Content -Raw -LiteralPath package-lock.json | ConvertFrom-Json
+          $tauriConfig = Get-Content -Raw -LiteralPath src-tauri/tauri.conf.json | ConvertFrom-Json
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          $cargoPackage = $meta.packages | Where-Object { $_.name -eq "muran" } | Select-Object -First 1
+          $tag = $env:GITHUB_REF_NAME
+          $versions = @($pkg.version, $lock.version, $lock.packages.''.version, $tauriConfig.version, $cargoPackage.version)
+          if ($versions | Where-Object { $_ -ne $pkg.version }) { throw "A package manifest disagrees with package.json: $($versions -join ', ')" }
+          if ($tag -ne "v$($pkg.version)") { throw "Tag $tag does not match package version $($pkg.version)" }
+          Write-Output "Releasing $tag from the matching locked package manifests."
+
+      - name: Build frontend and type-check
+        run: npm run build
+
+      - name: Check Rust formatting and unit tests
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build NSIS, signatures and updater manifest
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 幕间 v__VERSION__
+          releaseBody: |
+            Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
+
+            - 1.0.1 及更早版本没有更新器，请先手动安装一次 1.0.2 或更新的正式版；之后才会收到应用内更新。
+            - 从 1.0.2 起，幕间会在后台检查并下载更新，用嵌入的 minisign 公钥验签；你点「重启更新」后才会退出并安装，完成后自动重新打开。
+            - 无需账号，也没有遥测。只有检查与下载更新会访问 GitHub。
+            - 安装包没有 Windows Authenticode 代码签名证书，Windows 可能显示未知发布者或 SmartScreen 提示；应用内 minisign 验签不能消除该提示。
+
+            完整操作、迁移、数据位置与更新边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md)。
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
+          updaterJsonPreferNsis: true
+
+      - name: Publish only after all release assets are uploaded
+        if: success()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $assets = gh release view $env:GITHUB_REF_NAME --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the draft release assets" }
+          if (-not ($assets -match '\.exe\.sig$')) { throw "The updater signature asset is missing" }
+          if (-not ($assets -match '^latest\.json$')) { throw "latest.json is missing" }
+          gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the verified draft failed" }

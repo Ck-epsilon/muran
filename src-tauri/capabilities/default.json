@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main and floating windows may receive state events.",
+  "windows": ["main", "floating"],
+  "permissions": ["core:default", "core:window:allow-start-dragging", "updater:default"]
+}
