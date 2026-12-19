@@ -50,6 +50,89 @@ pub struct Caption {
     pub end_ms: u64,
 }
 
+/// A local, time-anchored note. Titles, the caption and the artwork are kept
+/// as they were when the moment was saved so the card still has meaning after
+/// the library is moved or a subtitle is rebound.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Annotation {
+    pub id: String,
+    pub work_id: String,
+    pub track_id: String,
+    pub position_ms: f64,
+    pub work_title: String,
+    pub track_title: String,
+    pub artwork: Option<String>,
+    pub line: String,
+    pub note: String,
+    pub day: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JournalTrack {
+    pub work_id: String,
+    pub track_id: String,
+    pub work_title: String,
+    pub track_title: String,
+    /// The illustration shown while this track was heard, when there was one.
+    pub artwork: Option<String>,
+    pub listened_ms: u64,
+    pub position_ms: f64,
+}
+
+/// One local listening day. Durations count time the audio engine was actually
+/// playing, not wall-clock time since the app opened.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JournalDay {
+    pub date: String,
+    pub tracks: Vec<JournalTrack>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceSettings {
+    pub before_ms: u32,
+    pub after_ms: u32,
+    pub pause_ms: u32,
+    pub repeats: u32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferencesView {
+    pub glow_enabled: bool,
+    pub glow_intensity: f32,
+    pub sentence: SentenceSettings,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceLoopView {
+    pub active: bool,
+    pub cue_index: Option<usize>,
+    /// The pass currently playing, or the pass the short pause is leading to.
+    pub pass: u32,
+    pub repeats: u32,
+    pub waiting: bool,
+    pub waiting_ms: u64,
+}
+
+impl Default for SentenceLoopView {
+    fn default() -> Self {
+        Self {
+            active: false,
+            cue_index: None,
+            pass: 0,
+            repeats: 0,
+            waiting: false,
+            waiting_ms: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackView {
@@ -68,6 +151,8 @@ pub struct PlaybackView {
     pub error: Option<String>,
     pub storage_warning: Option<String>,
     pub floating: bool,
+    pub window_mode: String,
+    pub sentence_loop: SentenceLoopView,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,4 +160,7 @@ pub struct PlaybackView {
 pub struct Snapshot {
     pub playback: PlaybackView,
     pub library: Option<LibraryView>,
+    pub notes: Vec<Annotation>,
+    pub journal: Vec<JournalDay>,
+    pub preferences: PreferencesView,
 }

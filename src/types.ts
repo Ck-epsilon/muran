@@ -37,6 +37,17 @@ export type Caption = {
   endMs: number;
 };
 
+export type Tone = "original" | "tuned";
+
+export type SentenceLoop = {
+  active: boolean;
+  cueIndex: number | null;
+  pass: number;
+  repeats: number;
+  waiting: boolean;
+  waitingMs: number;
+};
+
 export type Playback = {
   phase: "empty" | "error" | "playing" | "paused";
   workId: string | null;
@@ -47,17 +58,69 @@ export type Playback = {
   durationMs: number;
   volume: number;
   muted: boolean;
-  tone: "tuned" | "original";
+  tone: Tone;
   breath: number;
   caption: Caption | null;
   error: string | null;
   storageWarning: string | null;
   floating: boolean;
+  windowMode: "main" | "floating" | "sill" | "tray";
+  sentenceLoop: SentenceLoop;
+};
+
+export type Annotation = {
+  id: string;
+  workId: string;
+  trackId: string;
+  positionMs: number;
+  workTitle: string;
+  trackTitle: string;
+  artwork: string | null;
+  line: string;
+  note: string;
+  day: string;
+  createdAtMs: number;
+};
+
+export type JournalTrack = {
+  workId: string;
+  trackId: string;
+  workTitle: string;
+  trackTitle: string;
+  artwork: string | null;
+  listenedMs: number;
+  positionMs: number;
+};
+
+export type JournalDay = {
+  date: string;
+  tracks: JournalTrack[];
+};
+
+export type Preferences = {
+  glowEnabled: boolean;
+  glowIntensity: number;
+  sentence: {
+    beforeMs: number;
+    afterMs: number;
+    pauseMs: number;
+    repeats: number;
+  };
 };
 
 export type Snapshot = {
   playback: Playback;
   library: Library | null;
+  notes: Annotation[];
+  journal: JournalDay[];
+  preferences: Preferences;
 };
 
-export type DrawerTab = "tracks" | "art" | "library" | "help";
+export type DrawerTab =
+  | "tracks"
+  | "art"
+  | "library"
+  | "notes"
+  | "journal"
+  | "preferences"
+  | "help";

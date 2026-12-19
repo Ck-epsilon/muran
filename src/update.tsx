@@ -14,7 +14,13 @@ export type UpdateStatus = {
 };
 
 const INITIAL: UpdateStatus = { phase: "idle", version: null, percent: null, visible: false, failure: null };
-const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+export const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
+
+/** Unhandled update work: still arriving, or downloaded and waiting for the
+ * person to choose when to restart. A dismissed banner does not clear this. */
+export function updateNeedsAttention(status: Pick<UpdateStatus, "phase">) {
+  return status.phase === "downloading" || status.phase === "ready";
+}
 
 export function useAppUpdater() {
   const [status, setStatusState] = useState<UpdateStatus>(INITIAL);
@@ -23,6 +29,7 @@ export function useAppUpdater() {
   const checkingRef = useRef(false);
   const installingRef = useRef(false);
   const mountedRef = useRef(true);
+  const lastCheckStartedRef = useRef(Date.now());
 
   const setStatus = useCallback((next: SetStateAction<UpdateStatus>) => {
     setStatusState((previous) => {
@@ -48,6 +55,7 @@ export function useAppUpdater() {
       return;
     }
 
+    lastCheckStartedRef.current = Date.now();
     checkingRef.current = true;
     setStatus((previous) => ({
       phase: "checking",
@@ -174,11 +182,25 @@ export function useAppUpdater() {
   useEffect(() => {
     mountedRef.current = true;
     const firstCheck = window.setTimeout(() => { void checkNow(false); }, 1_800);
-    const periodicCheck = window.setInterval(() => { void checkNow(false); }, CHECK_INTERVAL);
+    const periodicCheck = window.setInterval(() => { void checkNow(false); }, UPDATE_CHECK_INTERVAL);
+    // A sleeping laptop, minimized webview or throttled background timer can
+    // delay setInterval. Keep the six-hour cadence, but catch up when the
+    // window is next visible/focused if that cadence is already due.
+    const checkIfDue = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastCheckStartedRef.current < UPDATE_CHECK_INTERVAL) return;
+      void checkNow(false);
+    };
+    window.addEventListener("focus", checkIfDue);
+    window.addEventListener("online", checkIfDue);
+    document.addEventListener("visibilitychange", checkIfDue);
     return () => {
       mountedRef.current = false;
       window.clearTimeout(firstCheck);
       window.clearInterval(periodicCheck);
+      window.removeEventListener("focus", checkIfDue);
+      window.removeEventListener("online", checkIfDue);
+      document.removeEventListener("visibilitychange", checkIfDue);
       const pending = updateRef.current;
       updateRef.current = null;
       if (pending) void pending.close().catch(() => {});

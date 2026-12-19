@@ -1,7 +1,10 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { DrawerTab, Library, Playback, Track, Work } from "./types";
+import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, Work } from "./types";
 import { ChevronIcon, CloseIcon, FolderIcon, HeadphonesIcon, PictureIcon, RefreshIcon, titleGlyph } from "./ui";
+import JournalPanel from "./JournalPanel";
+import NotesPanel from "./NotesPanel";
+import PreferencesPanel from "./PreferencesPanel";
 
 function fileName(path: string) {
   return path.split(/[\\/]/).pop() ?? path;
@@ -16,13 +19,22 @@ function subtitleNote(track: Track) {
   }
 }
 
-export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
+export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, notes, journal, preferences, onSnapshot, onJumped, onSentence, onGlow, onTone, onPostcard, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
   initialTab: DrawerTab;
   library: Library;
   playback: Playback;
   currentWork: Work;
   currentTrack: Track;
   working: boolean;
+  notes: Annotation[];
+  journal: JournalDay[];
+  preferences: Preferences;
+  onSnapshot: (snapshot: Snapshot) => void;
+  onJumped: (snapshot: Snapshot) => void;
+  onSentence: (value: Preferences["sentence"]) => void;
+  onGlow: (enabled: boolean, intensity: number) => void;
+  onTone: (tone: Tone) => void;
+  onPostcard: (note: Annotation) => void;
   onClose: () => void;
   onSelectTrack: (id: string) => void;
   onSelectWork: (id: string) => void;
@@ -45,6 +57,9 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
     { id: "tracks", label: "曲目", count: currentWork.tracks.length },
     { id: "art", label: "插画", count: currentWork.artworks.length },
     { id: "library", label: "馆藏", count: library.works.length },
+    { id: "notes", label: "旁注", count: notes.length },
+    { id: "journal", label: "手账", count: journal.length },
+    { id: "preferences", label: "偏好" },
     { id: "help", label: "快捷键" },
   ];
 
@@ -57,6 +72,15 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
   } else if (tab === "library") {
     eyebrow = "离线收藏";
     heading = "全部作品";
+  } else if (tab === "notes") {
+    eyebrow = "留声旁注 · 只在本机";
+    heading = "旁注架";
+  } else if (tab === "journal") {
+    eyebrow = "聆听手账 · 没有排行，也不上传";
+    heading = "听过的，都算数";
+  } else if (tab === "preferences") {
+    eyebrow = "一句之间 · 随声呼吸 · 原声与调音";
+    heading = "聆听偏好";
   } else if (tab === "help") {
     eyebrow = "幕间";
     heading = "快捷键";
@@ -218,6 +242,36 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
             </div>
           )}
 
+          {tab === "notes" && (
+            <div role="tabpanel" id="drawer-panel-notes" aria-labelledby="drawer-tab-notes">
+              <NotesPanel
+                notes={notes}
+                playback={playback}
+                onChanged={onSnapshot}
+                onJumped={onJumped}
+                onPostcard={onPostcard}
+              />
+            </div>
+          )}
+
+          {tab === "journal" && (
+            <div role="tabpanel" id="drawer-panel-journal" aria-labelledby="drawer-tab-journal">
+              <JournalPanel journal={journal} notes={notes} onChanged={onSnapshot} />
+            </div>
+          )}
+
+          {tab === "preferences" && (
+            <div role="tabpanel" id="drawer-panel-preferences" aria-labelledby="drawer-tab-preferences">
+              <PreferencesPanel
+                preferences={preferences}
+                tone={playback.tone}
+                onSentence={onSentence}
+                onGlow={onGlow}
+                onTone={onTone}
+              />
+            </div>
+          )}
+
           {tab === "help" && (
             <div role="tabpanel" id="drawer-panel-help" aria-labelledby="drawer-tab-help" className="help-panel">
               <section>
@@ -237,7 +291,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                 <dl>
                   <div><dt><kbd>↑</kbd><kbd>↓</kbd></dt><dd>音量加 / 减 5%</dd></div>
                   <div><dt><kbd>M</kbd></dt><dd>静音 / 恢复</dd></div>
-                  <div><dt><kbd>E</kbd></dt><dd>原声 / 人声调音</dd></div>
+                  <div><dt><kbd>E</kbd></dt><dd>原声 ↔ 调音切换</dd></div>
                 </dl>
               </section>
               <section>
@@ -247,6 +301,8 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                   <div><dt><kbd>Shift</kbd> + <kbd>,</kbd> <kbd>.</kbd></dt><dd>微调 0.02 秒</dd></div>
                   <div><dt><kbd>Backspace</kbd></dt><dd>恢复字幕正好</dd></div>
                   <div><dt><kbd>V</kbd></dt><dd>为当前曲目选择字幕</dd></div>
+                  <div><dt><kbd>S</kbd></dt><dd>循环 / 取消循环当前这一句</dd></div>
+                  <div><dt><kbd>Shift</kbd> + <kbd>PageUp</kbd> <kbd>PageDown</kbd></dt><dd>上一句 / 下一句（不移到上一首 / 下一首）</dd></div>
                 </dl>
               </section>
               <section>
@@ -255,6 +311,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                   <div><dt><kbd>T</kbd></dt><dd>主窗口置顶 / 取消</dd></div>
                   <div><dt><kbd>B</kbd></dt><dd>进入悬浮字幕</dd></div>
                   <div><dt><kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>B</kbd></dt><dd>从悬浮字幕回到幕间</dd></div>
+                  <div><dt><kbd>右上角 ×</kbd></dt><dd>选择窗台、托盘、彻底关闭，或取消</dd></div>
                   <div><dt><kbd>F5</kbd></dt><dd>重新扫描当前文件夹</dd></div>
                   <div><dt><kbd>Esc</kbd></dt><dd>收起面板</dd></div>
                   <div><dt><kbd>L</kbd><kbd>C</kbd><kbd>O</kbd><kbd>H</kbd></dt><dd>曲目 / 插画 / 馆藏 / 快捷键</dd></div>

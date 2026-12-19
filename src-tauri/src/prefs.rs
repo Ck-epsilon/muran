@@ -1,12 +1,36 @@
+use crate::model::{Annotation, JournalDay};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+pub const MAX_NOTES: usize = 500;
+pub const MAX_NOTE_CHARS: usize = 800;
+pub const MAX_JOURNAL_TRACKS: usize = 1800;
+pub const MAX_JOURNAL_DAYS: usize = 730;
 
 fn default_volume() -> f32 {
     0.82
 }
 fn default_tone() -> String {
     "tuned".into()
+}
+fn default_glow_enabled() -> bool {
+    true
+}
+fn default_glow_intensity() -> f32 {
+    0.55
+}
+fn default_before_ms() -> u32 {
+    250
+}
+fn default_after_ms() -> u32 {
+    400
+}
+fn default_pause_ms() -> u32 {
+    800
+}
+fn default_repeats() -> u32 {
+    2
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +61,22 @@ pub struct Persisted {
     pub legacy_bindings: HashMap<String, String>,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    #[serde(default)]
+    pub notes: Vec<Annotation>,
+    #[serde(default)]
+    pub journal: Vec<JournalDay>,
+    #[serde(default = "default_glow_enabled")]
+    pub glow_enabled: bool,
+    #[serde(default = "default_glow_intensity")]
+    pub glow_intensity: f32,
+    #[serde(default = "default_before_ms")]
+    pub sentence_before_ms: u32,
+    #[serde(default = "default_after_ms")]
+    pub sentence_after_ms: u32,
+    #[serde(default = "default_pause_ms")]
+    pub sentence_pause_ms: u32,
+    #[serde(default = "default_repeats")]
+    pub sentence_repeats: u32,
 }
 
 impl Default for Persisted {
@@ -58,6 +98,14 @@ impl Default for Persisted {
             legacy_bindings: HashMap::new(),
             width: None,
             height: None,
+            notes: Vec::new(),
+            journal: Vec::new(),
+            glow_enabled: default_glow_enabled(),
+            glow_intensity: default_glow_intensity(),
+            sentence_before_ms: default_before_ms(),
+            sentence_after_ms: default_after_ms(),
+            sentence_pause_ms: default_pause_ms(),
+            sentence_repeats: default_repeats(),
         }
     }
 }
@@ -76,8 +124,8 @@ impl Persisted {
                 format!("读取设置失败：{error}")
             }
         })?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err("原设置文件超过 2 MB，不像是幕间写出的内容".into());
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err("原设置文件超过 8 MB，不像是幕间写出的内容".into());
         }
         let mut p: Persisted = serde_json::from_slice(&bytes)
             .map_err(|_| "原设置文件内容不完整或已损坏".to_string())?;
@@ -85,8 +133,55 @@ impl Persisted {
             p.volume = default_volume();
         }
         p.volume = p.volume.clamp(0.0, 1.0);
-        if p.tone != "original" {
-            p.tone = "tuned".into();
+        // Only two choices are exposed: bypass or tuning. Earlier builds used
+        // "asmr" internally for the same tuning chain, so accept that spelling
+        // as a migration alias and never surface it in preferences or UI.
+        p.tone = if p.tone == "original" {
+            "original".into()
+        } else {
+            "tuned".into()
+        };
+        if !p.glow_intensity.is_finite() {
+            p.glow_intensity = default_glow_intensity();
+        }
+        p.glow_intensity = p.glow_intensity.clamp(0.0, 1.0);
+        p.sentence_before_ms = p.sentence_before_ms.min(2_000);
+        p.sentence_after_ms = p.sentence_after_ms.min(3_000);
+        p.sentence_pause_ms = p.sentence_pause_ms.min(5_000);
+        p.sentence_repeats = p.sentence_repeats.clamp(1, 20);
+        p.notes.retain(|note| !note.id.is_empty());
+        if p.notes.len() > MAX_NOTES {
+            let remove = p.notes.len() - MAX_NOTES;
+            p.notes.drain(..remove);
+        }
+        for note in &mut p.notes {
+            trim_chars(&mut note.work_title, 100);
+            trim_chars(&mut note.track_title, 100);
+            trim_chars(&mut note.line, 240);
+            trim_chars(&mut note.note, MAX_NOTE_CHARS);
+            if !note.position_ms.is_finite() || note.position_ms < 0.0 {
+                note.position_ms = 0.0;
+            }
+        }
+        for day in &mut p.journal {
+            for track in &mut day.tracks {
+                trim_chars(&mut track.work_title, 100);
+                trim_chars(&mut track.track_title, 100);
+                if !track.position_ms.is_finite() || track.position_ms < 0.0 {
+                    track.position_ms = 0.0;
+                }
+            }
+        }
+        p.journal
+            .retain(|day| !day.date.is_empty() && !day.tracks.is_empty());
+        if p.journal.len() > MAX_JOURNAL_DAYS {
+            let remove = p.journal.len() - MAX_JOURNAL_DAYS;
+            p.journal.drain(..remove);
+        }
+        let mut entries: usize = p.journal.iter().map(|day| day.tracks.len()).sum();
+        while entries > MAX_JOURNAL_TRACKS && !p.journal.is_empty() {
+            let removed = p.journal.remove(0);
+            entries -= removed.tracks.len();
         }
         p.position_ms = if p.position_ms.is_finite() {
             p.position_ms.max(0.0)
@@ -122,6 +217,12 @@ impl Persisted {
             return Err(format!("无法保存设置：{error}"));
         }
         Ok(())
+    }
+}
+
+pub fn trim_chars(value: &mut String, maximum: usize) {
+    if value.chars().count() > maximum {
+        *value = value.chars().take(maximum).collect();
     }
 }
 
@@ -262,6 +363,103 @@ mod tests {
         let kept = quarantine_unreadable(&path).unwrap();
         assert_eq!(std::fs::read(&kept).unwrap(), b"{ incomplete");
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_states_default_new_fields_and_migrate_tone_aliases_to_two_choices() {
+        let dir = std::env::temp_dir().join(format!("muran-prefs-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        // A pre-1.1 state has none of the new fields. Its historical "asmr"
+        // value is an alias for the audible tuning choice, never a third item.
+        std::fs::write(&path, br#"{"volume":0.4,"tone":"asmr"}"#).unwrap();
+        let old = Persisted::read_checked(&path).unwrap();
+        assert_eq!(old.tone, "tuned");
+        assert_eq!(old.volume, 0.4);
+        assert!(old.glow_enabled);
+        assert_eq!(old.glow_intensity, 0.55);
+        assert_eq!(old.sentence_before_ms, 250);
+        assert_eq!(old.sentence_after_ms, 400);
+        assert_eq!(old.sentence_pause_ms, 800);
+        assert_eq!(old.sentence_repeats, 2);
+
+        let defaults = Persisted::default();
+        assert_eq!(defaults.tone, "tuned");
+        assert!(defaults.glow_enabled);
+        assert_eq!(defaults.glow_intensity, 0.55);
+        assert_eq!(defaults.sentence_before_ms, 250);
+        assert_eq!(defaults.sentence_after_ms, 400);
+        assert_eq!(defaults.sentence_pause_ms, 800);
+        assert_eq!(defaults.sentence_repeats, 2);
+
+        for (stored, expected) in [
+            ("original", "original"),
+            ("tuned", "tuned"),
+            ("asmr", "tuned"),
+            ("ASMR", "tuned"),
+            ("", "tuned"),
+        ] {
+            std::fs::write(&path, format!(r#"{{"tone":{stored:?}}}"#)).unwrap();
+            assert_eq!(
+                Persisted::read_checked(&path).unwrap().tone,
+                expected,
+                "stored spelling {stored:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_preference_fields_clamp_round_trip_and_keep_valid_values() {
+        let dir = std::env::temp_dir().join(format!("muran-prefs-moments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        let mut prefs = Persisted::default();
+        prefs.glow_enabled = false;
+        prefs.glow_intensity = 0.8;
+        prefs.sentence_before_ms = 400;
+        prefs.sentence_after_ms = 600;
+        prefs.sentence_pause_ms = 900;
+        prefs.sentence_repeats = 3;
+        prefs.write(&dir).unwrap();
+        let restored = Persisted::read(&path).unwrap();
+        assert!(!restored.glow_enabled);
+        assert_eq!(restored.glow_intensity, 0.8);
+        assert_eq!(restored.sentence_before_ms, 400);
+        assert_eq!(restored.sentence_after_ms, 600);
+        assert_eq!(restored.sentence_pause_ms, 900);
+        assert_eq!(restored.sentence_repeats, 3);
+
+        // Files written by another build or edited by hand still produce only
+        // safe settings; the frontend receives values within its control range.
+        std::fs::write(
+            &path,
+            br#"{"volume":2.5,"tone":"unknown","glowIntensity":9.0,"sentenceBeforeMs":9999,"sentenceAfterMs":9999,"sentencePauseMs":9999,"sentenceRepeats":0}"#,
+        )
+        .unwrap();
+        let high = Persisted::read_checked(&path).unwrap();
+        assert_eq!(high.volume, 1.0);
+        assert_eq!(high.tone, "tuned");
+        assert_eq!(high.glow_intensity, 1.0);
+        assert_eq!(high.sentence_before_ms, 2_000);
+        assert_eq!(high.sentence_after_ms, 3_000);
+        assert_eq!(high.sentence_pause_ms, 5_000);
+        assert_eq!(high.sentence_repeats, 1);
+
+        std::fs::write(
+            &path,
+            br#"{"volume":-1.0,"glowIntensity":-0.2,"sentenceRepeats":99}"#,
+        )
+        .unwrap();
+        let low = Persisted::read_checked(&path).unwrap();
+        assert_eq!(low.volume, 0.0);
+        assert_eq!(low.glow_intensity, 0.0);
+        assert_eq!(low.sentence_repeats, 20);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

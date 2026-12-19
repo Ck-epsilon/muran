@@ -1,11 +1,15 @@
-use crate::audio::{AudioEngine, AudioParams};
+use crate::audio::{AudioEngine, AudioParams, PROFILE_ASMR, PROFILE_ORIGINAL};
 use crate::library;
-use crate::model::{Caption, LibraryView, PlaybackView, Snapshot, TrackView, WorkView};
+use crate::model::{
+    Annotation, Caption, LibraryView, PlaybackView, PreferencesView, SentenceLoopView,
+    SentenceSettings, Snapshot, TrackView, WorkView,
+};
+use crate::moments;
 use crate::prefs::{self, Persisted};
 use crate::subtitles;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -31,14 +35,73 @@ struct Data {
     position_ms: f64,
     duration_ms: f64,
     error: Option<String>,
-    floating: bool,
+    window_mode: WindowMode,
     breath_rest: f32,
     last_save: Instant,
+    /// When the playback loop last accounted for listening time. A sleeping
+    /// computer must not turn its suspended hours into listening time.
+    last_listen_tick: Option<Instant>,
+    sentence_loop: Option<LoopState>,
     storage_warning: Option<String>,
     storage_blocked: bool,
     /// Monotonic token for folder changes. A scan started before a newer
     /// folder choice must never commit over that newer choice.
     root_epoch: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowMode {
+    Main,
+    Floating,
+    Sill,
+    Tray,
+}
+
+impl WindowMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "main" => Some(Self::Main),
+            "floating" => Some(Self::Floating),
+            "sill" => Some(Self::Sill),
+            "tray" => Some(Self::Tray),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Floating => "floating",
+            Self::Sill => "sill",
+            Self::Tray => "tray",
+        }
+    }
+}
+
+/// Live session state for "一句之间". Only one pass is scheduled at a time;
+/// the subtitle itself is read freshly from the track on every tick, so
+/// nudging its offset moves both boundaries of an already active loop.
+struct LoopState {
+    cue_index: usize,
+    pass: u32,
+    waiting_until: Option<Instant>,
+}
+
+static NOTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn tone_name(profile: u8) -> &'static str {
+    if profile == PROFILE_ORIGINAL {
+        "original"
+    } else {
+        "tuned"
+    }
+}
+
+fn tone_profile(tone: &str) -> u8 {
+    if tone == "original" {
+        PROFILE_ORIGINAL
+    } else {
+        PROFILE_ASMR
+    }
 }
 
 fn current_track(data: &Data) -> Option<&TrackView> {
@@ -49,12 +112,39 @@ fn current_track(data: &Data) -> Option<&TrackView> {
 
 fn caption_for(data: &Data) -> Option<Caption> {
     let track = current_track(data)?;
+    if let Some(state) = data.sentence_loop.as_ref() {
+        if let Some(cue) = track.cues.get(state.cue_index) {
+            return Some(Caption {
+                lines: cue.lines.clone(),
+                start_ms: cue.start.max(0.0) as u64,
+                end_ms: cue.end.max(cue.start + 1.0) as u64,
+            });
+        }
+    }
     let cue = subtitles::active_cue(&track.cues, data.position_ms, track.offset_ms)?;
     Some(Caption {
         lines: cue.lines,
         start_ms: cue.start.max(0.0) as u64,
         end_ms: cue.end.max(cue.start + 1.0) as u64,
     })
+}
+
+fn sentence_loop_view(data: &Data) -> SentenceLoopView {
+    let Some(state) = data.sentence_loop.as_ref() else {
+        return SentenceLoopView::default();
+    };
+    let now = Instant::now();
+    SentenceLoopView {
+        active: true,
+        cue_index: Some(state.cue_index),
+        pass: state.pass,
+        repeats: data.prefs.sentence_repeats,
+        waiting: state.waiting_until.is_some(),
+        waiting_ms: state
+            .waiting_until
+            .map(|until| until.saturating_duration_since(now).as_millis() as u64)
+            .unwrap_or(0),
+    }
 }
 
 fn playback_view(data: &Data, params: &AudioParams) -> PlaybackView {
@@ -79,12 +169,8 @@ fn playback_view(data: &Data, params: &AudioParams) -> PlaybackView {
         duration_ms: data.duration_ms.max(0.0).round() as u64,
         volume: params.volume(),
         muted: params.muted(),
-        tone: if params.tuned() {
-            "tuned".into()
-        } else {
-            "original".into()
-        },
-        breath: if data.playing {
+        tone: tone_name(params.profile()).into(),
+        breath: if data.playing && !sentence_loop_view(data).waiting {
             params.breath()
         } else {
             data.breath_rest
@@ -96,8 +182,65 @@ fn playback_view(data: &Data, params: &AudioParams) -> PlaybackView {
         },
         error: data.error.clone(),
         storage_warning: data.storage_warning.clone(),
-        floating: data.floating,
+        floating: data.window_mode == WindowMode::Floating,
+        window_mode: data.window_mode.as_str().into(),
+        sentence_loop: sentence_loop_view(data),
     }
+}
+
+fn preferences_view(prefs: &Persisted) -> PreferencesView {
+    PreferencesView {
+        glow_enabled: prefs.glow_enabled,
+        glow_intensity: prefs.glow_intensity,
+        sentence: SentenceSettings {
+            before_ms: prefs.sentence_before_ms,
+            after_ms: prefs.sentence_after_ms,
+            pause_ms: prefs.sentence_pause_ms,
+            repeats: prefs.sentence_repeats,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SentenceWindow {
+    start_ms: f64,
+    end_ms: f64,
+}
+
+/// Both edges are recalculated from the track's subtitle and current offset.
+/// The forward buffer is capped slightly before the file's end so the loop
+/// scheduler always sees its boundary before the decoder reports exhaustion.
+fn sentence_window(
+    track: &TrackView,
+    cue_index: usize,
+    prefs: &Persisted,
+    duration_ms: f64,
+) -> Option<SentenceWindow> {
+    let cue = track.cues.get(cue_index)?;
+    let offset = if track.offset_ms.is_finite() {
+        track.offset_ms
+    } else {
+        0.0
+    };
+    let duration = duration_ms.max(0.0);
+    let maximum_start = (duration - 1_200.0).max(0.0);
+    let start = (cue.start + offset - prefs.sentence_before_ms as f64).clamp(0.0, maximum_start);
+    let safe_end = (duration - 180.0).max(start + 1.0);
+    let raw_end = cue.end + offset + prefs.sentence_after_ms as f64;
+    let end = raw_end.clamp(start + 1.0, safe_end.max(start + 1.0));
+    Some(SentenceWindow {
+        start_ms: start,
+        end_ms: end,
+    })
+}
+
+fn rescanned_loop_is_valid(
+    state: Option<&LoopState>,
+    track: &TrackView,
+    prefs: &Persisted,
+    duration_ms: f64,
+) -> bool {
+    state.is_none_or(|state| sentence_window(track, state.cue_index, prefs, duration_ms).is_some())
 }
 
 impl Runtime {
@@ -150,7 +293,8 @@ impl Runtime {
                 prefs.root = Some(explicit);
             }
         }
-        let engine = AudioEngine::new(prefs.volume, prefs.muted, prefs.tone == "tuned");
+        let engine = AudioEngine::new(prefs.volume, prefs.muted, false);
+        engine.params().set_profile(tone_profile(&prefs.tone));
         let data = Data {
             directory: directory.clone(),
             prefs,
@@ -161,9 +305,11 @@ impl Runtime {
             position_ms: 0.0,
             duration_ms: 0.0,
             error: None,
-            floating: false,
+            window_mode: WindowMode::Main,
             breath_rest: 0.0,
             last_save: Instant::now(),
+            last_listen_tick: Some(Instant::now()),
+            sentence_loop: None,
             storage_warning,
             storage_blocked,
             root_epoch: 0,
@@ -224,7 +370,92 @@ impl Runtime {
         self.inner
             .engine
             .params()
-            .set_tuned(data.prefs.tone == "tuned");
+            .set_profile(tone_profile(&data.prefs.tone));
+    }
+
+    /// Convert wall-clock intervals into listening time only while the engine
+    /// is actually advancing. Paused, buffering-like loop rests and error
+    /// states contribute nothing. The upper bound prevents a suspended
+    /// computer from crediting hours in a single tick.
+    fn flush_listening(&self, data: &mut Data) {
+        let now = Instant::now();
+        let last = data.last_listen_tick.replace(now);
+        let Some(last) = last else {
+            return;
+        };
+        if !data.playing || !self.inner.engine.is_playing() || data.works.is_empty() {
+            return;
+        }
+        let elapsed = now.saturating_duration_since(last);
+        let milliseconds = (elapsed.as_secs_f64() * 1000.0).round().clamp(0.0, 500.0) as u64;
+        if milliseconds == 0 {
+            return;
+        }
+        let position = self.inner.engine.position_ms().max(0.0);
+        let position = if position.is_finite() {
+            position.min(data.duration_ms.max(0.0))
+        } else {
+            data.position_ms.max(0.0)
+        };
+        let Some(work) = data.works.get(data.work_index) else {
+            return;
+        };
+        let Some(track) = work.tracks.get(data.track_index) else {
+            return;
+        };
+        let day = moments::current_local_day();
+        moments::record_listening(&mut data.prefs, work, track, &day, milliseconds, position);
+    }
+
+    fn mark_played(data: &mut Data) {
+        let Some(track) = current_track(data) else {
+            return;
+        };
+        let id = track.id.clone();
+        data.prefs.played.insert(id);
+        if let Some(track) = data
+            .works
+            .get_mut(data.work_index)
+            .and_then(|work| work.tracks.get_mut(data.track_index))
+        {
+            track.played = true;
+        }
+    }
+
+    /// Recompute the current sentence from fresh cue/offset values and start
+    /// that pass again. Used both for an offset change and for a changed
+    /// pre/post buffer while a loop is already running.
+    fn reanchor_sentence_loop(&self, data: &mut Data) {
+        let Some(state) = data.sentence_loop.take() else {
+            return;
+        };
+        let Some(window) = current_track(data).and_then(|track| {
+            sentence_window(track, state.cue_index, &data.prefs, data.duration_ms)
+        }) else {
+            return;
+        };
+        if let Err(message) = self.inner.engine.seek(window.start_ms) {
+            let _ = self.inner.engine.pause();
+            data.playing = false;
+            data.error = Some(message);
+            return;
+        }
+        data.position_ms = window.start_ms;
+        data.sentence_loop = Some(LoopState {
+            cue_index: state.cue_index,
+            pass: state.pass,
+            waiting_until: None,
+        });
+        if data.playing {
+            match self.inner.engine.play() {
+                Ok(()) => data.last_listen_tick = Some(Instant::now()),
+                Err(message) => {
+                    data.playing = false;
+                    data.error = Some(message);
+                    data.sentence_loop = None;
+                }
+            }
+        }
     }
 
     fn open_root(
@@ -236,6 +467,7 @@ impl Runtime {
         let display_root = library::display_path(&new_root);
         let (mut scan_prefs, binding_cache, epoch, old_ids) = {
             let mut data = self.lock();
+            self.flush_listening(&mut data);
             data.root_epoch = data.root_epoch.wrapping_add(1);
             let epoch = data.root_epoch;
             let ids = restore.or_else(|| {
@@ -291,7 +523,7 @@ impl Runtime {
                     let (wi, ti) = matched_track.unwrap_or((matched_work.unwrap_or(0), 0));
                     data.work_index = wi;
                     data.track_index = ti;
-                    data.floating = false;
+                    data.window_mode = WindowMode::Main;
                     // A position belongs to the track it was recorded for. Never
                     // apply it to an unrelated first track after changing folders.
                     let start = if matched_track.is_some() {
@@ -348,9 +580,12 @@ impl Runtime {
             return;
         };
         let work_id = data.works[work_index].id.clone();
+        self.flush_listening(data);
         data.work_index = work_index;
         data.track_index = track_index;
+        data.sentence_loop = None;
         data.playing = false;
+        data.last_listen_tick = Some(Instant::now());
         data.position_ms = 0.0;
         data.duration_ms = 0.0;
         data.breath_rest = 0.0;
@@ -380,6 +615,7 @@ impl Runtime {
                     match self.inner.engine.play() {
                         Ok(()) => {
                             data.playing = true;
+                            data.last_listen_tick = Some(Instant::now());
                             data.prefs.played.insert(track.id.clone());
                             if let Some(t) = data
                                 .works
@@ -415,6 +651,9 @@ impl Runtime {
                     works: data.works.clone(),
                 })
             },
+            notes: data.prefs.notes.clone(),
+            journal: data.prefs.journal.clone(),
+            preferences: preferences_view(&data.prefs),
         }
     }
 
@@ -440,7 +679,8 @@ impl Runtime {
 
     pub fn rescan(&self) -> Result<Snapshot, String> {
         let (root, mut scan_prefs, binding_cache, epoch) = {
-            let data = self.lock();
+            let mut data = self.lock();
+            self.flush_listening(&mut data);
             let Some(root) = data.prefs.root.clone().map(PathBuf::from) else {
                 return Ok(self.snapshot_from(&data));
             };
@@ -514,6 +754,7 @@ impl Runtime {
                             })
                             .unwrap_or(0);
                         if had_error {
+                            data.sentence_loop = None;
                             // F5 after fixing a missing or damaged file is a recovery action:
                             // reopen the same selection and try again instead of merely hiding the error.
                             let (wi, ti) = (data.work_index, data.track_index);
@@ -531,8 +772,39 @@ impl Runtime {
                         {
                             data.prefs.track_id = Some(track.id.clone());
                         }
-                        data.playing = was_playing && self.inner.engine.is_playing();
+                        // A rescan refreshes metadata in place. If the engine
+                        // still owns this track, preserve a live sentence loop
+                        // and a scheduled rest instead of turning either into
+                        // an ordinary pause.
+                        data.playing = was_playing;
+                        let loop_is_valid = data.sentence_loop.is_none()
+                            || current_work_tracks(&data.works, data.work_index)
+                                .get(data.track_index)
+                                .is_some_and(|track| {
+                                    rescanned_loop_is_valid(
+                                        data.sentence_loop.as_ref(),
+                                        track,
+                                        &data.prefs,
+                                        data.duration_ms,
+                                    )
+                                });
+                        if !loop_is_valid {
+                            // This subtitle disappeared or its cue list changed
+                            // during the scan. End the stale loop, and revive
+                            // ordinary playback if it was resting in the engine.
+                            data.sentence_loop = None;
+                            if was_playing
+                                && !self.inner.engine.is_playing()
+                                && !self.inner.engine.ended()
+                            {
+                                if let Err(message) = self.inner.engine.play() {
+                                    data.playing = false;
+                                    data.error = Some(message);
+                                }
+                            }
+                        }
                     } else {
+                        data.sentence_loop = None;
                         data.error = None;
                         let (wi, ti) = (0, 0);
                         self.load_track_locked(&mut data, wi, ti, true, 0.0);
@@ -606,12 +878,33 @@ impl Runtime {
             self.load_track_locked(data, data.work_index, data.track_index, true, 0.0);
         } else if data.playing {
             data.position_ms = self.inner.engine.position_ms();
+            let breath_before_pause = self.inner.engine.params().breath();
+            self.flush_listening(data);
             self.inner.engine.pause();
+            if breath_before_pause.is_finite() {
+                data.breath_rest = breath_before_pause.clamp(0.0, 1.0);
+            }
             data.playing = false;
         } else {
+            let resting = data
+                .sentence_loop
+                .as_ref()
+                .and_then(|state| state.waiting_until)
+                .map(|until| until > Instant::now())
+                .unwrap_or(false);
+            if resting {
+                // The UI still calls this "playing" (the person did not
+                // pause); only the scheduled short rest keeps the engine
+                // silent until its deadline.
+                data.playing = true;
+                data.last_listen_tick = Some(Instant::now());
+                self.save(data);
+                return Ok(());
+            }
             match self.inner.engine.play() {
                 Ok(()) => {
                     data.playing = true;
+                    data.last_listen_tick = Some(Instant::now());
                     if let Some(track) = current_track(data) {
                         let id = track.id.clone();
                         data.prefs.played.insert(id);
@@ -647,6 +940,8 @@ impl Runtime {
         if data.duration_ms <= 0.0 {
             return Ok(());
         }
+        self.flush_listening(&mut data);
+        data.sentence_loop = None;
         let target = position_ms.clamp(0.0, (data.duration_ms - 60.0).max(0.0));
         if let Err(message) = self.inner.engine.seek(target) {
             let _ = self.inner.engine.pause();
@@ -682,12 +977,14 @@ impl Runtime {
     }
 
     pub fn set_tone(&self, tone: &str) -> Result<(), String> {
-        if tone != "tuned" && tone != "original" {
-            return Err("没有这个声音风格".into());
-        }
+        let tone = match tone {
+            "original" => "original",
+            "tuned" | "asmr" => "tuned",
+            _ => return Err("没有这个声音风格".into()),
+        };
         let mut data = self.lock();
         data.prefs.tone = tone.into();
-        self.inner.engine.params().set_tuned(tone == "tuned");
+        self.inner.engine.params().set_profile(tone_profile(tone));
         self.save(&mut data);
         Ok(())
     }
@@ -730,6 +1027,9 @@ impl Runtime {
                     works: data.works.clone(),
                 })
             },
+            notes: data.prefs.notes.clone(),
+            journal: data.prefs.journal.clone(),
+            preferences: preferences_view(&data.prefs),
         }
     }
 
@@ -754,6 +1054,7 @@ impl Runtime {
         } else {
             data.prefs.offsets.insert(id, value);
         }
+        self.reanchor_sentence_loop(&mut data);
         self.save(&mut data);
         Ok(())
     }
@@ -767,6 +1068,7 @@ impl Runtime {
             if let Some(track) = data.works.get_mut(wi).and_then(|w| w.tracks.get_mut(ti)) {
                 track.offset_ms = 0.0;
             }
+            self.reanchor_sentence_loop(&mut data);
             self.save(&mut data);
         }
         Ok(())
@@ -872,8 +1174,434 @@ impl Runtime {
         Ok(Some(original_name))
     }
 
-    pub fn set_floating_flag(&self, value: bool) {
-        self.lock().floating = value;
+    pub fn set_sentence_settings(
+        &self,
+        before_ms: u32,
+        after_ms: u32,
+        pause_ms: u32,
+        repeats: u32,
+    ) -> Snapshot {
+        let mut data = self.lock();
+        let previous_before = data.prefs.sentence_before_ms;
+        let previous_after = data.prefs.sentence_after_ms;
+        let previous_pause = data.prefs.sentence_pause_ms;
+        data.prefs.sentence_before_ms = before_ms.min(2_000);
+        data.prefs.sentence_after_ms = after_ms.min(3_000);
+        data.prefs.sentence_pause_ms = pause_ms.min(5_000);
+        data.prefs.sentence_repeats = repeats.clamp(1, 20);
+        if data.prefs.sentence_before_ms != previous_before
+            || data.prefs.sentence_after_ms != previous_after
+        {
+            self.reanchor_sentence_loop(&mut data);
+        } else if data.prefs.sentence_pause_ms != previous_pause {
+            let pause = Duration::from_millis(data.prefs.sentence_pause_ms as u64);
+            if let Some(state) = data.sentence_loop.as_mut() {
+                if state.waiting_until.is_some() {
+                    state.waiting_until = Some(Instant::now() + pause);
+                }
+            }
+        }
+        self.save(&mut data);
+        self.snapshot_from(&data)
+    }
+
+    pub fn set_glow(&self, enabled: bool, intensity: f32) -> Result<Snapshot, String> {
+        if !intensity.is_finite() {
+            return Err("微光浓淡需要一个有效的数值".into());
+        }
+        let mut data = self.lock();
+        data.prefs.glow_enabled = enabled;
+        data.prefs.glow_intensity = intensity.clamp(0.0, 1.0);
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn add_note(&self, text: &str) -> Result<Snapshot, String> {
+        if text.chars().count() > prefs::MAX_NOTE_CHARS {
+            return Err(format!(
+                "旁注最多 {} 个字，当前内容没有保存。",
+                prefs::MAX_NOTE_CHARS
+            ));
+        }
+        let mut data = self.lock();
+        if data.works.is_empty() {
+            return Err("先开始聆听，再把此刻夹进旁注。".into());
+        }
+        let Some(work) = data.works.get(data.work_index) else {
+            return Err("这首曲目已经不在馆藏里".into());
+        };
+        let Some(track) = work.tracks.get(data.track_index) else {
+            return Err("这首曲目已经不在馆藏里".into());
+        };
+        let position = if data.playing {
+            self.inner.engine.position_ms()
+        } else {
+            data.position_ms
+        };
+        let position = if position.is_finite() {
+            position.clamp(0.0, data.duration_ms.max(0.0))
+        } else {
+            0.0
+        };
+        let now = moments::unix_ms();
+        let sequence = NOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut line = caption_for(&data)
+            .map(|caption| caption.lines.join("\n"))
+            .unwrap_or_default();
+        let mut work_title = work.title.clone();
+        let mut track_title = track.title.clone();
+        prefs::trim_chars(&mut line, 240);
+        prefs::trim_chars(&mut work_title, 100);
+        prefs::trim_chars(&mut track_title, 100);
+        let note = Annotation {
+            id: format!("n{now}-{sequence}"),
+            work_id: work.id.clone(),
+            track_id: track.id.clone(),
+            position_ms: position.round(),
+            work_title,
+            track_title,
+            artwork: work.selected_art.clone(),
+            line,
+            note: text.trim().to_string(),
+            day: moments::current_local_day(),
+            created_at_ms: now,
+        };
+        data.prefs.notes.push(note);
+        if data.prefs.notes.len() > prefs::MAX_NOTES {
+            let remove = data.prefs.notes.len() - prefs::MAX_NOTES;
+            data.prefs.notes.drain(..remove);
+        }
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn update_note(&self, id: &str, text: &str) -> Result<Snapshot, String> {
+        if text.chars().count() > prefs::MAX_NOTE_CHARS {
+            return Err(format!(
+                "旁注最多 {} 个字，当前修改没有保存。",
+                prefs::MAX_NOTE_CHARS
+            ));
+        }
+        let mut data = self.lock();
+        let Some(note) = data.prefs.notes.iter_mut().find(|note| note.id == id) else {
+            return Err("这则旁注已经不在了".into());
+        };
+        note.note = text.trim().to_string();
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn delete_note(&self, id: &str) -> Result<Snapshot, String> {
+        let mut data = self.lock();
+        let before = data.prefs.notes.len();
+        data.prefs.notes.retain(|note| note.id != id);
+        if data.prefs.notes.len() == before {
+            return Err("这则旁注已经不在了".into());
+        }
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn jump_to_note(&self, id: &str) -> Result<Snapshot, String> {
+        let mut data = self.lock();
+        let Some(note) = data.prefs.notes.iter().find(|note| note.id == id).cloned() else {
+            return Err("这则旁注已经不在了".into());
+        };
+        let Some(work_index) = data.works.iter().position(|work| work.id == note.work_id) else {
+            return Err("这则旁注对应的作品已经不在当前馆藏里。原音频和旁注都没有改变。".into());
+        };
+        let Some(track_index) = data.works[work_index]
+            .tracks
+            .iter()
+            .position(|track| track.id == note.track_id)
+        else {
+            return Err("这则旁注对应的曲目已经不在当前作品里。原音频和旁注都没有改变。".into());
+        };
+        self.load_track_locked(&mut data, work_index, track_index, true, note.position_ms);
+        if let Some(message) = data.error.clone() {
+            return Err(message);
+        }
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn delete_journal_day(&self, date: &str) -> Result<Snapshot, String> {
+        let mut data = self.lock();
+        let before = data.prefs.journal.len();
+        data.prefs.journal.retain(|day| day.date != date);
+        if data.prefs.journal.len() == before {
+            return Err("这一天的聆听记录已经不在".into());
+        }
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn clear_journal(&self) -> Result<Snapshot, String> {
+        let mut data = self.lock();
+        data.prefs.journal.clear();
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn set_window_mode(&self, mode: &str) -> Result<(), String> {
+        let mode = WindowMode::parse(mode).ok_or_else(|| "没有这个窗口状态".to_string())?;
+        self.lock().window_mode = mode;
+        Ok(())
+    }
+
+    pub fn toggle_sentence_loop(&self) -> Result<(), String> {
+        let mut data = self.lock();
+        if data.works.is_empty() || data.error.is_some() {
+            return Err("先让这一刻的声音准备好，再设为循环。".into());
+        }
+        if let Some(state) = data.sentence_loop.take() {
+            if state.waiting_until.is_some() && data.playing {
+                match self.inner.engine.play() {
+                    Ok(()) => data.last_listen_tick = Some(Instant::now()),
+                    Err(message) => {
+                        data.playing = false;
+                        data.error = Some(message);
+                    }
+                }
+            }
+            self.save(&mut data);
+            return Ok(());
+        }
+        let track = current_track(&data).cloned().ok_or("还没有选中的曲目")?;
+        let at = data.position_ms - track.offset_ms;
+        let Some(index) = track
+            .cues
+            .iter()
+            .position(|cue| at >= cue.start && (at < cue.end || cue.open_ended))
+        else {
+            return Err("这一刻没有字幕。等一句出现，再点它设为循环。".into());
+        };
+        let Some(window) = sentence_window(&track, index, &data.prefs, data.duration_ms) else {
+            return Err("这句字幕暂时没有可播放的时间".into());
+        };
+        if let Err(message) = self.inner.engine.seek(window.start_ms) {
+            let _ = self.inner.engine.pause();
+            data.playing = false;
+            data.error = Some(message);
+            self.save(&mut data);
+            return Err("没能回到这一句的起点，循环没有开启。".into());
+        }
+        data.position_ms = window.start_ms;
+        data.sentence_loop = Some(LoopState {
+            cue_index: index,
+            pass: 1,
+            waiting_until: None,
+        });
+        if !data.playing {
+            match self.inner.engine.play() {
+                Ok(()) => {
+                    data.playing = true;
+                    Self::mark_played(&mut data);
+                }
+                Err(message) => {
+                    data.playing = false;
+                    data.error = Some(message);
+                    data.sentence_loop = None;
+                    self.save(&mut data);
+                    return Err("声音没能开始，循环没有开启。".into());
+                }
+            }
+        }
+        data.last_listen_tick = Some(Instant::now());
+        self.save(&mut data);
+        Ok(())
+    }
+
+    /// Seek to a neighbouring subtitle while leaving the choice to loop or not
+    /// to the existing state. In a loop the new sentence begins at pass one.
+    pub fn sentence_step(&self, delta: i32) -> Result<(), String> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let mut data = self.lock();
+        if data.works.is_empty() || data.error.is_some() {
+            return Ok(());
+        }
+        let track = current_track(&data).cloned().ok_or("还没有选中的曲目")?;
+        if track.cues.is_empty() {
+            return Ok(());
+        }
+        let active = data
+            .sentence_loop
+            .as_ref()
+            .map(|state| state.cue_index)
+            .or_else(|| {
+                let at = data.position_ms - track.offset_ms;
+                track
+                    .cues
+                    .iter()
+                    .position(|cue| at >= cue.start && (at < cue.end || cue.open_ended))
+            });
+        let target = if delta > 0 {
+            match active {
+                Some(index) => index.checked_add(delta as usize),
+                None => {
+                    let at = data.position_ms - track.offset_ms;
+                    track
+                        .cues
+                        .iter()
+                        .position(|cue| cue.end > at || cue.open_ended)
+                }
+            }
+        } else {
+            match active {
+                Some(index) => index.checked_sub(delta.unsigned_abs() as usize),
+                None => {
+                    let at = data.position_ms - track.offset_ms;
+                    track
+                        .cues
+                        .iter()
+                        .rposition(|cue| cue.end <= at && !cue.open_ended)
+                }
+            }
+        };
+        let Some(target) = target.filter(|index| *index < track.cues.len()) else {
+            return Ok(());
+        };
+        let Some(window) = sentence_window(&track, target, &data.prefs, data.duration_ms) else {
+            return Ok(());
+        };
+        self.flush_listening(&mut data);
+        if let Err(message) = self.inner.engine.seek(window.start_ms) {
+            let _ = self.inner.engine.pause();
+            data.playing = false;
+            data.error = Some(message.clone());
+            self.save(&mut data);
+            return Err(message);
+        }
+        data.position_ms = window.start_ms;
+        if let Some(state) = data.sentence_loop.as_mut() {
+            state.cue_index = target;
+            state.pass = 1;
+            state.waiting_until = None;
+        }
+        if data.playing {
+            match self.inner.engine.play() {
+                Ok(()) => {
+                    data.last_listen_tick = Some(Instant::now());
+                    if data.sentence_loop.is_some() {
+                        Self::mark_played(&mut data);
+                    }
+                }
+                Err(message) => {
+                    data.playing = false;
+                    data.error = Some(message);
+                    data.sentence_loop = None;
+                }
+            }
+        }
+        self.save(&mut data);
+        Ok(())
+    }
+
+    fn advance_sentence_loop(&self, data: &mut Data) {
+        if !data.playing {
+            return;
+        }
+        let Some(state) = data.sentence_loop.as_ref() else {
+            return;
+        };
+        let cue_index = state.cue_index;
+        let pass = state.pass;
+        let waiting_until = state.waiting_until;
+        let Some(track) = current_track(data).cloned() else {
+            data.sentence_loop = None;
+            return;
+        };
+        let Some(window) = sentence_window(&track, cue_index, &data.prefs, data.duration_ms) else {
+            data.sentence_loop = None;
+            return;
+        };
+        let now = Instant::now();
+        if let Some(until) = waiting_until {
+            if now < until {
+                return;
+            }
+            let repeats = data.prefs.sentence_repeats.clamp(1, 20);
+            let next = if pass < repeats {
+                Some((cue_index, pass + 1))
+            } else if cue_index + 1 < track.cues.len() {
+                Some((cue_index + 1, 1))
+            } else {
+                None
+            };
+            if let Some((next_index, next_pass)) = next {
+                let Some(next_window) =
+                    sentence_window(&track, next_index, &data.prefs, data.duration_ms)
+                else {
+                    data.sentence_loop = None;
+                    return;
+                };
+                if let Err(message) = self.inner.engine.seek(next_window.start_ms) {
+                    let _ = self.inner.engine.pause();
+                    data.playing = false;
+                    data.error = Some(message);
+                    data.sentence_loop = None;
+                    self.save(data);
+                    return;
+                }
+                data.position_ms = next_window.start_ms;
+                match self.inner.engine.play() {
+                    Ok(()) => {
+                        data.last_listen_tick = Some(now);
+                        data.sentence_loop = Some(LoopState {
+                            cue_index: next_index,
+                            pass: next_pass,
+                            waiting_until: None,
+                        });
+                    }
+                    Err(message) => {
+                        data.playing = false;
+                        data.error = Some(message);
+                        data.sentence_loop = None;
+                        self.save(data);
+                    }
+                }
+            } else {
+                // The last sentence has had all its passes. End the loop and
+                // let normal playback continue from the rear buffer edge.
+                data.sentence_loop = None;
+                match self.inner.engine.play() {
+                    Ok(()) => data.last_listen_tick = Some(now),
+                    Err(message) => {
+                        if self.inner.engine.ended() {
+                            // The normal end-of-track branch below advances
+                            // to the next local track.
+                            data.last_listen_tick = Some(now);
+                        } else {
+                            data.playing = false;
+                            data.error = Some(message);
+                            self.save(data);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let position = self.inner.engine.position_ms().max(0.0);
+        if self.inner.engine.ended() || position >= window.end_ms {
+            let breath_before_rest = self.inner.engine.params().breath();
+            self.inner.engine.pause();
+            data.position_ms = window.end_ms;
+            data.breath_rest = if breath_before_rest.is_finite() {
+                breath_before_rest.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.inner.engine.params().reset_breath();
+            data.sentence_loop = Some(LoopState {
+                cue_index,
+                pass,
+                waiting_until: Some(
+                    now + Duration::from_millis(data.prefs.sentence_pause_ms as u64),
+                ),
+            });
+            data.last_listen_tick = Some(now);
+        }
     }
 
     pub fn tick(&self, app: &AppHandle) {
@@ -884,34 +1612,51 @@ impl Runtime {
         if data.works.is_empty() {
             return;
         }
+        self.flush_listening(&mut data);
         if self.inner.engine.take_output_error().is_some() {
             data.position_ms = self.inner.engine.position_ms();
             self.inner.engine.release();
             data.playing = false;
+            data.sentence_loop = None;
             data.error = Some("声音输出中断了。请检查耳机或扬声器，再点「再试一次」。".into());
             self.save(&mut data);
         } else if data.playing {
-            data.breath_rest = self.inner.engine.params().breath();
-            if self.inner.engine.ended() {
-                let count = data.works[data.work_index].tracks.len();
-                let next = (data.track_index + 1) % count;
-                let wi = data.work_index;
-                self.load_track_locked(&mut data, wi, next, true, 0.0);
-            } else {
+            self.advance_sentence_loop(&mut data);
+            let waiting = data
+                .sentence_loop
+                .as_ref()
+                .map(|state| state.waiting_until.is_some())
+                .unwrap_or(false);
+            if waiting && data.playing {
+                // A loop rest is not sound: extinguish the light deliberately
+                // while waiting instead of holding a stale breath value.
+                data.breath_rest = (data.breath_rest * 0.86).clamp(0.0, 1.0);
+                if data.breath_rest.abs() < 0.002 {
+                    data.breath_rest = 0.0;
+                }
+            } else if data.playing {
+                data.breath_rest = self.inner.engine.params().breath();
+            }
+            if data.playing && !waiting && !self.inner.engine.ended() {
                 data.position_ms = self
                     .inner
                     .engine
                     .position_ms()
                     .clamp(0.0, data.duration_ms.max(0.0));
-                if data.last_save.elapsed() >= Duration::from_secs(4) {
-                    self.save(&mut data);
-                }
+            } else if data.playing && !waiting && self.inner.engine.ended() {
+                let count = data.works[data.work_index].tracks.len();
+                let next = (data.track_index + 1) % count;
+                let wi = data.work_index;
+                self.load_track_locked(&mut data, wi, next, true, 0.0);
             }
         } else {
             data.breath_rest *= 0.86;
             if data.breath_rest.abs() < 0.002 {
                 data.breath_rest = 0.0;
             }
+        }
+        if data.playing && data.last_save.elapsed() >= Duration::from_secs(4) {
+            self.save(&mut data);
         }
         let view = playback_view(&data, &self.inner.engine.params());
         drop(data);
@@ -921,6 +1666,7 @@ impl Runtime {
     pub fn shutdown(&self) -> Result<(), String> {
         self.inner.stopping.store(true, Ordering::SeqCst);
         let mut data = self.lock();
+        self.flush_listening(&mut data);
         if data.playing {
             data.position_ms = self.inner.engine.position_ms();
         }
@@ -953,4 +1699,127 @@ fn merge_live_track_state(works: &mut [WorkView], prefs: &Persisted) {
 
 fn current_work_tracks(works: &[WorkView], index: usize) -> &[TrackView] {
     works.get(index).map(|w| w.tracks.as_slice()).unwrap_or(&[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Cue;
+
+    fn track(start: f64, end: f64, open_ended: bool, offset_ms: f64) -> TrackView {
+        TrackView {
+            id: "synthetic-track".into(),
+            title: "合成样本".into(),
+            audio_path: String::new(),
+            subtitle_name: None,
+            subtitle_status: String::new(),
+            subtitle_error: None,
+            cues: vec![Cue {
+                start,
+                end,
+                lines: vec!["合成句子".into()],
+                open_ended,
+            }],
+            offset_ms,
+            played: false,
+        }
+    }
+
+    #[test]
+    fn sentence_window_contains_both_buffers_and_moves_with_the_offset() {
+        let prefs = Persisted::default();
+        let window =
+            sentence_window(&track(10_000.0, 12_000.0, false, 0.0), 0, &prefs, 60_000.0).unwrap();
+        assert_eq!(
+            window,
+            SentenceWindow {
+                start_ms: 9_750.0,
+                end_ms: 12_400.0
+            }
+        );
+        let moved = sentence_window(
+            &track(10_000.0, 12_000.0, false, 500.0),
+            0,
+            &prefs,
+            60_000.0,
+        )
+        .unwrap();
+        assert_eq!(
+            moved,
+            SentenceWindow {
+                start_ms: 10_250.0,
+                end_ms: 12_900.0
+            }
+        );
+        // A negative offset is valid too; the leading buffer cannot go before
+        // the start of the file.
+        let at_start =
+            sentence_window(&track(50.0, 900.0, false, -500.0), 0, &prefs, 60_000.0).unwrap();
+        assert_eq!(at_start.start_ms, 0.0);
+        assert_eq!(at_start.end_ms, 800.0);
+    }
+
+    #[test]
+    fn sentence_window_respects_custom_buffers_and_stops_before_decoder_end() {
+        let mut prefs = Persisted::default();
+        prefs.sentence_before_ms = 900;
+        prefs.sentence_after_ms = 1_100;
+        let near_end = track(29_000.0, 35_000.0, true, 0.0);
+        let window = sentence_window(&near_end, 0, &prefs, 30_000.0).unwrap();
+        assert_eq!(window.start_ms, 28_100.0);
+        assert_eq!(window.end_ms, 29_820.0);
+        assert!(window.end_ms < 30_000.0);
+        assert!(sentence_window(&near_end, 1, &prefs, 30_000.0).is_none());
+    }
+
+    #[test]
+    fn a_rescanned_track_keeps_only_a_loop_whose_cue_still_exists() {
+        let prefs = Persisted::default();
+        let fresh_track = track(10_000.0, 12_000.0, false, 0.0);
+        let live = LoopState {
+            cue_index: 0,
+            pass: 2,
+            waiting_until: Some(Instant::now()),
+        };
+        assert!(rescanned_loop_is_valid(
+            Some(&live),
+            &fresh_track,
+            &prefs,
+            60_000.0
+        ));
+        let removed_cue = LoopState {
+            cue_index: 1,
+            pass: 1,
+            waiting_until: None,
+        };
+        assert!(!rescanned_loop_is_valid(
+            Some(&removed_cue),
+            &fresh_track,
+            &prefs,
+            60_000.0
+        ));
+        assert!(rescanned_loop_is_valid(
+            None,
+            &fresh_track,
+            &prefs,
+            60_000.0
+        ));
+    }
+
+    #[test]
+    fn public_tone_names_have_only_original_and_tuned_and_tuned_selects_the_near_ear_chain() {
+        use crate::audio::PROFILE_TUNED;
+
+        assert_eq!(tone_profile("original"), PROFILE_ORIGINAL);
+        assert_eq!(tone_profile("tuned"), PROFILE_ASMR);
+        assert_ne!(PROFILE_ASMR, PROFILE_TUNED);
+        assert_eq!(tone_name(PROFILE_ORIGINAL), "original");
+        assert_eq!(tone_name(PROFILE_ASMR), "tuned");
+        assert_eq!(tone_name(PROFILE_TUNED), "tuned");
+        for profile in 0..=u8::MAX {
+            let name = tone_name(profile);
+            assert!(name == "original" || name == "tuned");
+            assert!(!name.contains("asmr") && !name.contains("人声"));
+        }
+    }
 }

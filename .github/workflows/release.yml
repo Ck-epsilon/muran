@@ -71,6 +71,9 @@ jobs:
           if (-not (Test-Path -LiteralPath "$probe.sig")) { throw "The updater signing preflight did not produce a signature" }
           Remove-Item -LiteralPath $probe, "$probe.sig" -Force
 
+      - name: Test postcard layout boundaries
+        run: npm test
+
       - name: Build frontend and type-check
         run: npm run build
 
@@ -93,12 +96,19 @@ jobs:
           tagName: v__VERSION__
           releaseName: 幕间 v__VERSION__
           releaseBody: |
-            Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
+            幕间 v1.1.0 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
 
-            - 1.0.1 及更早版本没有更新器，请先手动安装一次 1.0.2 或更新的正式版；之后才会收到应用内更新。
-            - 从 1.0.2 起，幕间会在后台检查并下载更新，用嵌入的 minisign 公钥验签；你点「重启更新」后才会退出并安装，完成后自动重新打开。
-            - 无需账号，也没有遥测。只有检查与下载更新会访问 GitHub。
-            - 安装包没有 Windows Authenticode 代码签名证书，Windows 可能显示未知发布者或 SmartScreen 提示；应用内 minisign 验签不能消除该提示。
+            声音选择现在只呈现 **原声** 与 **调音** 两档：原声直通，调音使用重新调校的近耳滤波与联动慢电平链，保留左右空间。调音的合成信号客观测量、口径与边界见 [调音客观测量](https://github.com/Ck-epsilon/muran/blob/main/docs/%E8%B0%83%E9%9F%B3%E5%AE%A2%E8%A7%82%E6%B5%8B%E9%87%8F.md)；它不是真人听感认证，也不替代你自己的耳朵。
+
+            - **一句之间与聆听偏好：** 循环当前字幕，调整前后留白、停顿与遍数；随真实播放输出呼吸的明暗可开关、可调强度，尊重 Windows“减少动画”。
+            - **留声旁注、聆听手账与明信片：** 留下当时的字幕、时刻与插画，回到那个位置或写一句只给自己的话；手账累计真正聆听的时间，可导出到本机，也可把旁注排成一张 PNG 明信片。
+            - **窗台、托盘与安心关闭：** 收进桌面置顶小窗或托盘时声音继续；关闭前可先选去处，彻底退出会保存最后位置、聆听时间与设置。
+            - **更新更清楚：** 下载中与已备好显示红点，可收起提示条而不中止下载；已备好不会自动安装，仍由你点「重启更新」。
+
+            - 1.0.1 及更早版本没有更新器，请先手动下载安装一次 1.0.2 或更新的正式版；1.0.2、1.0.3 可在应用内收到本版。
+            - 更新用嵌入的 minisign 公钥验签；你点「重启更新」后才会退出并安装，完成后自动重新打开。下载不自动安装。
+            - 无需账号，也没有遥测、上传或排行。只有检查与下载更新会访问 GitHub。
+            - 安装包没有 Windows Authenticode 代码签名证书，Windows 可能显示未知发布者或 SmartScreen 提示；应用内 minisign 验签不能消除该提示。签名私钥请离线备份。
 
             完整操作、迁移、数据位置与更新边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md)。
           releaseDraft: true

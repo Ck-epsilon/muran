@@ -1,15 +1,19 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import CloseDialog, { type CloseChoice } from "./CloseDialog";
 import Drawer from "./Drawer";
-import type { DrawerTab, Library, Playback, Snapshot, Track, Work } from "./types";
-import { UpdateBanner, updateActionLabel, useAppUpdater } from "./update";
+import PostcardStudio from "./PostcardStudio";
+import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, Work } from "./types";
+import { UpdateBanner, updateActionLabel, updateNeedsAttention, useAppUpdater } from "./update";
 import {
   ArrowIcon,
+  BookmarkIcon,
   CaptionIcon,
   CloseIcon,
   FolderIcon,
   HeadphonesIcon,
+  JournalIcon,
   LibraryIcon,
   MaximizeIcon,
   MinimizeIcon,
@@ -21,6 +25,8 @@ import {
   PlayIcon,
   PreviousIcon,
   RefreshIcon,
+  SettingsIcon,
+  SillIcon,
   ToneIcon,
   UpdateIcon,
   VolumeIcon,
@@ -29,6 +35,13 @@ import {
   previewCue,
   titleGlyph,
 } from "./ui";
+
+const TONE_ORDER: Tone[] = ["original", "tuned"];
+const DEFAULT_PREFERENCES: Preferences = {
+  glowEnabled: true,
+  glowIntensity: 0.55,
+  sentence: { beforeMs: 250, afterMs: 400, pauseMs: 800, repeats: 2 },
+};
 
 function WindowControls({ onMinimize, onMaximize, onClose }: { onMinimize: () => void; onMaximize: () => void; onClose: () => void }) {
   return (
@@ -158,7 +171,7 @@ function ArtScene({ work, positionMs, track, caption, previewCaption }: { work: 
   );
 }
 
-function Transport({ work, track, playback, scrub, onScrubChange, onScrubStart, onScrubEnd, volumeDraft, onVolume, onVolumeDone, onHeight }: {
+function Transport({ work, track, playback, scrub, onScrubChange, onScrubStart, onScrubEnd, volumeDraft, onVolume, onVolumeDone, onHeight, onTone }: {
   work: Work;
   track: Track;
   playback: Playback;
@@ -170,6 +183,7 @@ function Transport({ work, track, playback, scrub, onScrubChange, onScrubStart, 
   onVolume: (value: number) => void;
   onVolumeDone: () => void;
   onHeight: (height: number) => void;
+  onTone: (tone: Tone) => void;
 }) {
   const footerRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -254,15 +268,24 @@ function Transport({ work, track, playback, scrub, onScrubChange, onScrubStart, 
               onPointerCancel={onVolumeDone}
             />
           </div>
-          <button
-            className={playback.tone === "tuned" ? "tone-toggle is-tuned" : "tone-toggle"}
-            onClick={() => { void invoke("set_tone", { tone: playback.tone === "tuned" ? "original" : "tuned" }).catch((error) => console.error(error)); }}
-            aria-label="人声调音"
-            aria-pressed={playback.tone === "tuned"}
-            title={playback.tone === "tuned" ? "人声调音已开启 · 点击恢复原声（E）" : "原声 · 点击开启人声调音（E）"}
-          >
-            <ToneIcon size={20} />
-          </button>
+          <div className={`tone-selector tone-${playback.tone}`} role="group" aria-label="声音选择">
+            <ToneIcon size={17} />
+            {([
+              ["original", "原声", "原声直通，不改音色（E 切换）"],
+              ["tuned", "调音", "更近耳的声音调校，保留左右空间（E 切换）"],
+            ] as [Tone, string, string][]).map(([id, label, title]) => (
+              <button
+                key={id}
+                type="button"
+                className={playback.tone === id ? "active" : ""}
+                aria-pressed={playback.tone === id}
+                title={title}
+                onClick={() => onTone(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     </footer>
@@ -281,12 +304,22 @@ export default function App() {
   const [dockHeight, setDockHeight] = useState(112);
   const [controlsShown, setControlsShown] = useState(true);
   const [pinned, setPinned] = useState(false);
+  const [notes, setNotes] = useState<Annotation[]>([]);
+  const [journal, setJournal] = useState<JournalDay[]>([]);
+  const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
+  const [closePrompt, setClosePrompt] = useState(false);
+  const [postcardNote, setPostcardNote] = useState<Annotation | null>(null);
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
   const scrubRef = useRef<number | null>(null);
   const draggingRef = useRef(false);
   const scrubSessionRef = useRef(0);
   const hideControlsTimer = useRef<number | null>(null);
   const chromeHoverRef = useRef(false);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
+  const sentenceRequestRef = useRef(0);
+  const glowRequestRef = useRef(0);
   const updates = useAppUpdater();
 
   useEffect(() => {
@@ -305,6 +338,9 @@ export default function App() {
         if (disposed) return;
         setLibrary(snapshot.library);
         setPlayback(snapshot.playback);
+        setNotes(snapshot.notes ?? []);
+        setJournal(snapshot.journal ?? []);
+        setPreferences(snapshot.preferences ?? DEFAULT_PREFERENCES);
         requestAnimationFrame(() => requestAnimationFrame(() => {
           if (!disposed) void invoke("ready").catch((error) => setNotice(errorText(error)));
         }));
@@ -318,6 +354,29 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("close-requested", () => {
+      if (!disposed) setClosePrompt(true);
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error) => console.error("close prompt listener", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReducedMotion(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
   }, []);
 
   useEffect(() => {
@@ -339,7 +398,29 @@ export default function App() {
   const applySnapshot = (snapshot: Snapshot) => {
     setLibrary(snapshot.library);
     setPlayback(snapshot.playback);
+    setNotes(snapshot.notes ?? []);
+    setJournal(snapshot.journal ?? []);
+    if (snapshot.preferences) setPreferences(snapshot.preferences);
   };
+
+  // The drawer is also a small window onto live moments. Refresh on opening it
+  // and gently while the journal is visible, without polling on the main view.
+  useEffect(() => {
+    if (!drawer) return;
+    let disposed = false;
+    const refresh = () => {
+      void invoke<Snapshot>("bootstrap").then((snapshot) => {
+        if (!disposed) applySnapshot(snapshot);
+      }).catch(() => {});
+    };
+    refresh();
+    if (drawer !== "journal") return () => { disposed = true; };
+    const timer = window.setInterval(refresh, 2000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [drawer]);
 
   const playbackAction = async (command: string, args?: Record<string, unknown>) => {
     try {
@@ -403,6 +484,46 @@ export default function App() {
       await invoke("enter_floating");
     } catch (error) {
       setNotice(errorText(error));
+    }
+  };
+
+  const enterSill = async () => {
+    try {
+      await invoke("enter_sill");
+    } catch (error) {
+      setNotice(errorText(error));
+    }
+  };
+
+  const changeSentence = async (sentence: Preferences["sentence"]) => {
+    const request = ++sentenceRequestRef.current;
+    try {
+      const snapshot = await invoke<Snapshot>("set_sentence_settings", sentence);
+      if (request === sentenceRequestRef.current) applySnapshot(snapshot);
+    } catch (error) {
+      setNotice(errorText(error));
+    }
+  };
+
+  const changeGlow = async (enabled: boolean, intensity: number) => {
+    const request = ++glowRequestRef.current;
+    try {
+      const snapshot = await invoke<Snapshot>("set_glow", { enabled, intensity });
+      if (request === glowRequestRef.current) applySnapshot(snapshot);
+    } catch (error) {
+      setNotice(errorText(error));
+    }
+  };
+
+  const chooseClose = async (choice: CloseChoice) => {
+    if (choice === "sill") {
+      await invoke("enter_sill");
+      setClosePrompt(false);
+    } else if (choice === "tray") {
+      await invoke("minimize_to_tray");
+      setClosePrompt(false);
+    } else {
+      await invoke("exit_app");
     }
   };
 
@@ -532,6 +653,9 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
+      // Modal studio/dialog owns its keys (including Escape and Tab), and no
+      // listening shortcut should fire underneath it.
+      if (closePrompt || postcardNote) return;
       if (library && playback) wakeControls();
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -562,6 +686,12 @@ export default function App() {
       if (event.code === "Space") {
         event.preventDefault();
         void playbackAction("toggle_play");
+      } else if (event.shiftKey && event.key === "PageUp") {
+        event.preventDefault();
+        void playbackAction("sentence_step", { delta: -1 });
+      } else if (event.shiftKey && event.key === "PageDown") {
+        event.preventDefault();
+        void playbackAction("sentence_step", { delta: 1 });
       } else if (event.key === "PageUp") {
         event.preventDefault();
         void playbackAction("step", { delta: -1 });
@@ -590,7 +720,11 @@ export default function App() {
         void playbackAction("toggle_mute");
       } else if (event.key.toLowerCase() === "e") {
         event.preventDefault();
-        void playbackAction("set_tone", { tone: playback.tone === "original" ? "tuned" : "original" });
+        const next = TONE_ORDER[(TONE_ORDER.indexOf(playback.tone) + 1) % TONE_ORDER.length];
+        void playbackAction("set_tone", { tone: next });
+      } else if (event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void playbackAction("toggle_sentence_loop");
       } else if (event.key.toLowerCase() === "t") {
         event.preventDefault();
         void togglePin();
@@ -644,14 +778,21 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
+  const closePromptView = closePrompt ? (
+    <CloseDialog onChoose={chooseClose} onCancel={() => setClosePrompt(false)} />
+  ) : null;
+
   if (fatal) {
     return (
-      <div className="window-frame fatal-window">
-        <div className="fatal-mark">幕间</div>
-        <h1>这一幕没能亮起来。</h1>
-        <p>{fatal}</p>
-        <button className="quiet-button" onClick={close}>关闭</button>
-      </div>
+      <>
+        <div className="window-frame fatal-window">
+          <div className="fatal-mark">幕间</div>
+          <h1>这一幕没能亮起来。</h1>
+          <p>{fatal}</p>
+          <button className="quiet-button" onClick={close}>关闭</button>
+        </div>
+        {closePromptView}
+      </>
     );
   }
   if (!playback) return <div className="window-frame boot-frame" />;
@@ -660,6 +801,7 @@ export default function App() {
       <>
         <Welcome playback={playback} working={working} onChoose={() => void chooseFolder()} onRetry={() => void rescan()} />
         <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
+        {closePromptView}
       </>
     );
   }
@@ -669,10 +811,23 @@ export default function App() {
   const captionLines = scrub !== null ? previewCaption : playback.caption?.lines ?? null;
   const duration = Math.max(playback.durationMs, 1);
   const progress = Math.min(100, Math.max(0, (shownPosition / duration) * 100));
-  const roomStyle = { "--breath": playback.breath.toFixed(3), "--progress": `${progress}%`, "--dock-height": `${dockHeight}px` } as CSSProperties;
+  const glowIntensity = Math.min(1, Math.max(0, preferences.glowIntensity));
+  const glowBreath = preferences.glowEnabled && !reducedMotion ? playback.breath : 0;
+  const glowAlpha = !preferences.glowEnabled
+    ? 0
+    : reducedMotion
+      ? 0.025 + glowIntensity * 0.075
+      : Math.min(0.6, 0.025 + glowBreath * (0.3 * glowIntensity / 0.55));
+  const roomStyle = {
+    "--breath": glowBreath.toFixed(3),
+    "--glow-alpha": glowAlpha.toFixed(3),
+    "--progress": `${progress}%`,
+    "--dock-height": `${dockHeight}px`,
+  } as CSSProperties;
+  const pendingUpdate = updateNeedsAttention(updates.status);
 
   return (
-    <div className="window-frame room" style={roomStyle} data-controls={controlsShown ? "awake" : "quiet"} data-update-banner={updates.status.visible ? "shown" : "hidden"} data-update-phase={updates.status.phase} onPointerMove={wakeControls} onPointerDown={wakeControls} onPointerLeave={() => { chromeHoverRef.current = false; wakeControls(); }}>
+    <div className="window-frame room" style={roomStyle} data-controls={controlsShown ? "awake" : "quiet"} data-glow={!preferences.glowEnabled ? "off" : reducedMotion ? "still" : "breath"} data-update-banner={updates.status.visible ? "shown" : "hidden"} data-update-phase={updates.status.phase} onPointerMove={wakeControls} onPointerDown={wakeControls} onPointerLeave={() => { chromeHoverRef.current = false; wakeControls(); }}>
       <ArtScene work={work} positionMs={shownPosition} track={track} caption={captionLines} previewCaption={scrub !== null} />
       <div className="breath-wash" aria-hidden="true" />
       <div className="room-veil" aria-hidden="true" />
@@ -683,16 +838,20 @@ export default function App() {
           <button onClick={() => setDrawer("art")} aria-label="插画" title="插画 · 切换这部作品的主画面"><PictureIcon size={18} /></button>
           <button onClick={() => setDrawer("tracks")} aria-label="曲目" title="曲目 · 查看曲目与字幕同步"><HeadphonesIcon size={18} /></button>
           <button onClick={() => setDrawer("library")} aria-label={`馆藏，共 ${library.works.length} 部作品`} title={`馆藏 · ${library.works.length} 部作品 · 点击浏览`}><LibraryIcon size={17} /></button>
+          <button className="moment-entry notes-entry" onClick={() => setDrawer("notes")} aria-label={`留声旁注，旁注架有 ${notes.length} 张`} title="留声旁注 · 留在此刻，也可以写一句只给自己看的话"><BookmarkIcon size={17} />{notes.length > 0 && <span className="nav-badge" aria-hidden="true">{notes.length > 99 ? "99+" : notes.length}</span>}</button>
+          <button className="moment-entry journal-entry" onClick={() => setDrawer("journal")} aria-label={`聆听手账，有 ${journal.length} 天的记录`} title="聆听手账 · 真正聆听的时间，只存在本机"><JournalIcon size={18} /></button>
+          <button className="moment-entry preferences-entry" onClick={() => setDrawer("preferences")} aria-label="聆听偏好" title="聆听偏好 · 一句之间、随声呼吸与调音"><SettingsIcon size={17} /></button>
+          <button className="sill-entry" onClick={() => void enterSill()} aria-label="窗台模式" title="窗台模式 · 收起主窗，留一张置顶小画窗，声音继续"><SillIcon size={19} /></button>
           <button className={`pin-entry ${pinned ? "active" : ""}`} onClick={() => void togglePin()} aria-label="主窗口置顶" aria-pressed={pinned} title={pinned ? "已置顶 · 点击取消" : "置顶 · 让幕间留在其他窗口上方"}><PinIcon size={17} /></button>
           <button
-            className={`update-entry ${updates.status.phase === "ready" ? "is-ready" : ""} ${["checking", "downloading", "installing"].includes(updates.status.phase) ? "is-busy" : ""}`}
+            className={`update-entry ${pendingUpdate ? "is-ready has-pending" : ""} ${["checking", "downloading", "installing"].includes(updates.status.phase) ? "is-busy" : ""}`}
             onClick={updates.activate}
             disabled={updates.status.phase === "installing"}
             aria-label={updateActionLabel(updates.status)}
             title={updateActionLabel(updates.status)}
           >
             <UpdateIcon size={18} />
-            {updates.status.phase === "ready" && <i className="update-dot" aria-hidden="true" />}
+            {pendingUpdate && <i className="update-dot" aria-hidden="true" />}
           </button>
           <button className="floating-entry" onClick={() => void enterFloating()} aria-label="悬浮字幕" title="悬浮字幕 · 置顶显示在其他窗口之上（Ctrl + Alt + B 返回）"><CaptionIcon size={18} /></button>
         </nav>
@@ -701,9 +860,25 @@ export default function App() {
 
       <div className={`caption-stage ${captionLines ? "has-caption" : ""}`} aria-live={playback.playing && scrub === null ? "off" : "polite"} aria-atomic="true">
         {captionLines && (
-          <div className="caption-card" key={previewCaption ? `preview-${scrub}` : `cue-${playback.caption?.startMs}`}>
-            {captionLines.map((line, index) => <p key={index}>{line}</p>)}
-          </div>
+          <button
+            type="button"
+            className={`caption-card ${playback.sentenceLoop.active ? "is-looping" : ""}`}
+            key={previewCaption ? `preview-${scrub}` : `cue-${playback.caption?.startMs}`}
+            disabled={scrub !== null}
+            aria-pressed={playback.sentenceLoop.active}
+            aria-label={playback.sentenceLoop.active ? `${captionLines.join(" ")}。这一句正在循环，点击取消循环` : `${captionLines.join(" ")}。点击循环这一句`}
+            title={playback.sentenceLoop.active ? "正在循环这一句 · 点击或按 S 取消" : "点一下，或按 S，把这一句留在耳边"}
+            onClick={() => { void playbackAction("toggle_sentence_loop"); }}
+          >
+            {captionLines.map((line, index) => <span className="caption-line" key={index}>{line}</span>)}
+            {playback.sentenceLoop.active && (
+              <span className="caption-loop-mark" aria-hidden="true">
+                {playback.sentenceLoop.waiting
+                  ? `第 ${playback.sentenceLoop.pass} / ${playback.sentenceLoop.repeats} 遍 · 停顿 ${(playback.sentenceLoop.waitingMs / 1000).toFixed(1)} 秒`
+                  : `一句之间 · 第 ${playback.sentenceLoop.pass} / ${playback.sentenceLoop.repeats} 遍`}
+              </span>
+            )}
+          </button>
         )}
       </div>
 
@@ -743,6 +918,7 @@ export default function App() {
         onVolume={(value) => { void changeVolume(value); }}
         onVolumeDone={() => setVolumeDraft(null)}
         onHeight={setDockHeight}
+        onTone={(tone) => { void playbackAction("set_tone", { tone }); }}
       />
 
       {drawer && (
@@ -754,6 +930,15 @@ export default function App() {
           currentWork={work}
           currentTrack={track}
           working={working}
+          notes={notes}
+          journal={journal}
+          preferences={preferences}
+          onSnapshot={applySnapshot}
+          onJumped={(snapshot) => { applySnapshot(snapshot); setDrawer(null); }}
+          onSentence={(value) => { void changeSentence(value); }}
+          onGlow={(enabled, intensity) => { void changeGlow(enabled, intensity); }}
+          onTone={(tone) => { void playbackAction("set_tone", { tone }); }}
+          onPostcard={setPostcardNote}
           onClose={() => setDrawer(null)}
           onSelectTrack={(id) => void selectTrack(id)}
           onSelectWork={(id) => void selectWork(id)}
@@ -768,6 +953,8 @@ export default function App() {
 
       {notice && <div className="notice" role="status"><span>{notice}</span><button onClick={() => setNotice(null)} aria-label="关闭提示"><CloseIcon size={15} /></button></div>}
       <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
+      {postcardNote && <PostcardStudio note={postcardNote} onClose={() => setPostcardNote(null)} />}
+      {closePromptView}
     </div>
   );
 }

@@ -6,7 +6,7 @@ use rodio::{
 };
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,17 +15,29 @@ use std::time::Duration;
 pub struct AudioParams {
     volume: AtomicU32,
     muted: AtomicBool,
-    tuned: AtomicBool,
-    breath: AtomicU32,
+    profile: AtomicU8,
+    /// High 32 bits are the reset generation, low 32 bits the published f32.
+    /// Keeping both in one word makes clearing a reset and publishing a level
+    /// linearizable: a callback paused before a reset cannot write an old level
+    /// back afterwards.
+    breath: AtomicU64,
 }
+
+pub const PROFILE_ORIGINAL: u8 = 0;
+pub const PROFILE_TUNED: u8 = 1;
+pub const PROFILE_ASMR: u8 = 2;
 
 impl AudioParams {
     pub fn new(volume: f32, muted: bool, tuned: bool) -> Self {
         Self {
             volume: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             muted: AtomicBool::new(muted),
-            tuned: AtomicBool::new(tuned),
-            breath: AtomicU32::new(0),
+            profile: AtomicU8::new(if tuned {
+                PROFILE_TUNED
+            } else {
+                PROFILE_ORIGINAL
+            }),
+            breath: AtomicU64::new(0),
         }
     }
     pub fn volume(&self) -> f32 {
@@ -43,20 +55,47 @@ impl AudioParams {
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
     }
-    pub fn tuned(&self) -> bool {
-        self.tuned.load(Ordering::Relaxed)
+    pub fn profile(&self) -> u8 {
+        self.profile.load(Ordering::Relaxed)
     }
-    pub fn set_tuned(&self, tuned: bool) {
-        self.tuned.store(tuned, Ordering::Relaxed);
+    pub fn set_profile(&self, profile: u8) {
+        if profile <= PROFILE_ASMR {
+            self.profile.store(profile, Ordering::Relaxed);
+        }
     }
     pub fn breath(&self) -> f32 {
-        f32::from_bits(self.breath.load(Ordering::Relaxed))
+        f32::from_bits(self.breath.load(Ordering::Acquire) as u32)
     }
-    fn set_breath(&self, value: f32) {
-        self.breath.store(value.to_bits(), Ordering::Relaxed);
+    fn breath_epoch(&self) -> u32 {
+        (self.breath.load(Ordering::Acquire) >> 32) as u32
     }
-    fn reset_breath(&self) {
-        self.breath.store(0, Ordering::Relaxed);
+    /// Publish only if the generation observed by the audio thread is still
+    /// current. If reset wins the compare-exchange, the shared level stays 0.
+    fn publish_breath(&self, epoch: u32, value: f32) -> bool {
+        let observed = self.breath.load(Ordering::Acquire);
+        if observed >> 32 != epoch as u64 {
+            return false;
+        }
+        let next = ((epoch as u64) << 32) | value.to_bits() as u64;
+        self.breath
+            .compare_exchange(observed, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    pub fn reset_breath(&self) {
+        let mut observed = self.breath.load(Ordering::Acquire);
+        loop {
+            let next_epoch = ((observed >> 32) as u32).wrapping_add(1);
+            let cleared = (next_epoch as u64) << 32;
+            match self.breath.compare_exchange_weak(
+                observed,
+                cleared,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => observed = actual,
+            }
+        }
     }
 }
 
@@ -141,6 +180,122 @@ const TUNED_SIDE: &[Band] = &[
         gain: 1.8,
     },
 ];
+
+/// The near-ear profile deliberately has no mid/side stage. Binaural pans,
+/// breath moving beside one ear and tiny taps are carried by genuine
+/// inter-channel differences; they must not be mixed together or widened.
+/// The EQ keeps whispered consonants forward without lifting sibilant hiss,
+/// while the slow, stereo-linked leveler below brings quiet detail up and
+/// gently contains a sudden tap. It is a listening profile, not a denoiser:
+/// quiet breaths and room tone are not gated away.
+const ASMR: &[Band] = &[
+    Band {
+        kind: BandKind::HighPass,
+        hz: 35.0,
+        q: 0.70710678,
+        gain: 0.0,
+    },
+    Band {
+        kind: BandKind::LowShelf,
+        hz: 150.0,
+        q: 0.72,
+        gain: 0.6,
+    },
+    Band {
+        kind: BandKind::Peak,
+        hz: 260.0,
+        q: 0.9,
+        gain: -1.0,
+    },
+    Band {
+        kind: BandKind::Peak,
+        hz: 540.0,
+        q: 1.1,
+        gain: -0.7,
+    },
+    Band {
+        kind: BandKind::Peak,
+        hz: 2400.0,
+        q: 0.78,
+        gain: 0.8,
+    },
+    Band {
+        kind: BandKind::Peak,
+        hz: 3600.0,
+        q: 1.05,
+        gain: 1.4,
+    },
+    Band {
+        // Broad and shallow: soften the most piercing part of a close hiss
+        // without removing the airy texture that makes effects feel nearby.
+        kind: BandKind::Peak,
+        hz: 6500.0,
+        q: 1.25,
+        gain: -0.7,
+    },
+    Band {
+        kind: BandKind::HighShelf,
+        hz: 10500.0,
+        q: 0.72,
+        gain: 1.2,
+    },
+];
+
+/// A slow RMS leveler for the large distance between a whisper and a tap.
+/// Its detector is stereo-linked, but its gain is applied identically to each
+/// untouched channel, so it cannot create or cancel a binaural difference.
+struct WhisperLeveler {
+    power: f64,
+    attack: f64,
+    release: f64,
+    makeup: f64,
+    threshold_db: f64,
+    ratio: f64,
+    knee_db: f64,
+}
+
+impl WhisperLeveler {
+    fn new(sample_rate: f64) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        Self {
+            power: 0.0,
+            attack: (-1.0 / (sample_rate * 0.014)).exp(),
+            release: (-1.0 / (sample_rate * 0.200)).exp(),
+            makeup: 10.0_f64.powf(3.2 / 20.0),
+            threshold_db: -22.0,
+            ratio: 2.0,
+            knee_db: 6.0,
+        }
+    }
+
+    fn process(&mut self, frame: &mut [f64]) {
+        if frame.is_empty() {
+            return;
+        }
+        let power = frame.iter().map(|sample| sample * sample).sum::<f64>() / frame.len() as f64;
+        let coefficient = if power > self.power {
+            self.attack
+        } else {
+            self.release
+        };
+        self.power = power + (self.power - power) * coefficient;
+        let level_db = 10.0 * self.power.max(1.0e-24).log10();
+        let over = level_db - self.threshold_db;
+        let half_knee = self.knee_db * 0.5;
+        let slope = 1.0 / self.ratio - 1.0;
+        let reduction_db = if over <= -half_knee {
+            0.0
+        } else if over >= half_knee {
+            slope * over
+        } else {
+            slope * (over + half_knee).powi(2) / (2.0 * self.knee_db)
+        };
+        let gain = 10.0_f64.powf(reduction_db / 20.0) * self.makeup;
+        for sample in frame {
+            *sample *= gain;
+        }
+    }
+}
 
 struct Biquad {
     b0: f64,
@@ -255,28 +410,32 @@ struct ToneChain {
     ceiling: f64,
     filters: Vec<Vec<Biquad>>,
     side: Vec<Biquad>,
+    leveler: Option<WhisperLeveler>,
 }
 
 impl ToneChain {
-    fn new(tuned: bool, sample_rate: f64, channels: usize) -> Self {
-        if !tuned {
+    fn new(profile: u8, sample_rate: f64, channels: usize) -> Self {
+        if profile == PROFILE_ORIGINAL {
             return Self {
                 bypass: true,
                 preamp: 1.0,
                 ceiling: 1.0,
                 filters: Vec::new(),
                 side: Vec::new(),
+                leveler: None,
             };
         }
+        let tuned = profile == PROFILE_TUNED;
+        let bands = if tuned { TUNED } else { ASMR };
         let filters = (0..channels)
             .map(|_| {
-                TUNED
+                bands
                     .iter()
                     .filter_map(|band| Biquad::new(*band, sample_rate))
                     .collect()
             })
             .collect();
-        let side = if channels == 2 {
+        let side = if tuned && channels == 2 {
             TUNED_SIDE
                 .iter()
                 .filter_map(|band| Biquad::new(*band, sample_rate))
@@ -286,10 +445,11 @@ impl ToneChain {
         };
         Self {
             bypass: false,
-            preamp: 10f64.powf(-1.5 / 20.0),
-            ceiling: 0.98,
+            preamp: 10f64.powf(if tuned { -1.5 } else { -0.8 } / 20.0),
+            ceiling: if tuned { 0.98 } else { 0.95 },
             filters,
             side,
+            leveler: (!tuned).then(|| WhisperLeveler::new(sample_rate)),
         }
     }
 
@@ -303,6 +463,9 @@ impl ToneChain {
                 value = filter.process(value);
             }
             *sample = value * self.preamp;
+        }
+        if let Some(leveler) = self.leveler.as_mut() {
+            leveler.process(frame);
         }
         if frame.len() == 2 && !self.side.is_empty() {
             let middle = (frame[0] + frame[1]) / 2.0;
@@ -331,7 +494,7 @@ struct ProcessedSource<S: Source> {
     params: Arc<AudioParams>,
     channels: usize,
     sample_rate: u32,
-    tuned: bool,
+    profile: u8,
     current: ToneChain,
     previous: Option<ToneChain>,
     fade_total: u32,
@@ -344,6 +507,7 @@ struct ProcessedSource<S: Source> {
     target_gain: f32,
     smooth: f32,
     breath: f32,
+    breath_epoch: u32,
     energy: f64,
     energy_count: u32,
 }
@@ -352,15 +516,16 @@ impl<S: Source> ProcessedSource<S> {
     fn new(inner: S, params: Arc<AudioParams>) -> Self {
         let channels = inner.channels().get() as usize;
         let sample_rate = inner.sample_rate().get();
-        let tuned = params.tuned();
+        let profile = params.profile();
+        let breath_epoch = params.breath_epoch();
         let target_gain = if params.muted() { 0.0 } else { params.volume() };
         Self {
             inner,
             params,
             channels,
             sample_rate,
-            tuned,
-            current: ToneChain::new(tuned, sample_rate as f64, channels),
+            profile,
+            current: ToneChain::new(profile, sample_rate as f64, channels),
             previous: None,
             fade_total: ((sample_rate as f64 * 0.028).round() as u32).max(1),
             fade_left: 0,
@@ -372,15 +537,16 @@ impl<S: Source> ProcessedSource<S> {
             target_gain,
             smooth: (1.0 - (-1.0 / (sample_rate as f64 * 0.006)).exp()) as f32,
             breath: 0.0,
+            breath_epoch,
             energy: 0.0,
             energy_count: 0,
         }
     }
 
     fn reset_after_seek(&mut self) {
-        let tuned = self.params.tuned();
-        self.tuned = tuned;
-        self.current = ToneChain::new(tuned, self.sample_rate as f64, self.channels);
+        let profile = self.params.profile();
+        self.profile = profile;
+        self.current = ToneChain::new(profile, self.sample_rate as f64, self.channels);
         self.previous = None;
         self.fade_left = 0;
         self.target_gain = if self.params.muted() {
@@ -394,6 +560,7 @@ impl<S: Source> ProcessedSource<S> {
         self.energy_count = 0;
         self.output_index = self.channels;
         self.params.reset_breath();
+        self.breath_epoch = self.params.breath_epoch();
     }
 }
 
@@ -410,14 +577,22 @@ impl<S: Source> Iterator for ProcessedSource<S> {
         for channel in 0..self.channels {
             self.input[channel] = self.inner.next()? as f64;
         }
-        let tuned = self.params.tuned();
-        if tuned != self.tuned {
+        if self.breath_epoch != self.params.breath_epoch() {
+            // The source may have been paused or resumed while this iterator
+            // was waiting. Start the next audible frame from a clean envelope.
+            self.breath_epoch = self.params.breath_epoch();
+            self.breath = 0.0;
+            self.energy = 0.0;
+            self.energy_count = 0;
+        }
+        let profile = self.params.profile();
+        if profile != self.profile {
             self.previous = Some(std::mem::replace(
                 &mut self.current,
-                ToneChain::new(tuned, self.sample_rate as f64, self.channels),
+                ToneChain::new(profile, self.sample_rate as f64, self.channels),
             ));
             self.fade_left = self.fade_total;
-            self.tuned = tuned;
+            self.profile = profile;
         }
         if let Some(previous) = self.previous.as_mut() {
             self.previous_frame.copy_from_slice(&self.input);
@@ -461,7 +636,8 @@ impl<S: Source> Iterator for ProcessedSource<S> {
             if !self.breath.is_finite() || self.breath < 0.000001 {
                 self.breath = 0.0;
             }
-            self.params.set_breath(self.breath.clamp(0.0, 1.0));
+            self.params
+                .publish_breath(self.breath_epoch, self.breath.clamp(0.0, 1.0));
             self.energy = 0.0;
             self.energy_count = 0;
         }
@@ -625,6 +801,7 @@ impl AudioEngine {
             inner.playing = false;
             return Err("这一首已经播放完了".into());
         }
+        self.params.reset_breath();
         player.play();
         inner.playing = true;
         Ok(())
@@ -635,6 +812,7 @@ impl AudioEngine {
             if let Some(player) = inner.player.as_ref() {
                 player.pause();
             }
+            self.params.reset_breath();
             inner.playing = false;
         }
     }
@@ -815,15 +993,15 @@ mod tests {
 
     #[test]
     fn filters_omit_bands_above_safe_nyquist_margins() {
-        let typical = ToneChain::new(true, 48_000.0, 2);
+        let typical = ToneChain::new(PROFILE_TUNED, 48_000.0, 2);
         assert_eq!(typical.filters[0].len(), 8);
         assert_eq!(typical.filters[1].len(), 8);
         assert_eq!(typical.side.len(), 2);
-        let low_rate = ToneChain::new(true, 8_000.0, 2);
+        let low_rate = ToneChain::new(PROFILE_TUNED, 8_000.0, 2);
         assert_eq!(low_rate.filters[0].len(), 5);
         assert_eq!(low_rate.side.len(), 1);
         for rate in [16_000.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0] {
-            for band in TUNED.iter().chain(TUNED_SIDE.iter()) {
+            for band in TUNED.iter().chain(TUNED_SIDE.iter()).chain(ASMR.iter()) {
                 if let Some(filter) = Biquad::new(*band, rate) {
                     assert!(filter.b0.is_finite() && filter.a2.abs() < 1.0);
                 }
@@ -858,5 +1036,311 @@ mod tests {
             source.next();
         }
         assert!((source.next().unwrap() - 0.125).abs() < 0.0001);
+    }
+
+    fn profile_rms(profile: u8, hz: f32, amplitude: f32) -> f64 {
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(profile);
+        // Two identical channels: a centred voice-like steady tone.
+        let data: Vec<f32> = (0..120_000)
+            .flat_map(|frame| {
+                let value =
+                    (2.0 * std::f32::consts::PI * hz * frame as f32 / 48_000.0).sin() * amplitude;
+                [value, value]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(data, 48_000, 2), params);
+        // Let the filters and the slow gain detector settle.
+        for _ in 0..48_000 {
+            source.next();
+        }
+        let mut energy = 0.0;
+        let mut peak = 0.0_f32;
+        for _ in 0..48_000 {
+            let value = source.next().expect("enough synthetic samples") as f64;
+            energy += value * value;
+            peak = peak.max(value.abs() as f32);
+        }
+        assert!(
+            peak.is_finite() && peak <= 1.0,
+            "the output must stay bounded"
+        );
+        (energy / 48_000.0).sqrt()
+    }
+
+    #[test]
+    fn asmr_profile_keeps_the_binaural_channels_separate() {
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ASMR);
+        let frames = 48_000;
+        let data: Vec<f32> = (0..frames)
+            .flat_map(|frame| {
+                let value =
+                    (2.0 * std::f32::consts::PI * 4_000.0 * frame as f32 / 48_000.0).sin() * 0.2;
+                [value, 0.0]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(data, 48_000, 2), params);
+        for _ in 0..24_000 {
+            source.next();
+        }
+        let mut left_energy = 0.0;
+        let mut right_energy = 0.0;
+        for _ in 0..12_000 {
+            let left = source.next().unwrap() as f64;
+            let right = source.next().unwrap() as f64;
+            left_energy += left * left;
+            right_energy += right * right;
+        }
+        assert!(left_energy > 0.01);
+        assert!(
+            right_energy < 1.0e-16,
+            "a left-only effect must not leak or be cancelled: {right_energy}"
+        );
+        let chain = ToneChain::new(PROFILE_ASMR, 48_000.0, 2);
+        assert!(chain.side.is_empty());
+        assert!(chain.leveler.is_some());
+        assert_eq!(chain.filters[0].len(), ASMR.len());
+    }
+
+    #[test]
+    fn asmr_profile_lifts_whispers_and_contains_loud_transients() {
+        let quiet_original = profile_rms(PROFILE_ORIGINAL, 440.0, 0.02);
+        let quiet_asmr = profile_rms(PROFILE_ASMR, 440.0, 0.02);
+        let loud_original = profile_rms(PROFILE_ORIGINAL, 440.0, 0.7);
+        let loud_asmr = profile_rms(PROFILE_ASMR, 440.0, 0.7);
+        assert!(
+            quiet_asmr > quiet_original * 1.15,
+            "quiet detail should be lifted: {quiet_asmr} vs {quiet_original}"
+        );
+        assert!(
+            loud_asmr < loud_original * 0.85,
+            "loud signal should be contained: {loud_asmr} vs {loud_original}"
+        );
+        let original_range = loud_original / quiet_original;
+        let asmr_range = loud_asmr / quiet_asmr;
+        assert!(
+            asmr_range < original_range * 0.7,
+            "whisper-to-tap distance should shrink: {asmr_range} vs {original_range}"
+        );
+    }
+
+    #[test]
+    fn asmr_profile_filters_rumble_but_keeps_presence() {
+        let rumble_original = profile_rms(PROFILE_ORIGINAL, 25.0, 0.1);
+        let rumble_asmr = profile_rms(PROFILE_ASMR, 25.0, 0.1);
+        assert!(
+            rumble_asmr < rumble_original * 0.85,
+            "sub-audible rumble and handling noise should be reduced: {rumble_asmr} vs {rumble_original}"
+        );
+        let presence_quiet = profile_rms(PROFILE_ASMR, 3_600.0, 0.02);
+        let presence_original = profile_rms(PROFILE_ORIGINAL, 3_600.0, 0.02);
+        assert!(
+            presence_quiet > presence_original * 1.2,
+            "close consonants and airy effects should have more presence"
+        );
+    }
+
+    #[test]
+    fn asmr_profile_is_bounded_with_malformed_or_huge_input_and_can_switch_live() {
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ASMR);
+        let data = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+            f32::MIN,
+            -3.0,
+            3.0,
+            0.25,
+            -0.25,
+        ];
+        let mut source =
+            ProcessedSource::new(buffer(data.repeat(1_000), 48_000, 2), params.clone());
+        for _ in 0..4_000 {
+            let value = source.next().expect("synthetic source has samples");
+            assert!(value.is_finite() && value.abs() <= 1.000_001);
+        }
+
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ASMR);
+        let normal: Vec<f32> = (0..8_000)
+            .flat_map(|frame| {
+                let value =
+                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 48_000.0).sin() * 0.8;
+                [value, -value * 0.4]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(normal, 48_000, 2), params.clone());
+        for index in 0..8_000 {
+            if index == 1_500 {
+                params.set_profile(PROFILE_TUNED);
+            } else if index == 2_500 {
+                params.set_profile(PROFILE_ORIGINAL);
+            } else if index == 3_000 {
+                params.set_profile(PROFILE_ASMR);
+            }
+            let value = source.next().expect("synthetic source has samples");
+            assert!(value.is_finite() && value.abs() <= 1.000_001);
+        }
+    }
+
+    /// Objective measurements on generated signals only. This is a repeatable
+    /// report of the DSP's numbers, not a listening test or a claim about how
+    /// any particular recording, ear or headphone will sound.
+    #[test]
+    fn tuned_profile_objective_measurement_report() {
+        let db = |ratio: f64| 20.0 * ratio.log10();
+        let quiet_original = profile_rms(PROFILE_ORIGINAL, 440.0, 0.02);
+        let quiet_tuned = profile_rms(PROFILE_ASMR, 440.0, 0.02);
+        let loud_original = profile_rms(PROFILE_ORIGINAL, 440.0, 0.7);
+        let loud_tuned = profile_rms(PROFILE_ASMR, 440.0, 0.7);
+        let rumble_original = profile_rms(PROFILE_ORIGINAL, 25.0, 0.1);
+        let rumble_tuned = profile_rms(PROFILE_ASMR, 25.0, 0.1);
+        let presence_original = profile_rms(PROFILE_ORIGINAL, 3_600.0, 0.02);
+        let presence_tuned = profile_rms(PROFILE_ASMR, 3_600.0, 0.02);
+        println!("MURAN_METRIC bypass=bit-exact");
+        println!("MURAN_METRIC rumble25hz_amp0.10 original_rms={rumble_original:.8} tuned_rms={rumble_tuned:.8} change_db={:.2}", db(rumble_tuned / rumble_original));
+        println!("MURAN_METRIC presence3600hz_quiet0.02 original_rms={presence_original:.8} tuned_rms={presence_tuned:.8} change_db={:.2}", db(presence_tuned / presence_original));
+        println!("MURAN_METRIC quiet440hz_amp0.02 original_rms={quiet_original:.8} tuned_rms={quiet_tuned:.8} change_db={:.2}", db(quiet_tuned / quiet_original));
+        println!("MURAN_METRIC loud440hz_amp0.70 original_rms={loud_original:.8} tuned_rms={loud_tuned:.8} change_db={:.2}", db(loud_tuned / loud_original));
+        let original_spread = loud_original / quiet_original;
+        let tuned_spread = loud_tuned / quiet_tuned;
+        println!(
+            "MURAN_METRIC loud_to_quiet_spread original_db={:.2} tuned_db={:.2} change_db={:.2}",
+            db(original_spread),
+            db(tuned_spread),
+            db(tuned_spread / original_spread)
+        );
+
+        // Opposite-phase channels at equal amplitude: they must not be folded
+        // into mono or widened. We report both per-ear RMS and the mid residual.
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ASMR);
+        let frames = 72_000;
+        let data: Vec<f32> = (0..frames)
+            .flat_map(|frame| {
+                let value =
+                    (2.0 * std::f32::consts::PI * 4_000.0 * frame as f32 / 48_000.0).sin() * 0.2;
+                [value, -value]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(data, 48_000, 2), params);
+        for _ in 0..24_000 {
+            source.next();
+        }
+        let mut left_energy = 0.0;
+        let mut right_energy = 0.0;
+        let mut mid_peak = 0.0_f32;
+        for _ in 0..24_000 {
+            let left = source.next().unwrap();
+            let right = source.next().unwrap();
+            left_energy += (left as f64) * (left as f64);
+            right_energy += (right as f64) * (right as f64);
+            mid_peak = mid_peak.max((left + right).abs());
+        }
+        let left_rms = (left_energy / 24_000.0).sqrt();
+        let right_rms = (right_energy / 24_000.0).sqrt();
+        println!("MURAN_METRIC antiphase4khz_amp0.20 left_rms={left_rms:.8} right_rms={right_rms:.8} max_abs_left_plus_right={mid_peak:.8}");
+        assert!(left_rms > 0.1 && right_rms > 0.1 && mid_peak <= 1.0e-6);
+
+        // Include non-finite and extreme samples in a repeated stereo stream.
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ASMR);
+        let data = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+            f32::MIN,
+            -3.0,
+            3.0,
+            0.25,
+            -0.25,
+        ];
+        let mut source =
+            ProcessedSource::new(buffer(data.repeat(1_000), 48_000, 2), params.clone());
+        let mut malformed_peak = 0.0_f32;
+        let mut malformed_count = 0_usize;
+        for _ in 0..4_000 {
+            let value = source.next().expect("synthetic source has samples");
+            assert!(value.is_finite() && value.abs() <= 1.000_001);
+            malformed_peak = malformed_peak.max(value.abs());
+            malformed_count += 1;
+        }
+        println!("MURAN_METRIC malformed_extreme finite_outputs={malformed_count} max_abs_output={malformed_peak:.8} both_channels_finite=true");
+
+        // Cross the two user-selectable profiles repeatedly while rendering a
+        // normal stereo waveform. Record the largest adjacent sample step.
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        params.set_profile(PROFILE_ORIGINAL);
+        let normal: Vec<f32> = (0..48_000)
+            .flat_map(|frame| {
+                let value =
+                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 48_000.0).sin() * 0.8;
+                [value, -value * 0.4]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(normal, 48_000, 2), params.clone());
+        let mut last = [0.0_f32; 2];
+        let mut max_step = 0.0_f32;
+        let mut live_peak = 0.0_f32;
+        let mut live_count = 0_usize;
+        for frame in 0..16_000 {
+            if frame == 2_000 {
+                params.set_profile(PROFILE_ASMR);
+            } else if frame == 6_000 {
+                params.set_profile(PROFILE_ORIGINAL);
+            } else if frame == 10_000 {
+                params.set_profile(PROFILE_ASMR);
+            } else if frame == 13_000 {
+                params.set_profile(PROFILE_ORIGINAL);
+            }
+            for channel in 0..2 {
+                let value = source.next().expect("synthetic source has samples");
+                assert!(value.is_finite() && value.abs() <= 1.000_001);
+                if frame > 0 {
+                    max_step = max_step.max((value - last[channel]).abs());
+                }
+                last[channel] = value;
+                live_peak = live_peak.max(value.abs());
+                live_count += 1;
+            }
+        }
+        println!("MURAN_METRIC live_switch original_to_tuned_to_original repeated frames=16000 outputs={live_count} max_abs_output={live_peak:.8} max_adjacent_step={max_step:.8} all_finite=true");
+        assert!(live_peak <= 1.000_001 && max_step < 0.25);
+    }
+
+    #[test]
+    fn pause_or_resume_generation_clears_smoothed_breath_before_next_sample() {
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        let data = antiphase(440.0, 72_000, 0.8);
+        let mut source = ProcessedSource::new(buffer(data, 48_000, 2), params.clone());
+        for _ in 0..48_000 {
+            source.next().expect("synthetic source has samples");
+        }
+        let before_pause = params.breath();
+        assert!(
+            before_pause > 0.8,
+            "synthetic loud input warms the envelope"
+        );
+        let old_epoch = params.breath_epoch();
+
+        // AudioEngine::pause/play call reset_breath. The next audible callback
+        // must begin from zero instead of releasing the pre-pause brightness.
+        params.reset_breath();
+        assert_eq!(params.breath(), 0.0);
+        // Simulate a callback that observed the old generation before pause
+        // and reaches publication only after reset: it cannot restore the level.
+        assert!(!params.publish_breath(old_epoch, before_pause));
+        assert_eq!(params.breath(), 0.0);
+        assert_ne!(params.breath_epoch(), old_epoch);
+        for _ in 0..2_048 {
+            source.next().expect("synthetic source has samples");
+        }
+        let after_resume = params.breath();
+        assert!(
+            after_resume > 0.1 && after_resume < 0.6,
+            "a fresh envelope rises from zero, not from the old {before_pause}; got {after_resume}"
+        );
     }
 }

@@ -65,3 +65,7 @@ export const CaptionIcon = (props: IconProps) => <Svg {...props}><rect x="3.5" y
 export const HeadphonesIcon = (props: IconProps) => <Svg {...props}><path d="M4.5 14v-2.7a7.5 7.5 0 0 1 15 0V14" /><rect x="3.5" y="12.5" width="3.8" height="6.5" rx="1.7" /><rect x="16.7" y="12.5" width="3.8" height="6.5" rx="1.7" /></Svg>;
 export const ToneIcon = (props: IconProps) => <Svg {...props}><path d="M4 10v4M8 7v10M12 4.5v15M16 8v8M20 10v4" /></Svg>;
 export const PinIcon = (props: IconProps) => <Svg {...props}><path d="M9 4h6M10.2 4l-.9 6.1-2.9 3.1v1.5h11.2v-1.5l-2.9-3.1L13.8 4M12 14.7V21" /></Svg>;
+export const BookmarkIcon = (props: IconProps) => <Svg {...props}><path d="M6.5 4.2h11a1 1 0 0 1 1 1v15l-6.5-4.4-6.5 4.4v-15a1 1 0 0 1 1-1Z" /></Svg>;
+export const JournalIcon = (props: IconProps) => <Svg {...props}><path d="M5.5 4.5A1.5 1.5 0 0 1 7 3h11.5v16H7a1.5 1.5 0 0 1-1.5-1.5Z" /><path d="M5.5 17.5A1.5 1.5 0 0 1 7 16h11.5M9 7.5h6M9 11h4" /></Svg>;
+export const SettingsIcon = (props: IconProps) => <Svg {...props}><path d="M4 7h8m4 0h4M4 17h4m4 0h8" /><circle cx="14" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></Svg>;
+export const SillIcon = (props: IconProps) => <Svg {...props}><rect x="3.5" y="4.5" width="17" height="15" rx="2.4" /><circle cx="8" cy="9.5" r="1.4" fill="currentColor" stroke="none" /><path d="m4.5 16.5 4.5-3.8 3.2 2.7 2.8-2.2 4.5 3.3" /></Svg>;

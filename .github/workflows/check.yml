@@ -43,6 +43,9 @@ jobs:
       - name: Install locked JavaScript dependencies
         run: npm ci
 
+      - name: Test postcard layout boundaries
+        run: npm test
+
       - name: Build frontend and type-check
         run: npm run build
 
