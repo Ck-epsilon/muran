@@ -46,13 +46,13 @@ jobs:
         shell: pwsh
         run: |
           $pkg = Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json
-          $lock = Get-Content -Raw -LiteralPath package-lock.json | ConvertFrom-Json
+          $lock = Get-Content -Raw -LiteralPath package-lock.json | ConvertFrom-Json -AsHashtable
           $tauriConfig = Get-Content -Raw -LiteralPath src-tauri/tauri.conf.json | ConvertFrom-Json
-          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $meta = cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
           $cargoPackage = $meta.packages | Where-Object { $_.name -eq "muran" } | Select-Object -First 1
           $tag = $env:GITHUB_REF_NAME
-          $versions = @($pkg.version, $lock.version, $lock.packages.''.version, $tauriConfig.version, $cargoPackage.version)
+          $versions = @($pkg.version, $lock['version'], $lock['packages']['']['version'], $tauriConfig.version, $cargoPackage.version)
           if ($versions | Where-Object { $_ -ne $pkg.version }) { throw "A package manifest disagrees with package.json: $($versions -join ', ')" }
           if ($tag -ne "v$($pkg.version)") { throw "Tag $tag does not match package version $($pkg.version)" }
           Write-Output "Releasing $tag from the matching locked package manifests."
