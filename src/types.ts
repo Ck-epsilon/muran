@@ -116,6 +116,58 @@ export type Snapshot = {
   preferences: Preferences;
 };
 
+export type TransferOption = {
+  id: string;
+  label: string;
+  format: string;
+  fileCount: number;
+  totalBytes: number;
+};
+
+export type TransferInspection = {
+  workId: string;
+  title: string;
+  suggestedFolder: string;
+  existingFolder: boolean;
+  options: TransferOption[];
+};
+
+export type TransferStatus =
+  | "downloading"
+  | "pausing"
+  | "paused"
+  | "done"
+  | "failed"
+  | "cancelling"
+  | "cancelled";
+
+export type TransferTask = {
+  id: string;
+  workId: string;
+  title: string;
+  folderName: string;
+  optionLabel: string;
+  status: TransferStatus;
+  phase: "idle" | "connecting" | "receiving" | "finishing";
+  totalBytes: number;
+  doneBytes: number;
+  speedBps: number;
+  peakBps: number;
+  filesTotal: number;
+  filesDone: number;
+  connections: number;
+  currentFile: string | null;
+  error: string | null;
+};
+
+export type TransferSummary = {
+  active: number;
+  stopping: number;
+  waiting: number;
+  finished: number;
+  total: number;
+};
+
 export type DrawerTab =
   | "tracks"
   | "art"

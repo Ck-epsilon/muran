@@ -1,0 +1,4022 @@
+//! 「收件」：把一个 asmr.one 作品地址变成一条经过校验的本地下载。
+//!
+//! The browser hands us only a work reference. The public catalogue answers
+//! with its real file tree; the user chooses one audio group and we copy those
+//! bytes directly into a staging directory inside the library. Files are only
+//! renamed into the room once every selected byte is assembled and the right
+//! length. No browser cookies, credentials or login session are involved.
+
+use reqwest::header::{
+    HeaderMap, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(crate) const INCOMING_DIR: &str = ".muran-incoming";
+const RAW_DIR: &str = "work";
+const READY_DIR: &str = "ready";
+const MAX_CONNECTIONS: usize = 8;
+const MIN_CHUNK: u64 = 512 * 1024;
+const COPY_BUFFER: usize = 128 * 1024;
+const MANIFEST_VERSION: u32 = 1;
+const PROBE_ATTEMPTS: usize = 4;
+const TRANSIENT_ATTEMPTS: u32 = 4;
+#[cfg(not(test))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const CHUNK_ATTEMPTS: u32 = 8;
+const DEFAULT_API: &[&str] = &["https://api.asmr-200.com/api", "https://api.asmr.one/api"];
+
+static TASK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferOptionView {
+    pub id: String,
+    pub label: String,
+    pub format: String,
+    pub file_count: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferInspection {
+    pub work_id: String,
+    pub title: String,
+    pub suggested_folder: String,
+    pub existing_folder: bool,
+    pub options: Vec<TransferOptionView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferFilePlan {
+    pub relative_path: String,
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferPlan {
+    pub task_id: String,
+    pub work_id: String,
+    pub title: String,
+    pub folder_name: String,
+    pub option_label: String,
+    pub files: Vec<TransferFilePlan>,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferView {
+    pub id: String,
+    pub work_id: String,
+    pub title: String,
+    pub folder_name: String,
+    pub option_label: String,
+    pub status: String,
+    /// Only meaningful while downloading: every byte is already on disk and
+    /// the worker is finishing the final assembly/organizing, not receiving.
+    pub phase: String,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub speed_bps: u64,
+    pub peak_bps: u64,
+    pub files_total: u32,
+    pub files_done: u32,
+    pub connections: u8,
+    pub current_file: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Status {
+    Downloading = 0,
+    Pausing = 1,
+    Paused = 2,
+    Done = 3,
+    Failed = 4,
+    Cancelling = 5,
+    Cancelled = 6,
+}
+
+impl Status {
+    fn parse(value: u8) -> Self {
+        match value {
+            0 => Self::Downloading,
+            1 => Self::Pausing,
+            2 => Self::Paused,
+            3 => Self::Done,
+            4 => Self::Failed,
+            5 => Self::Cancelling,
+            _ => Self::Cancelled,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading",
+            Self::Pausing => "pausing",
+            Self::Paused => "paused",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelling => "cancelling",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+struct Sampler {
+    at: Instant,
+    done: u64,
+    speed: u64,
+}
+
+struct Live {
+    status: AtomicU8,
+    done: AtomicU64,
+    /// Bytes actually received from the network in the current worker run.
+    /// Restored bytes and already assembled files update `done`, never this.
+    traffic: AtomicU64,
+    files_done: AtomicU32,
+    connections: AtomicU8,
+    peak_bps: AtomicU64,
+    current: Mutex<Option<String>>,
+    sampler: Mutex<Sampler>,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            status: AtomicU8::new(Status::Downloading as u8),
+            done: AtomicU64::new(0),
+            traffic: AtomicU64::new(0),
+            files_done: AtomicU32::new(0),
+            connections: AtomicU8::new(0),
+            peak_bps: AtomicU64::new(0),
+            current: Mutex::new(None),
+            sampler: Mutex::new(Sampler {
+                at: Instant::now(),
+                done: 0,
+                speed: 0,
+            }),
+        }
+    }
+
+    fn status(&self) -> Status {
+        Status::parse(self.status.load(Ordering::Acquire))
+    }
+
+    fn set_status(&self, status: Status) {
+        self.status.store(status as u8, Ordering::Release);
+    }
+
+    fn sample(&self) -> (u64, u64) {
+        let active = self.status() == Status::Downloading;
+        let mut sampler = lock(&self.sampler);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(sampler.at);
+        if elapsed >= Duration::from_millis(120) {
+            let done = self.traffic.load(Ordering::Relaxed);
+            if active {
+                let bytes = done.saturating_sub(sampler.done) as f64;
+                let speed = (bytes / elapsed.as_secs_f64().max(0.001)).round() as u64;
+                sampler.speed = speed;
+                let previous = self.peak_bps.load(Ordering::Relaxed);
+                if speed > previous {
+                    self.peak_bps.store(speed, Ordering::Relaxed);
+                }
+            } else {
+                sampler.speed = 0;
+            }
+            sampler.at = now;
+            sampler.done = done;
+        }
+        let speed = if active { sampler.speed } else { 0 };
+        (speed, self.peak_bps.load(Ordering::Relaxed))
+    }
+
+    fn reset_sampler(&self) {
+        let mut sampler = lock(&self.sampler);
+        sampler.at = Instant::now();
+        sampler.done = self.traffic.load(Ordering::Relaxed);
+        sampler.speed = 0;
+    }
+}
+
+/// One budget for every HTTP connection in a receive, across all files.
+/// Threads waiting for a turn do not count as connected; the permit is held
+/// only while a request is in flight, so retries and finished files yield
+/// their place to other audio instead of leaving bandwidth unused.
+struct NetworkGate {
+    active: Mutex<usize>,
+    released: Condvar,
+}
+
+struct NetworkPermit<'a> {
+    gate: &'a NetworkGate,
+    live: &'a Live,
+}
+
+impl NetworkGate {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            released: Condvar::new(),
+        }
+    }
+
+    fn enter<'a>(
+        &'a self,
+        live: &'a Live,
+        control: &Control,
+        abort: &AtomicBool,
+    ) -> Result<NetworkPermit<'a>, String> {
+        let mut active = lock(&self.active);
+        loop {
+            if control.stopped() {
+                return Err("paused".into());
+            }
+            if abort.load(Ordering::Acquire) {
+                return Err("stopped".into());
+            }
+            if *active < MAX_CONNECTIONS {
+                *active += 1;
+                live.connections.fetch_add(1, Ordering::Relaxed);
+                return Ok(NetworkPermit { gate: self, live });
+            }
+            let (next, _) = self
+                .released
+                .wait_timeout(active, Duration::from_millis(30))
+                .map_err(|_| "连接调度意外停止了".to_string())?;
+            active = next;
+        }
+    }
+}
+
+impl Drop for NetworkPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.gate.active);
+        *active = active.saturating_sub(1);
+        self.live.connections.fetch_sub(1, Ordering::Relaxed);
+        drop(active);
+        self.gate.released.notify_one();
+    }
+}
+
+struct Control {
+    pause: AtomicBool,
+    cancel: AtomicBool,
+}
+
+impl Control {
+    fn new() -> Self {
+        Self {
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.pause.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire)
+    }
+}
+
+struct Task {
+    plan: TransferPlan,
+    root: PathBuf,
+    live: Arc<Live>,
+    control: Option<Arc<Control>>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl Task {
+    fn view(&self) -> TransferView {
+        let status = self.live.status();
+        let done = self
+            .live
+            .done
+            .load(Ordering::Relaxed)
+            .min(self.plan.total_bytes);
+        let (speed, peak) = self.live.sample();
+        let connections = if status == Status::Downloading {
+            self.live.connections.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let phase = if status != Status::Downloading {
+            "idle"
+        } else if connections > 0 {
+            "receiving"
+        } else if done >= self.plan.total_bytes {
+            "finishing"
+        } else {
+            "connecting"
+        };
+        TransferView {
+            id: self.plan.task_id.clone(),
+            work_id: self.plan.work_id.clone(),
+            title: self.plan.title.clone(),
+            folder_name: self.plan.folder_name.clone(),
+            option_label: self.plan.option_label.clone(),
+            status: status.as_str().into(),
+            phase: phase.into(),
+            total_bytes: self.plan.total_bytes,
+            done_bytes: if status == Status::Done {
+                self.plan.total_bytes
+            } else {
+                done
+            },
+            speed_bps: speed,
+            peak_bps: peak,
+            files_total: self.plan.files.len() as u32,
+            files_done: self.live.files_done.load(Ordering::Relaxed),
+            connections,
+            current_file: lock(&self.live.current).clone(),
+            error: lock(&self.error).clone(),
+        }
+    }
+
+    fn staging(&self) -> PathBuf {
+        self.root.join(INCOMING_DIR).join(&self.plan.task_id)
+    }
+}
+
+struct Inner {
+    tasks: Mutex<Vec<Task>>,
+}
+
+#[derive(Clone)]
+pub struct Transfers {
+    inner: Arc<Inner>,
+}
+
+impl Transfers {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                tasks: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    pub fn views(&self) -> Vec<TransferView> {
+        lock(&self.inner.tasks).iter().map(Task::view).collect()
+    }
+
+    /// Tasks left by a previous process are paused, never silently continued
+    /// on launch. Their completed byte ranges remain on disk for the user to
+    /// resume with one click.
+    pub fn recover(&self, root: &Path) {
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let incoming = root.join(INCOMING_DIR);
+        let Ok(entries) = fs::read_dir(&incoming) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let directory = entry.path();
+            let Some(name) = directory.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(directory.join("manifest.json")) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else {
+                continue;
+            };
+            if manifest.version != MANIFEST_VERSION
+                || manifest.plan.task_id != name
+                || !valid_plan(&manifest.plan)
+            {
+                continue;
+            }
+            // `ready` is created with the task and stays present while bytes are
+            // downloading or being organized. Its absence plus a library folder
+            // means the final rename happened, including when the process died
+            // before it could persist `done` or clean the staging directory.
+            let promoted_without_ready = !directory.join(READY_DIR).exists()
+                && root.join(&manifest.plan.folder_name).is_dir();
+            let committed = manifest.status == "done" || promoted_without_ready;
+            let ending_cancel = matches!(manifest.status.as_str(), "cancelled" | "cancelling")
+                && !promoted_without_ready;
+            if committed || ending_cancel {
+                // The final folder is already committed. A transient file
+                // lock may have prevented cleanup, or the process may have
+                // stopped between rename and the committed manifest write.
+                // Finish housekeeping, never resurrect it as a paused task.
+                if let Err(error) = cleanup_task_directory(&directory) {
+                    // A persistent lock or permission problem must not hide
+                    // the leftover staging forever. Restore a terminal card
+                    // whose dismiss action is the explicit cleanup retry.
+                    if lock(&self.inner.tasks)
+                        .iter()
+                        .any(|task| task.plan.task_id == manifest.plan.task_id)
+                    {
+                        continue;
+                    }
+                    let live = Arc::new(Live::new());
+                    let (done, files_done) = progress_on_disk(&directory, &manifest.plan);
+                    if committed {
+                        live.set_status(Status::Done);
+                        live.done
+                            .store(manifest.plan.total_bytes, Ordering::Relaxed);
+                        live.files_done
+                            .store(manifest.plan.files.len() as u32, Ordering::Relaxed);
+                    } else {
+                        live.set_status(Status::Cancelled);
+                        live.done.store(done, Ordering::Relaxed);
+                        live.files_done.store(files_done, Ordering::Relaxed);
+                    }
+                    live.reset_sampler();
+                    let message = if committed {
+                        manifest.error.unwrap_or_else(|| {
+                            format!(
+                                "作品已经完整入馆，但临时文件仍没清干净（{error}）。可以点「重试清理」；下次启动也会再试。"
+                            )
+                        })
+                    } else {
+                        format!(
+                            "收件已经取消，但临时文件仍没清干净（{error}）。可以点「重试清理」；下次启动也会再试。"
+                        )
+                    };
+                    lock(&self.inner.tasks).push(Task {
+                        root: root.clone(),
+                        plan: manifest.plan,
+                        live,
+                        control: None,
+                        error: Arc::new(Mutex::new(Some(message))),
+                    });
+                }
+                continue;
+            }
+            if lock(&self.inner.tasks)
+                .iter()
+                .any(|task| task.plan.task_id == manifest.plan.task_id)
+            {
+                continue;
+            }
+            let live = Arc::new(Live::new());
+            live.set_status(Status::Paused);
+            let (done, files_done) = progress_on_disk(&directory, &manifest.plan);
+            live.done.store(done, Ordering::Relaxed);
+            live.files_done.store(files_done, Ordering::Relaxed);
+            live.reset_sampler();
+            let message = manifest.error.or_else(|| {
+                Some("上次离开时还没收完，已经替你留在原地。点「接着收」就能续上。".into())
+            });
+            lock(&self.inner.tasks).push(Task {
+                root: root.clone(),
+                plan: manifest.plan,
+                live,
+                control: None,
+                error: Arc::new(Mutex::new(message)),
+            });
+        }
+    }
+
+    pub fn start(
+        &self,
+        root: &Path,
+        plan: TransferPlan,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<TransferView, String> {
+        if !valid_plan(&plan) {
+            return Err("收件目录的信息不完整，请重新把作品地址拖进来。".into());
+        }
+        let root = fs::canonicalize(root).map_err(|_| "聆听文件夹现在打不开。".to_string())?;
+        let mut tasks = lock(&self.inner.tasks);
+        if tasks.iter().any(|task| {
+            task.plan.task_id == plan.task_id
+                || (task.root == root
+                    && task.plan.folder_name == plan.folder_name
+                    && matches!(
+                        task.live.status(),
+                        Status::Downloading | Status::Pausing | Status::Paused | Status::Failed
+                    ))
+        }) {
+            return Err("这部作品已经有一份下载在原地，请先从收件里接着收或取消它。".into());
+        }
+        let staging = root.join(INCOMING_DIR).join(&plan.task_id);
+        fs::create_dir_all(staging.join(RAW_DIR))
+            .and_then(|()| fs::create_dir_all(staging.join(READY_DIR)))
+            .map_err(|error| format!("没能准备收件目录：{error}"))?;
+        let live = Arc::new(Live::new());
+        let control = Arc::new(Control::new());
+        let task = Task {
+            plan: plan.clone(),
+            root: root.clone(),
+            live: live.clone(),
+            control: Some(control.clone()),
+            error: Arc::new(Mutex::new(None)),
+        };
+        if let Err(error) = persist_task(&task) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("没能记下这次收件：{error}"));
+        }
+        let view = task.view();
+        tasks.push(task);
+        let inner = self.inner.clone();
+        let id = plan.task_id;
+        let worker_id = id.clone();
+        let spawn = thread::Builder::new()
+            .name("muran-receive".into())
+            .spawn(move || worker_main(inner, &worker_id, control, on_complete));
+        if let Err(error) = spawn {
+            tasks.retain(|task| task.plan.task_id != id);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("没能开始收件：{error}"));
+        }
+        Ok(view)
+    }
+
+    pub fn pause(&self, id: &str) -> Result<(), String> {
+        // The worker commits terminal states under this same lock. Setting the
+        // flag and moving a still-running task to pausing in one critical
+        // section cannot hit a retired worker from an earlier run.
+        let tasks = lock(&self.inner.tasks);
+        let task = tasks
+            .iter()
+            .find(|task| task.plan.task_id == id)
+            .ok_or_else(|| "这件已经没有在收件台上了。".to_string())?;
+        if let Some(control) = &task.control {
+            let _ = task.live.status.compare_exchange(
+                Status::Downloading as u8,
+                Status::Pausing as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if task.live.status() == Status::Pausing {
+                control.pause.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resume(
+        &self,
+        id: &str,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
+        let (root, plan, live, control) = {
+            let mut tasks = lock(&self.inner.tasks);
+            let index = tasks
+                .iter()
+                .position(|task| task.plan.task_id == id)
+                .ok_or_else(|| "这件已经没有在收件台上了。".to_string())?;
+            if tasks[index].control.is_some()
+                || !matches!(tasks[index].live.status(), Status::Paused | Status::Failed)
+            {
+                return Ok(());
+            }
+            let root = tasks[index].root.clone();
+            let folder = tasks[index].plan.folder_name.clone();
+            if tasks.iter().enumerate().any(|(other_index, other)| {
+                other_index != index
+                    && other.root == root
+                    && other.plan.folder_name == folder
+                    && matches!(
+                        other.live.status(),
+                        Status::Downloading | Status::Pausing | Status::Paused | Status::Failed
+                    )
+            }) {
+                return Err("同一部作品已经另有一份在收件，请先处理那一份。".into());
+            }
+            let task = &mut tasks[index];
+            *lock(&task.error) = None;
+            let live = task.live.clone();
+            live.set_status(Status::Downloading);
+            live.reset_sampler();
+            let control = Arc::new(Control::new());
+            task.control = Some(control.clone());
+            (root, task.plan.clone(), live.clone(), control)
+        };
+        let fresh = Task {
+            plan: plan.clone(),
+            root: root.clone(),
+            live,
+            control: Some(control.clone()),
+            error: Arc::new(Mutex::new(None)),
+        };
+        if let Err(message) = persist_task(&fresh) {
+            let mut tasks = lock(&self.inner.tasks);
+            if let Some(task) = tasks.iter_mut().find(|task| task.plan.task_id == id) {
+                task.live.set_status(Status::Failed);
+                task.control = None;
+                *lock(&task.error) = Some(message);
+            }
+            return Err("没能继续这次收件，请检查数据目录权限。".into());
+        }
+        let inner = self.inner.clone();
+        let owned_id = id.to_string();
+        if let Err(error) = thread::Builder::new()
+            .name("muran-receive".into())
+            .spawn(move || worker_main(inner, &owned_id, control, on_complete))
+        {
+            let mut tasks = lock(&self.inner.tasks);
+            if let Some(task) = tasks.iter_mut().find(|task| task.plan.task_id == id) {
+                task.live.set_status(Status::Failed);
+                task.control = None;
+                *lock(&task.error) = Some(format!("没能继续收件：{error}"));
+            }
+            return Err("没能继续这次收件。".into());
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        let staging = {
+            let tasks = lock(&self.inner.tasks);
+            let task = tasks
+                .iter()
+                .find(|task| task.plan.task_id == id)
+                .ok_or_else(|| "这件已经没有在收件台上了。".to_string())?;
+            let status = task.live.status();
+            if matches!(status, Status::Done | Status::Cancelled) {
+                return Ok(());
+            }
+            if let Some(control) = &task.control {
+                // The worker commits terminal states under this same lock.
+                // Flags first: once it sees them it owns the cleanup and the
+                // final Cancelled (or an already-committed success) state.
+                control.cancel.store(true, Ordering::Release);
+                control.pause.store(true, Ordering::Release);
+                task.live.set_status(Status::Cancelling);
+                return Ok(());
+            }
+            // A workerless task is paused or failed. Pausing/cancelling here
+            // makes a concurrent second cancel/resume a no-op until cleanup
+            // finishes, without holding the manager lock over disk I/O.
+            if status == Status::Cancelling {
+                return Ok(());
+            }
+            task.live.set_status(Status::Cancelling);
+            task.staging()
+        };
+        if let Err(error) = cleanup_task_directory(&staging) {
+            let message =
+                format!("收件已经取消，但没能清掉未收完的暂存：{error}。可以点「重试清理」。");
+            let tasks = lock(&self.inner.tasks);
+            if let Some(task) = tasks.iter().find(|task| task.plan.task_id == id) {
+                if task.control.is_none() && task.live.status() == Status::Cancelling {
+                    // The transfer has stopped and was explicitly discarded.
+                    // A leftover directory is a cleanup warning on a terminal
+                    // card, never a retryable transfer or a paused task.
+                    task.live.set_status(Status::Cancelled);
+                    task.live.connections.store(0, Ordering::Relaxed);
+                    *lock(&task.live.current) = None;
+                    *lock(&task.error) = Some(message.clone());
+                    let _ = persist_task(task);
+                }
+            }
+            return Err(message);
+        }
+        let tasks = lock(&self.inner.tasks);
+        if let Some(task) = tasks.iter().find(|task| task.plan.task_id == id) {
+            if task.control.is_none() && task.live.status() == Status::Cancelling {
+                task.live.set_status(Status::Cancelled);
+                task.live.connections.store(0, Ordering::Relaxed);
+                *lock(&task.live.current) = None;
+                *lock(&task.error) = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dismiss(&self, id: &str) -> Result<(), String> {
+        let mut tasks = lock(&self.inner.tasks);
+        let Some(index) = tasks.iter().position(|task| task.plan.task_id == id) else {
+            return Ok(());
+        };
+        if tasks[index].control.is_some()
+            || matches!(
+                tasks[index].live.status(),
+                Status::Downloading | Status::Pausing | Status::Paused | Status::Cancelling
+            )
+        {
+            return Err("这件还在收件，先取消它或等它收完。".into());
+        }
+        let staging = tasks[index].staging();
+        cleanup_task_directory(&staging).map_err(|error| {
+            format!("没能清掉这件收件的暂存：{error}。可以稍后再点一次「重试清理」。")
+        })?;
+        tasks.remove(index);
+        Ok(())
+    }
+
+    pub fn pause_for_shutdown(&self) {
+        let tasks = lock(&self.inner.tasks);
+        for task in tasks.iter() {
+            if let Some(control) = &task.control {
+                control.pause.store(true, Ordering::Release);
+                let _ = task.live.status.compare_exchange(
+                    Status::Downloading as u8,
+                    Status::Pausing as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    version: u32,
+    plan: TransferPlan,
+    status: String,
+    error: Option<String>,
+}
+
+fn manifest_path(staging: &Path) -> PathBuf {
+    staging.join("manifest.json")
+}
+
+fn progress_on_disk(staging: &Path, plan: &TransferPlan) -> (u64, u32) {
+    let work = staging.join(RAW_DIR);
+    let parts = staging.join("parts");
+    let mut done = 0u64;
+    let mut files_done = 0u32;
+    for (index, file) in plan.files.iter().enumerate() {
+        let target = work.join(&file.relative_path);
+        if target
+            .metadata()
+            .map(|meta| meta.len() == file.size)
+            .unwrap_or(false)
+        {
+            done = done.saturating_add(file.size);
+            files_done = files_done.saturating_add(1);
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(parts.join(index.to_string())) {
+            let partial: u64 = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum();
+            done = done.saturating_add(partial.min(file.size));
+        }
+    }
+    (done.min(plan.total_bytes), files_done)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temporary = path.with_extension("json.tmp");
+    let mut file = File::create(&temporary).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let replace = temporary
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let destination = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        // Unlike remove-then-rename, this replaces the old manifest in one
+        // filesystem operation. A crash leaves either the previous complete
+        // manifest or the new one, never a gap in which both are missing.
+        let moved = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
+                replace.as_ptr(),
+                destination.as_ptr(),
+                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
+                    | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&temporary, path).map_err(|error| error.to_string())
+    }
+}
+
+fn persist_task(task: &Task) -> Result<(), String> {
+    let staging = task.staging();
+    fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        plan: task.plan.clone(),
+        status: task.live.status().as_str().into(),
+        error: lock(&task.error).clone(),
+    };
+    let text = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+    write_atomic(&manifest_path(&staging), &text)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn api_bases() -> Vec<String> {
+    if let Ok(explicit) = std::env::var("MURAN_ASMR_API_BASE") {
+        let explicit = explicit.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            return vec![explicit.to_string()];
+        }
+    }
+    DEFAULT_API.iter().map(|value| value.to_string()).collect()
+}
+
+fn api_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("Muran/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(22))
+        .build()
+        .map_err(|error| format!("没能准备网络连接：{}", error.without_url()))
+}
+
+fn download_client() -> Result<reqwest::blocking::Client, String> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("音频地址转接次数太多")
+        } else if valid_media_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("音频地址转到了未获允许的来源")
+        }
+    });
+    reqwest::blocking::Client::builder()
+        .user_agent(concat!("Muran/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(redirects)
+        .build()
+        .map_err(|error| format!("没能准备下载连接：{}", error.without_url()))
+}
+
+fn api_json(path: &str) -> Result<Value, String> {
+    let client = api_client()?;
+    let mut last = "没有收到回答".to_string();
+    for base in api_bases() {
+        let url = format!("{}{}", base.trim_end_matches('/'), path);
+        match client.get(&url).send() {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    match response.json::<Value>() {
+                        Ok(value) => return Ok(value),
+                        Err(_) => {
+                            last = "目录服务回了一段读不懂的内容".into();
+                        }
+                    }
+                } else if status.as_u16() == 404 {
+                    return Err("公开目录里没有这部作品，可能编号有误或已经下架。".into());
+                } else if status.as_u16() == 400 {
+                    return Err("这个作品编号没有被公开目录接受。".into());
+                } else {
+                    last = format!("目录服务暂时回复 {}", status.as_u16());
+                }
+            }
+            Err(error) => {
+                last = if error.is_timeout() {
+                    "目录服务响应超时".into()
+                } else {
+                    "这一侧连不上目录服务".into()
+                };
+            }
+        }
+    }
+    Err(format!(
+        "没能读到 asmr.one 的公开目录（{last}）。请检查网络后再拖一次。"
+    ))
+}
+
+fn normalize_work_id(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_matches('/');
+    let (prefix, digits) = if raw
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|value| value.eq_ignore_ascii_case(b"rj"))
+    {
+        (&raw[..2], &raw[2..])
+    } else {
+        ("", raw)
+    };
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<u32>().ok()?;
+    let _ = prefix;
+    Some(format!("RJ{number:08}"))
+}
+
+fn allowed_work_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "asmr.one"
+        || host == "www.asmr.one"
+        || host == "api.asmr.one"
+        || host == "asmr-200.com"
+        || host.ends_with(".asmr-200.com")
+        || host == "asmr-200.com."
+}
+
+/// Take the first public asmr.one work reference out of a URI-list / plain
+/// text / small HTML fragment. We deliberately do not accept arbitrary URLs as
+/// work references; direct media links are a separate capability.
+pub fn parse_work_reference(input: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut cursor = 0;
+    while let Some(relative) = lower[cursor..].find("http") {
+        let start = cursor + relative;
+        let mut end = start;
+        while end < bytes.len() {
+            let ch = lower[end..].chars().next()?;
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '}') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        cursor = end.max(start + 4);
+        let mut token = lower[start..end]
+            .trim_end_matches([',', '.', ';'])
+            .to_string();
+        if let Some(index) = token.find("asmr.one/work/") {
+            token = format!("https://{}", &token[index..]);
+        } else if let Some(index) = token.find("asmr-200.com/work/") {
+            token = format!("https://{}", &token[index..]);
+        }
+        let Ok(url) = reqwest::Url::parse(&token) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        let Some(host) = url.host_str() else {
+            continue;
+        };
+        if !allowed_work_host(host) {
+            continue;
+        }
+        let segments: Vec<&str> = url.path_segments()?.collect();
+        for pair in segments.windows(2) {
+            if pair[0].eq_ignore_ascii_case("work") {
+                if let Some(id) = normalize_work_id(pair[1]) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    let trimmed = input.trim();
+    if trimmed.len() >= 3
+        && trimmed
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"rj"))
+        && trimmed.bytes().skip(2).all(|byte| byte.is_ascii_digit())
+    {
+        return normalize_work_id(trimmed);
+    }
+    None
+}
+
+fn sanitize_component(raw: &str, fallback: &str, limit: usize) -> String {
+    let mut clean = String::new();
+    for character in raw.trim().chars() {
+        if character.is_control()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            )
+        {
+            clean.push('_');
+        } else {
+            clean.push(character);
+        }
+    }
+    let clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
+    let mut shortened: String = clean.chars().take(limit).collect();
+    if shortened.is_empty() || shortened == "." || shortened == ".." {
+        shortened = fallback.to_string();
+    }
+    shortened = shortened.trim_end_matches(['.', ' ']).to_string();
+    if shortened.is_empty() {
+        shortened = fallback.to_string();
+    }
+    let stem = shortened
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if reserved.contains(&stem.as_str()) || shortened.chars().all(|character| character == '.') {
+        shortened.insert(0, '_');
+    }
+    shortened
+}
+
+fn sanitize_file(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let (stem, extension) = match trimmed.rsplit_once('.') {
+        Some((stem, extension))
+            if !extension.is_empty()
+                && extension.len() <= 8
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) =>
+        {
+            (stem, Some(extension.to_ascii_lowercase()))
+        }
+        _ => (trimmed, None),
+    };
+    let mut safe = sanitize_component(stem, fallback, 96);
+    if let Some(extension) = extension {
+        safe.push('.');
+        safe.push_str(&extension);
+    }
+    if safe.ends_with('.') || safe.ends_with(' ') {
+        safe.push('_');
+    }
+    safe
+}
+
+fn safe_relative(path: &str) -> bool {
+    let path = Path::new(path);
+    path.components().count() > 0
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn valid_media_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url
+        .host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return false;
+    };
+    if url.scheme() == "https" && url.port_or_known_default() == Some(443) {
+        return ["kiko-play-niptan.one", "asmr.one", "asmr-200.com"]
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")));
+    }
+    if url.scheme() == "http"
+        && (cfg!(test)
+            || std::env::var_os("MURAN_TRANSFER_ALLOW_LOCAL").is_some_and(|value| value == "1"))
+    {
+        return matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    }
+    false
+}
+
+fn valid_plan(plan: &TransferPlan) -> bool {
+    let task_ok = !plan.task_id.is_empty()
+        && plan
+            .task_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && plan.folder_name != "."
+        && plan.folder_name != ".."
+        && !plan.folder_name.contains(['/', '\\'])
+        && !plan.files.is_empty();
+    let total = plan
+        .files
+        .iter()
+        .try_fold(0u64, |sum, file| sum.checked_add(file.size));
+    task_ok
+        && total == Some(plan.total_bytes)
+        && plan.files.iter().all(|file| {
+            file.size > 0 && safe_relative(&file.relative_path) && valid_media_url(&file.url)
+        })
+}
+
+#[derive(Clone)]
+struct RawLeaf {
+    parents: Vec<String>,
+    title: String,
+    url: String,
+    size: u64,
+}
+
+#[derive(Clone)]
+struct RawGroup {
+    id: String,
+    parents: Vec<String>,
+    leaves: Vec<RawLeaf>,
+}
+
+struct Catalog {
+    work_id: String,
+    title: String,
+    options: Vec<RawGroup>,
+    views: Vec<TransferOptionView>,
+}
+
+fn collect_leaves(
+    node: &Value,
+    parents: &mut Vec<String>,
+    leaves: &mut Vec<RawLeaf>,
+) -> Result<(), String> {
+    if let Some(nodes) = node.as_array() {
+        for child in nodes {
+            collect_leaves(child, parents, leaves)?;
+        }
+        return Ok(());
+    }
+    let Some(object) = node.as_object() else {
+        return Ok(());
+    };
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "folder" {
+        let title = object
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("未命名");
+        parents.push(title.to_string());
+        if let Some(children) = object.get("children") {
+            collect_leaves(children, parents, leaves)?;
+        }
+        parents.pop();
+        return Ok(());
+    }
+    if kind != "audio" {
+        return Ok(());
+    }
+    let Some(title) = object.get("title").and_then(Value::as_str) else {
+        return Err("音轨目录里有一项没有文件名。".into());
+    };
+    let Some(url) = object.get("mediaDownloadUrl").and_then(Value::as_str) else {
+        return Err("音轨目录里有一项没有下载地址。".into());
+    };
+    if !valid_media_url(url) {
+        return Err("音轨地址不是安全的 HTTPS 地址，这部作品没有开始下载。".into());
+    }
+    let size = object
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "音轨目录里有一项没有大小。".to_string())?;
+    if size == 0 {
+        return Err("音轨目录里有一项是空文件，这部作品没有开始下载。".into());
+    }
+    leaves.push(RawLeaf {
+        parents: parents.clone(),
+        title: title.to_string(),
+        url: url.to_string(),
+        size,
+    });
+    Ok(())
+}
+
+fn format_names(leaves: &[RawLeaf]) -> String {
+    let mut names = Vec::new();
+    for leaf in leaves {
+        let extension = leaf
+            .title
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_uppercase())
+            .unwrap_or_default();
+        if !extension.is_empty() && !names.contains(&extension) {
+            names.push(extension);
+        }
+    }
+    if names.is_empty() {
+        "音频".into()
+    } else {
+        names.join(" + ")
+    }
+}
+
+fn build_catalog(work_id: &str, title: &str, tree: &Value) -> Result<Catalog, String> {
+    let mut leaves = Vec::new();
+    collect_leaves(tree, &mut Vec::new(), &mut leaves)?;
+    if leaves.is_empty() {
+        return Err("公开目录里没有这部作品的可下载音轨。".into());
+    }
+    let mut options: Vec<RawGroup> = Vec::new();
+    for leaf in leaves {
+        if let Some(existing) = options
+            .iter_mut()
+            .find(|group| group.parents == leaf.parents)
+        {
+            existing.leaves.push(leaf);
+        } else {
+            options.push(RawGroup {
+                id: format!("group-{}", options.len()),
+                parents: leaf.parents.clone(),
+                leaves: vec![leaf],
+            });
+        }
+    }
+    let mut views = Vec::new();
+    for group in &options {
+        let total_bytes = group
+            .leaves
+            .iter()
+            .try_fold(0u64, |sum, leaf| sum.checked_add(leaf.size))
+            .ok_or_else(|| "这些音频加起来超出了可下载的大小。".to_string())?;
+        let label = if group.parents.is_empty() {
+            "音轨".to_string()
+        } else {
+            group
+                .parents
+                .iter()
+                .map(|part| sanitize_component(part, "文件夹", 60))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        views.push(TransferOptionView {
+            id: group.id.clone(),
+            label,
+            format: format_names(&group.leaves),
+            file_count: group.leaves.len() as u32,
+            total_bytes,
+        });
+    }
+    Ok(Catalog {
+        work_id: work_id.to_string(),
+        title: if title.trim().is_empty() {
+            work_id.to_string()
+        } else {
+            title.trim().chars().take(180).collect()
+        },
+        options,
+        views,
+    })
+}
+
+fn fetch_catalog(input: &str) -> Result<Catalog, String> {
+    let work_id = parse_work_reference(input).ok_or_else(|| {
+        "没有从拖进来的内容里认出 asmr.one 的作品地址。请拖作品页的地址（像 asmr.one/work/RJ……）或 RJ 编号。".to_string()
+    })?;
+    let numeric = work_id.trim_start_matches("RJ");
+    let info = api_json(&format!("/workInfo/{work_id}"))?;
+    let tree = api_json(&format!("/tracks/{numeric}"))?;
+    let title = info
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or(work_id.as_str());
+    build_catalog(&work_id, title, &tree)
+}
+
+fn base_folder_name(work_id: &str, title: &str) -> String {
+    let suffix = sanitize_component(title, "作品", 58);
+    if suffix.is_empty() || suffix == work_id {
+        work_id.to_string()
+    } else {
+        format!("{work_id} {suffix}")
+    }
+}
+
+fn existing_folder(root: &Path, work_id: &str) -> bool {
+    fs::read_dir(root)
+        .map(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .to_ascii_uppercase()
+                        .starts_with(work_id)
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub fn inspect_work(root: &Path, input: &str) -> Result<TransferInspection, String> {
+    if !root.is_dir() {
+        return Err("先选一个有音频的聆听文件夹，再把作品拖进来。".into());
+    }
+    let catalog = fetch_catalog(input)?;
+    Ok(TransferInspection {
+        existing_folder: existing_folder(root, &catalog.work_id),
+        suggested_folder: base_folder_name(&catalog.work_id, &catalog.title),
+        work_id: catalog.work_id,
+        title: catalog.title,
+        options: catalog.views,
+    })
+}
+
+fn unique_folder(root: &Path, wanted: &str) -> String {
+    let root = root.join(wanted);
+    if !root.exists() {
+        return wanted.to_string();
+    }
+    for number in 2..10_000u32 {
+        let candidate = format!("{wanted} ({number})");
+        if !root.with_file_name(&candidate).exists() {
+            return candidate;
+        }
+    }
+    wanted.to_string()
+}
+
+pub fn plan_work(root: &Path, input: &str, option_id: &str) -> Result<TransferPlan, String> {
+    if !root.is_dir() {
+        return Err("聆听文件夹现在打不开，先把收件台留在这里，重新选择文件夹后再试。".into());
+    }
+    let catalog = fetch_catalog(input)?;
+    let option = catalog
+        .options
+        .iter()
+        .find(|option| option.id == option_id)
+        .ok_or_else(|| "这份目录已经变了，请重新把作品地址拖进来再选一次。".to_string())?;
+    let incoming = format!(
+        "{:x}{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        TASK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let folder_name = unique_folder(root, &base_folder_name(&catalog.work_id, &catalog.title));
+    let mut used: HashSet<String> = HashSet::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    for file_index in 0..option.leaves.len() {
+        let leaf = &option.leaves[file_index];
+        let path_parts: Vec<String> = leaf
+            .parents
+            .iter()
+            .map(|part| sanitize_component(part, "文件夹", 72))
+            .collect();
+        let mut name = sanitize_file(&leaf.title, &format!("音轨-{}", file_index + 1));
+        let mut relative = path_parts.join("/");
+        loop {
+            let candidate = if relative.is_empty() {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if used.insert(candidate.to_ascii_lowercase()) {
+                break;
+            }
+            let (stem, extension) = name
+                .rsplit_once('.')
+                .map(|(stem, extension)| (stem.to_string(), format!(".{extension}")))
+                .unwrap_or((name.clone(), String::new()));
+            name = format!("{stem} ({}){extension}", used.len() + 1);
+            relative = path_parts.join("/");
+        }
+        let relative_path = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        let subtotal = total_bytes
+            .checked_add(leaf.size)
+            .ok_or_else(|| "这些音频加起来超出了可下载的大小。".to_string())?;
+        total_bytes = subtotal;
+        files.push(TransferFilePlan {
+            relative_path,
+            url: leaf.url.clone(),
+            size: leaf.size,
+        });
+    }
+    let label = catalog
+        .views
+        .iter()
+        .find(|view| view.id == option_id)
+        .map(|view| view.label.clone())
+        .unwrap_or_else(|| "音轨".into());
+    let plan = TransferPlan {
+        task_id: format!("receive-{incoming}"),
+        work_id: catalog.work_id,
+        title: catalog.title,
+        folder_name,
+        option_label: label,
+        files,
+        total_bytes,
+    };
+    if !valid_plan(&plan) {
+        return Err("这份目录里的文件信息没有通过检查，没有开始下载。".into());
+    }
+    Ok(plan)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Validator {
+    Etag(String),
+}
+
+impl Validator {
+    fn from_headers(headers: &HeaderMap) -> Option<Self> {
+        let value = headers.get(ETAG)?.to_str().ok()?.trim();
+        // Only a syntactically valid strong entity tag can prove that two
+        // byte ranges represent the same octets. A weak tag only promises
+        // semantic equivalence, and a timestamp is not a strong validator.
+        if value.len() < 2
+            || value.starts_with("W/")
+            || value.starts_with("w/")
+            || !value.starts_with('"')
+            || !value.ends_with('"')
+        {
+            return None;
+        }
+        Some(Validator::Etag(value.to_string()))
+    }
+
+    fn marker(&self) -> String {
+        match self {
+            Validator::Etag(value) => format!("etag:{value}"),
+        }
+    }
+
+    fn if_range(&self) -> Option<&str> {
+        match self {
+            Validator::Etag(value) => Some(value),
+        }
+    }
+
+    fn matches(&self, headers: &HeaderMap) -> bool {
+        let value = headers.get(ETAG).and_then(|value| value.to_str().ok());
+        matches!(self, Validator::Etag(expected) if value == Some(expected.as_str()))
+    }
+}
+
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(Duration::from_secs(seconds.min(10)))
+}
+
+/// Sleep in small slices so pausing, cancelling or a failure in another file
+/// ends a retry wait promptly instead of making the user wait out the backoff.
+fn wait_before_retry(delay: Duration, control: &Control, abort: &AtomicBool) -> Result<(), String> {
+    let deadline = Instant::now() + delay;
+    loop {
+        if control.stopped() {
+            return Err("paused".into());
+        }
+        if abort.load(Ordering::Acquire) {
+            return Err("stopped".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(40)));
+    }
+}
+
+enum ProbeOutcome {
+    Ready((u64, bool, Option<Validator>)),
+    Retry(String, Option<Duration>),
+    Permanent(String),
+}
+
+fn probe_once(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    live: &Live,
+    control: &Control,
+    gate: &NetworkGate,
+    abort: &AtomicBool,
+) -> Result<ProbeOutcome, String> {
+    fn read_result(
+        response: &reqwest::blocking::Response,
+    ) -> Option<(u64, bool, Option<Validator>)> {
+        let status = response.status();
+        if !status.is_success() {
+            return None;
+        }
+        let headers = response.headers();
+        let range = headers
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok());
+        let total = range
+            .and_then(|value| {
+                value
+                    .rsplit_once('/')
+                    .and_then(|(_, total)| total.trim().parse::<u64>().ok())
+            })
+            .or_else(|| {
+                headers
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .filter(|total| *total > 0)?;
+        let ranges = status == reqwest::StatusCode::PARTIAL_CONTENT
+            || headers
+                .get(reqwest::header::ACCEPT_RANGES)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_ascii_lowercase().contains("bytes"))
+                .unwrap_or(false);
+        Some((total, ranges, Validator::from_headers(headers)))
+    }
+    let head = {
+        let _connection = gate.enter(live, control, abort)?;
+        client
+            .head(url)
+            .header(RANGE, "bytes=0-0")
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+    };
+    let head = match head {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(ProbeOutcome::Retry(
+                format!("没能连上音频所在的服务器：{}", error.without_url()),
+                None,
+            ));
+        }
+    };
+    if let Some(result) = read_result(&head) {
+        return Ok(ProbeOutcome::Ready(result));
+    }
+    let head_status = head.status();
+    let header_wait = retry_after(head.headers());
+    drop(head);
+    if retryable_status(head_status) {
+        return Ok(ProbeOutcome::Retry(
+            format!(
+                "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                head_status.as_u16()
+            ),
+            header_wait,
+        ));
+    }
+    // Some object stores reject HEAD or omit Content-Length on it, but give
+    // the length on a ranged GET. Pull only the headers and close the body
+    // without consuming a single media byte.
+    let response = {
+        let _connection = gate.enter(live, control, abort)?;
+        client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(ProbeOutcome::Retry(
+                format!("没能连上音频所在的服务器：{}", error.without_url()),
+                None,
+            ));
+        }
+    };
+    if let Some(result) = read_result(&response) {
+        return Ok(ProbeOutcome::Ready(result));
+    }
+    let status = response.status();
+    let header_wait = retry_after(response.headers());
+    if retryable_status(status) {
+        return Ok(ProbeOutcome::Retry(
+            format!(
+                "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                status.as_u16()
+            ),
+            header_wait,
+        ));
+    }
+    Ok(ProbeOutcome::Permanent(format!(
+        "音频服务器没有接受这次下载（HTTP {}）。",
+        status.as_u16()
+    )))
+}
+
+fn probe(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    live: &Live,
+    control: &Control,
+    gate: &NetworkGate,
+    abort: &AtomicBool,
+) -> Result<(u64, bool, Option<Validator>), String> {
+    let mut last_error = "没能读到音频文件的目录信息".to_string();
+    for attempt in 0..PROBE_ATTEMPTS {
+        match probe_once(client, url, live, control, gate, abort)? {
+            ProbeOutcome::Ready(result) => return Ok(result),
+            ProbeOutcome::Permanent(error) => return Err(error),
+            ProbeOutcome::Retry(error, hint) => {
+                last_error = error;
+                if attempt + 1 < PROBE_ATTEMPTS {
+                    let delay =
+                        hint.unwrap_or_else(|| Duration::from_millis(350 * (attempt as u64 + 1)));
+                    wait_before_retry(delay, control, abort)?;
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+struct Chunk {
+    start: u64,
+    end: u64,
+    path: PathBuf,
+}
+
+impl Chunk {
+    fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start) + 1
+    }
+}
+
+fn chunk_ranges(total: u64, ranges: bool, parts_dir: &Path) -> Vec<Chunk> {
+    let count = if ranges {
+        ((total + MIN_CHUNK - 1) / MIN_CHUNK).clamp(1, MAX_CONNECTIONS as u64) as usize
+    } else {
+        1
+    };
+    let count = count.max(1);
+    let mut chunks = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = total * index as u64 / count as u64;
+        let end = total * (index + 1) as u64 / count as u64 - 1;
+        chunks.push(Chunk {
+            start,
+            end,
+            path: parts_dir.join(format!("{index}.part")),
+        });
+    }
+    chunks
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    let total = total.trim().parse::<u64>().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+fn download_chunk(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    chunk: &Chunk,
+    expected_total: u64,
+    ranges: bool,
+    validator: Option<&Validator>,
+    live: &Live,
+    control: &Control,
+    gate: &NetworkGate,
+    abort: &AtomicBool,
+) -> Result<(), String> {
+    ensure_parent(&chunk.path)?;
+    let mut last_error = "这一小段没有收下来".to_string();
+    let mut transient_failures = 0u32;
+    for attempt in 0..CHUNK_ATTEMPTS {
+        if control.stopped() {
+            return Err("paused".into());
+        }
+        if abort.load(Ordering::Acquire) {
+            return Err("stopped".into());
+        }
+        let mut existing = fs::metadata(&chunk.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if existing > chunk.len() {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&chunk.path)
+                .map_err(|error| error.to_string())?;
+            file.set_len(0).map_err(|error| error.to_string())?;
+            existing = 0;
+        }
+        if existing == chunk.len() {
+            return Ok(());
+        }
+        if !ranges && existing > 0 {
+            // A server without byte ranges cannot continue in the middle. The
+            // discarded bytes stop counting as progress, while traffic keeps
+            // the bytes actually transferred over the network.
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&chunk.path)
+                .map_err(|error| error.to_string())?;
+            file.set_len(0).map_err(|error| error.to_string())?;
+            let _ = live
+                .done
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
+                    Some(done.saturating_sub(existing))
+                });
+            existing = 0;
+        }
+        let start = chunk.start + existing;
+        let mut request = client.get(url).header(ACCEPT_ENCODING, "identity").header(
+            "Accept",
+            "audio/*, application/octet-stream;q=0.9, */*;q=0.1",
+        );
+        if ranges {
+            request = request.header(RANGE, format!("bytes={start}-{}", chunk.end));
+            if let Some(value) = validator.and_then(Validator::if_range) {
+                request = request.header(IF_RANGE, value);
+            }
+        }
+        let connection = gate.enter(live, control, abort)?;
+        let mut retry_hint = None;
+        match request.send() {
+            Ok(mut response) => 'response: {
+                let status = response.status();
+                let expected_status = if ranges { 206 } else { 200 };
+                if status.as_u16() != expected_status {
+                    if ranges && status.as_u16() == 416 && existing == chunk.len() {
+                        return Ok(());
+                    }
+                    if ranges
+                        && status == reqwest::StatusCode::OK
+                        && validator.and_then(Validator::if_range).is_some()
+                    {
+                        return Err(
+                            "音频文件在接收期间更新了，请点「再试一次」从头收当前文件。".into()
+                        );
+                    }
+                    if retryable_status(status) {
+                        transient_failures += 1;
+                        last_error = format!(
+                            "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                            status.as_u16()
+                        );
+                        retry_hint = retry_after(response.headers());
+                        if transient_failures >= TRANSIENT_ATTEMPTS {
+                            return Err(last_error);
+                        }
+                        break 'response;
+                    }
+                    return Err(format!(
+                        "音频服务器没有按段返回文件（HTTP {}）。",
+                        status.as_u16()
+                    ));
+                }
+                if let Some(expected) = validator {
+                    if !expected.matches(response.headers()) {
+                        return Err("音频文件在接收期间发生了变化。已停止拼收；点「再试一次」会丢弃旧版本的分段，从头收当前文件。".into());
+                    }
+                }
+                if ranges {
+                    let actual = response
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(content_range);
+                    if actual != Some((start, chunk.end, expected_total)) {
+                        return Err("音频服务器返回了错位的一小段，不能拼收。".into());
+                    }
+                    let expected_length = chunk.end - start + 1;
+                    if response
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.parse::<u64>().ok() != Some(expected_length))
+                    {
+                        return Err("音频服务器给出的一小段长度不对，不能拼收。".into());
+                    }
+                }
+                let mut output = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&chunk.path)
+                    .map_err(|error| format!("没能写入收件临时文件：{error}"))?;
+                let mut buffer = vec![0u8; COPY_BUFFER];
+                let mut written = existing;
+                loop {
+                    if control.stopped() {
+                        return Err("paused".into());
+                    }
+                    if abort.load(Ordering::Acquire) {
+                        return Err("stopped".into());
+                    }
+                    let count = match response.read(&mut buffer) {
+                        Ok(count) => count,
+                        Err(error) => {
+                            last_error = format!("下载到一半断开了：{error}");
+                            break;
+                        }
+                    };
+                    if count == 0 {
+                        if written != chunk.len() {
+                            last_error = "这一小段提前结束了，续传会接着补。".into();
+                            break;
+                        }
+                        return Ok(());
+                    }
+                    let room = (chunk.len() - written).min(count as u64) as usize;
+                    output
+                        .write_all(&buffer[..room])
+                        .map_err(|error| format!("没能写入收件临时文件：{error}"))?;
+                    written += room as u64;
+                    live.done.fetch_add(room as u64, Ordering::Relaxed);
+                    live.traffic.fetch_add(room as u64, Ordering::Relaxed);
+                    if room < count {
+                        return Err("音频服务器给出的分段比目录稍大，已停止拼收。".into());
+                    }
+                }
+                let _ = output.flush();
+            }
+            Err(error) => {
+                last_error = if error.is_timeout() {
+                    "网络等了一会儿没有回应".into()
+                } else {
+                    format!("连接到音频服务器失败：{}", error.without_url())
+                };
+            }
+        }
+        drop(connection);
+        if control.stopped() {
+            return Err("paused".into());
+        }
+        if abort.load(Ordering::Acquire) {
+            return Err("stopped".into());
+        }
+        if attempt + 1 < CHUNK_ATTEMPTS {
+            let delay = retry_hint
+                .unwrap_or_default()
+                .max(Duration::from_millis(350 * (attempt as u64 + 1)));
+            wait_before_retry(delay, control, abort)?;
+        }
+    }
+    Err(last_error)
+}
+
+fn run_file(
+    client: &reqwest::blocking::Client,
+    plan: &TransferFilePlan,
+    work_directory: &Path,
+    parts_root: &Path,
+    index: usize,
+    live: &Live,
+    control: &Control,
+    gate: &NetworkGate,
+    abort: &AtomicBool,
+) -> Result<(), String> {
+    if control.stopped() {
+        return Err("paused".into());
+    }
+    let relative = Path::new(&plan.relative_path);
+    if !safe_relative(&plan.relative_path) {
+        return Err("目录里有不安全的文件名，没有继续。".into());
+    }
+    let target = work_directory.join(relative);
+    let complete_path = parts_root.join(format!("{index}.complete"));
+    // Length alone is not proof that a previous assembly reached sync_all().
+    // Only a file deliberately finalized below may be skipped on a retry.
+    if target
+        .metadata()
+        .map(|meta| meta.len() == plan.size)
+        .unwrap_or(false)
+        && complete_path.is_file()
+    {
+        live.done.fetch_add(plan.size, Ordering::Relaxed);
+        return Ok(());
+    }
+    // The early return above is the only place a completion marker may be
+    // trusted. Before any forced re-download/restore attempt, retire the old
+    // marker so a later failure cannot let an un-synced replacement inherit it.
+    if complete_path.exists() {
+        fs::remove_file(&complete_path)
+            .map_err(|error| format!("没能作废旧音频的完成标记：{error}"))?;
+    }
+    let (total, mut ranges, validator) = probe(client, &plan.url, live, control, gate, abort)?;
+    // Ranges from different connections can only be proven to belong to the
+    // same version with a strong ETag. Weak, missing or otherwise unusable
+    // validators get one ordinary response, even within this same run.
+    ranges = ranges && validator.is_some();
+    if total != plan.size {
+        return Err("音频文件和目录里记录的大小不再一致，请重新拖入作品后再收。".into());
+    }
+    let parts_dir = parts_root.join(index.to_string());
+    let marker_path = parts_root.join(format!("{index}.validator"));
+    let marker = validator
+        .as_ref()
+        .map(Validator::marker)
+        .unwrap_or_else(|| "none".into());
+    let saved = fs::read_to_string(&marker_path).ok();
+    let same_strong_version = validator.is_some() && saved.as_deref() == Some(marker.as_str());
+    if parts_dir.exists() && (!same_strong_version || !ranges) {
+        // Only byte ranges guarded by the same strong ETag may be restored.
+        // Weak/absent validators, timestamps and single-stream bodies cannot
+        // prove equivalence across runs. If this wipe fails, stop BEFORE
+        // replacing the marker: stale parts must never look like a new version.
+        fs::remove_dir_all(&parts_dir)
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| {
+                format!(
+                    "这个音频旧版本的临时分段没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
+                )
+            })?;
+        fs::remove_file(&target)
+            .or_else(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| {
+                format!(
+                    "这个音频的旧临时文件没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
+                )
+            })?;
+    }
+    fs::create_dir_all(&parts_dir).map_err(|error| error.to_string())?;
+    fs::write(&marker_path, &marker).map_err(|error| error.to_string())?;
+    let chunks = chunk_ranges(total, ranges, &parts_dir);
+    if target.exists() {
+        fs::remove_file(&target).map_err(|error| error.to_string())?;
+    }
+    let mut restored = 0u64;
+    for chunk in &chunks {
+        let length = fs::metadata(&chunk.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if length > chunk.len() {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&chunk.path)
+                .map_err(|error| error.to_string())?;
+            file.set_len(0).map_err(|error| error.to_string())?;
+        } else if length > 0 {
+            restored += length;
+        }
+    }
+    live.done.fetch_add(restored, Ordering::Relaxed);
+    let results: Vec<Result<(), String>> = thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let client = client.clone();
+                let url = plan.url.clone();
+                let live = live;
+                let control = control;
+                let validator = validator.clone();
+                scope.spawn(move || {
+                    let outcome = download_chunk(
+                        &client,
+                        &url,
+                        chunk,
+                        total,
+                        ranges,
+                        validator.as_ref(),
+                        live,
+                        control,
+                        gate,
+                        abort,
+                    );
+                    if outcome.is_err() && !control.stopped() {
+                        abort.store(true, Ordering::Release);
+                    }
+                    outcome
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("下载线程意外停止了".into()))
+            })
+            .collect()
+    });
+    let mut stop_reason: Option<String> = None;
+    for result in results {
+        if let Err(error) = result {
+            if !matches!(error.as_str(), "paused" | "stopped") {
+                return Err(error);
+            }
+            stop_reason.get_or_insert(error);
+        }
+    }
+    if let Some(error) = stop_reason {
+        return Err(error);
+    }
+    // Every part is complete. Assemble into the final name only inside the
+    // staging work directory; the whole directory is renamed in one step later.
+    ensure_parent(&target)?;
+    let mut output = File::create(&target).map_err(|error| format!("没能保存音频：{error}"))?;
+    for chunk in &chunks {
+        let mut input = File::open(&chunk.path).map_err(|error| error.to_string())?;
+        let copied = std::io::copy(&mut input, &mut output)
+            .map_err(|error| format!("没能拼接收下的音频：{error}"))?;
+        if copied != chunk.len() {
+            return Err("收下的分段大小不对，没有把这首交给播放器。".into());
+        }
+        let _ = fs::remove_file(&chunk.path);
+    }
+    output
+        .sync_all()
+        .map_err(|error| format!("音频没能完整写到磁盘：{error}"))?;
+    drop(output);
+    if target.metadata().map(|meta| meta.len()).unwrap_or(0) != total {
+        return Err("保存后的音频长度不对，没有把这首交给播放器。".into());
+    }
+    fs::write(&complete_path, "complete")
+        .map_err(|error| format!("音频已保存，但没能记下它的完成状态：{error}"))?;
+    Ok(())
+}
+
+fn run_task(
+    root: &Path,
+    plan: &TransferPlan,
+    live: &Live,
+    control: &Control,
+) -> Result<(), String> {
+    let staging = root.join(INCOMING_DIR).join(&plan.task_id);
+    let work_directory = staging.join("work");
+    let parts_root = staging.join("parts");
+    fs::create_dir_all(&work_directory).map_err(|error| format!("收件目录没有准备好：{error}"))?;
+    fs::create_dir_all(&parts_root).map_err(|error| format!("临时分段目录没有准备好：{error}"))?;
+    let client = download_client()?;
+    live.done.store(0, Ordering::Relaxed);
+    live.traffic.store(0, Ordering::Relaxed);
+    live.files_done.store(0, Ordering::Relaxed);
+    live.connections.store(0, Ordering::Relaxed);
+    let gate = NetworkGate::new();
+    let abort = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let workers = plan.files.len().min(MAX_CONNECTIONS);
+    // Files share one bounded network budget. Small files can therefore use
+    // the places a large file's ranges leave free, and a slow file does not
+    // hold the queue for every other file in the work.
+    let results: Vec<Result<(), String>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let client = client.clone();
+                let work_directory = &work_directory;
+                let parts_root = &parts_root;
+                let gate = &gate;
+                let abort = &abort;
+                let next = &next;
+                scope.spawn(move || -> Result<(), String> {
+                    loop {
+                        if control.stopped() {
+                            return Err("paused".into());
+                        }
+                        if abort.load(Ordering::Acquire) {
+                            return Err("stopped".into());
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = plan.files.get(index) else {
+                            return Ok(());
+                        };
+                        *lock(&live.current) = Some(file.relative_path.clone());
+                        let outcome = run_file(
+                            &client,
+                            file,
+                            work_directory,
+                            parts_root,
+                            index,
+                            live,
+                            control,
+                            gate,
+                            abort,
+                        );
+                        if outcome.is_err() && !control.stopped() {
+                            // A probe, assembly or disk error in one file must
+                            // stop the other senders too, not only a chunk error.
+                            abort.store(true, Ordering::Release);
+                        }
+                        outcome?;
+                        live.files_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("下载线程意外停止了".into()))
+            })
+            .collect()
+    });
+    let mut first_error: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
+    for result in results {
+        if let Err(error) = result {
+            if matches!(error.as_str(), "paused" | "stopped") {
+                stop_reason.get_or_insert(error);
+            } else if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if control.stopped() {
+        return Err("paused".into());
+    }
+    if abort.load(Ordering::Acquire) {
+        return Err(stop_reason.unwrap_or_else(|| "stopped".into()));
+    }
+    *lock(&live.current) = None;
+    Ok(())
+}
+
+fn cleanup_task_directory(staging: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Some(parent) = staging.parent() {
+        // Shared by other tasks; only succeeds when this was the last one.
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(())
+}
+
+fn worker_main(
+    inner: Arc<Inner>,
+    id: &str,
+    control: Arc<Control>,
+    on_complete: Option<Box<dyn FnOnce() + Send>>,
+) {
+    let (root, plan, live, error_slot) = {
+        let tasks = lock(&inner.tasks);
+        let Some(task) = tasks.iter().find(|task| task.plan.task_id == id) else {
+            return;
+        };
+        (
+            task.root.clone(),
+            task.plan.clone(),
+            task.live.clone(),
+            task.error.clone(),
+        )
+    };
+    let mut result = run_task(&root, &plan, &live, &control);
+    let mut final_folder: Option<String> = None;
+    let mut success = false;
+    let mut cleanup_warning: Option<String> = None;
+    if result.is_ok()
+        && !control.cancel.load(Ordering::Acquire)
+        && !control.pause.load(Ordering::Acquire)
+    {
+        let staging = root.join(INCOMING_DIR).join(id);
+        if let Err(error) = crate::organize::organize_received_work(
+            &staging.join(RAW_DIR),
+            &staging.join(READY_DIR),
+            &plan.files,
+            || control.stopped(),
+        ) {
+            result = Err(if error == "paused" {
+                error
+            } else {
+                format!(
+                    "音频已经收齐，但还没整理好：{error}。已收下的音频仍在原处；点「再试一次」会接着整理，不会重新下载。"
+                )
+            });
+        }
+    }
+    if result.is_ok()
+        && (control.cancel.load(Ordering::Acquire) || control.pause.load(Ordering::Acquire))
+    {
+        result = Err("paused".into());
+    }
+    if result.is_ok()
+        && !control.cancel.load(Ordering::Acquire)
+        && !control.pause.load(Ordering::Acquire)
+    {
+        let staging = root.join(INCOMING_DIR).join(id);
+        let base_name = base_folder_name(&plan.work_id, &plan.title);
+        let mut first_choice = true;
+        for _ in 0..32 {
+            let folder = if first_choice {
+                plan.folder_name.clone()
+            } else {
+                unique_folder(&root, &base_name)
+            };
+            let destination = root.join(&folder);
+            if destination.exists() {
+                first_choice = false;
+                continue;
+            }
+            match fs::rename(staging.join(READY_DIR), &destination) {
+                Ok(()) => {
+                    success = true;
+                    final_folder = Some(folder);
+                    if let Err(error) = cleanup_task_directory(&staging) {
+                        cleanup_warning = Some(format!(
+                            "作品已经完整入馆，但这次留下的临时文件没有清干净（{error}）。下次启动会再试清理，也可以在收件台点「重试清理」。"
+                        ));
+                    }
+                    break;
+                }
+                Err(_) if destination.exists() => {
+                    // Another process created the name between our check and
+                    // rename. Choose a fresh numbered name, never overwrite.
+                    first_choice = false;
+                }
+                Err(error) => {
+                    result = Err(format!(
+                        "音频已经收齐并整理好，但没能放进曲库：{error}。重试会再试一次。"
+                    ));
+                    break;
+                }
+            }
+        }
+        if result.is_ok() && !success {
+            result = Err(
+                "曲库里的同名文件夹不断出现，收好的文件还在临时位置，没有覆盖它们。请稍后再试。"
+                    .into(),
+            );
+        }
+    }
+    let cancelled = control.cancel.load(Ordering::Acquire);
+    let pausing = control.pause.load(Ordering::Acquire);
+    let mut tasks = lock(&inner.tasks);
+    let Some(task) = tasks.iter_mut().find(|task| task.plan.task_id == id) else {
+        return;
+    };
+    task.control = None;
+    live.connections.store(0, Ordering::Relaxed);
+    live.reset_sampler();
+    if success {
+        if let Some(folder) = final_folder {
+            task.plan.folder_name = folder;
+        }
+        live.set_status(Status::Done);
+        *lock(&live.current) = None;
+        *lock(&task.error) = cleanup_warning.clone();
+        if cleanup_warning.is_some() {
+            // Leave a committed marker for the next launch if cleanup could
+            // not finish. Recovery must not turn a finished work into a
+            // phantom paused task.
+            if let Err(error) = persist_task(task) {
+                if let Some(warning) = lock(&task.error).as_mut() {
+                    warning.push_str(&format!("另外，收尾记录也没能更新：{error}。"));
+                }
+            }
+        }
+        drop(tasks);
+        if let Some(callback) = on_complete {
+            callback();
+        }
+        return;
+    }
+    if cancelled {
+        *lock(&live.current) = None;
+        match cleanup_task_directory(&task.staging()) {
+            Ok(()) => {
+                live.set_status(Status::Cancelled);
+                *lock(&task.error) = None;
+            }
+            Err(error) => {
+                live.set_status(Status::Cancelled);
+                *lock(&task.error) = Some(format!(
+                    "活动连接已经停下，收件已经取消，但暂存没能清干净：{error}。可以点「重试清理」。"
+                ));
+                let _ = persist_task(task);
+            }
+        }
+        drop(tasks);
+        return;
+    }
+    if pausing {
+        live.set_status(Status::Paused);
+        *lock(&task.error) = None;
+        *lock(&live.current) = None;
+        let _ = persist_task(task);
+        drop(tasks);
+        return;
+    }
+    let message = result
+        .err()
+        .unwrap_or_else(|| "这次收件停在了半路。".into());
+    live.set_status(Status::Failed);
+    *lock(&error_slot) = Some(message);
+    let _ = persist_task(task);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_work_links_uri_lists_and_plain_rj_codes() {
+        assert_eq!(
+            parse_work_reference("https://asmr.one/work/RJ01717220"),
+            Some("RJ01717220".into())
+        );
+        assert_eq!(
+            parse_work_reference("https://www.asmr-200.com/work/rj123/?from=drop"),
+            Some("RJ00000123".into())
+        );
+        assert_eq!(
+            parse_work_reference("# comment\r\nhttps://asmr.one/work/RJ123\r\n"),
+            Some("RJ00000123".into())
+        );
+        assert_eq!(
+            parse_work_reference("RJ01717220"),
+            Some("RJ01717220".into())
+        );
+        assert_eq!(
+            parse_work_reference("https://asmr.one/search?q=RJ01717220"),
+            None
+        );
+        assert_eq!(
+            parse_work_reference("https://asmr.one.evil.test/work/RJ01717220"),
+            None
+        );
+        assert_eq!(
+            parse_work_reference("https://example.com/work/RJ01717220"),
+            None
+        );
+    }
+
+    #[test]
+    fn sanitizes_untrusted_names_and_preserves_extensions() {
+        assert_eq!(sanitize_file("01_朝の声.MP3", "fallback"), "01_朝の声.mp3");
+        assert_eq!(
+            sanitize_file("..\\..\\escape.wav", "fallback"),
+            ".._.._escape.wav"
+        );
+        assert_eq!(sanitize_file("CON.mp3", "fallback"), "_CON.mp3");
+        assert_eq!(sanitize_component("..", "fallback", 50), "fallback");
+        assert!(safe_relative("01_mp3/01.mp3"));
+        assert!(!safe_relative("../escape.mp3"));
+        assert!(!safe_relative("C:/escape.mp3"));
+    }
+
+    #[test]
+    fn catalogue_groups_audio_only_and_keeps_one_non_overlapping_plan() {
+        let tree: Value = serde_json::from_str(
+            r#"[
+              {"type":"folder","title":"01_mp3","children":[
+                {"type":"audio","title":"01 a.mp3","size":7,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.mp3"},
+                {"type":"image","title":"cover.png","size":10,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/c.png"},
+                {"type":"audio","title":"02 b.MP3","size":9,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/b.mp3"}
+              ]},
+              {"type":"folder","title":"02_wav","children":[
+                {"type":"audio","title":"01 a.wav","size":17,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.wav"}
+              ]}
+            ]"#,
+        )
+        .unwrap();
+        let catalog = build_catalog("RJ00000001", "Title / test", &tree).unwrap();
+        assert_eq!(catalog.options.len(), 2);
+        assert_eq!(catalog.views[0].file_count, 2);
+        assert_eq!(catalog.views[0].total_bytes, 16);
+        assert_eq!(catalog.views[0].format, "MP3");
+        assert_eq!(catalog.views[0].label, "01_mp3");
+        assert_eq!(catalog.views[1].format, "WAV");
+    }
+
+    #[test]
+    fn chunk_plan_covers_every_byte_once_including_tiny_and_large_files() {
+        for (total, ranges) in [
+            (1u64, true),
+            (1_048_577, true),
+            (50_000_003, true),
+            (17, false),
+        ] {
+            let directory = std::env::temp_dir().join(format!("muran-chunks-{total}-{ranges}"));
+            let chunks = chunk_ranges(total, ranges, &directory);
+            assert_eq!(chunks.first().unwrap().start, 0);
+            assert_eq!(chunks.last().unwrap().end, total - 1);
+            assert_eq!(chunks.iter().map(Chunk::len).sum::<u64>(), total);
+            if ranges {
+                assert!(chunks.len() <= MAX_CONNECTIONS);
+            } else {
+                assert_eq!(chunks.len(), 1);
+            }
+            for pair in chunks.windows(2) {
+                assert_eq!(pair[0].end + 1, pair[1].start);
+            }
+        }
+    }
+
+    use std::collections::HashMap;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CdnState {
+        routes: Mutex<HashMap<String, Vec<u8>>>,
+        piece: usize,
+        delay_ms: u64,
+        etag_version: AtomicU64,
+        weak_etag: AtomicBool,
+        omit_etag: AtomicBool,
+        omit_head_length: AtomicBool,
+        stall: AtomicBool,
+        broken: AtomicBool,
+        ignore_ranges: AtomicBool,
+        stop: AtomicBool,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        bytes_sent: AtomicU64,
+        head_requests: AtomicUsize,
+        get_requests: AtomicUsize,
+        fail_next_head: AtomicUsize,
+        fail_next_get: AtomicUsize,
+        truncate_once: AtomicUsize,
+        hold_body: AtomicBool,
+    }
+
+    struct MockCdn {
+        addr: String,
+        state: Arc<CdnState>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockCdn {
+        fn start(routes: HashMap<String, Vec<u8>>, piece: usize, delay_ms: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let state = Arc::new(CdnState {
+                routes: Mutex::new(routes),
+                piece,
+                delay_ms,
+                etag_version: AtomicU64::new(1),
+                weak_etag: AtomicBool::new(false),
+                omit_etag: AtomicBool::new(false),
+                omit_head_length: AtomicBool::new(false),
+                stall: AtomicBool::new(false),
+                broken: AtomicBool::new(false),
+                ignore_ranges: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                bytes_sent: AtomicU64::new(0),
+                head_requests: AtomicUsize::new(0),
+                get_requests: AtomicUsize::new(0),
+                fail_next_head: AtomicUsize::new(0),
+                fail_next_get: AtomicUsize::new(0),
+                truncate_once: AtomicUsize::new(0),
+                hold_body: AtomicBool::new(false),
+            });
+            let accepted = state.clone();
+            let worker = thread::spawn(move || {
+                while !accepted.stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let shared = accepted.clone();
+                            thread::spawn(move || {
+                                if let Err(error) = serve_cdn(shared, stream) {
+                                    eprintln!("mock cdn handler error: {error}");
+                                }
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                state,
+                worker: Some(worker),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{path}", self.addr)
+        }
+    }
+
+    impl Drop for MockCdn {
+        fn drop(&mut self) {
+            self.state.stop.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(&self.addr);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn serve_cdn(state: Arc<CdnState>, stream: TcpStream) -> std::io::Result<()> {
+        use std::io::{BufRead, BufReader};
+        // Accepted sockets inherit non-blocking mode on Windows.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut header_lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_lines.push(line.trim_end().to_string());
+        }
+        let Some(request) = header_lines.first() else {
+            return Ok(());
+        };
+        let mut fields = request.split_whitespace();
+        let method = fields.next().unwrap_or("");
+        let path = fields.next().unwrap_or("").split('?').next().unwrap_or("");
+        let mut output = stream;
+        let is_head = method == "HEAD";
+        if is_head {
+            state.head_requests.fetch_add(1, Ordering::SeqCst);
+        } else {
+            state.get_requests.fetch_add(1, Ordering::SeqCst);
+        }
+        let data = lock(&state.routes).get(path).cloned();
+        let Some(data) = data else {
+            output.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+            return Ok(());
+        };
+        let transient_failure = if is_head {
+            &state.fail_next_head
+        } else {
+            &state.fail_next_get
+        };
+        let remaining = transient_failure.load(Ordering::SeqCst);
+        if remaining > 0
+            && transient_failure
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let status = if is_head {
+                "503 Service Unavailable"
+            } else {
+                "429 Too Many Requests"
+            };
+            write!(
+                output,
+                "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            return Ok(());
+        }
+        let total = data.len();
+        let tag = format!("\"muran-{}\"", state.etag_version.load(Ordering::Relaxed));
+        let etag = if state.weak_etag.load(Ordering::Relaxed) {
+            format!("W/{tag}")
+        } else {
+            tag
+        };
+        let etag_header = if state.omit_etag.load(Ordering::Relaxed) {
+            String::new()
+        } else {
+            format!("ETag: {etag}\r\n")
+        };
+        let requested = header_lines.iter().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("range") {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        });
+        if state.broken.load(Ordering::Relaxed) {
+            let wrong = total + 7;
+            write!(
+                output,
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{wrong}\r\nContent-Length: 1\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+            )?;
+            if method != "HEAD" {
+                output.write_all(&data[..1])?;
+            }
+            return Ok(());
+        }
+        let ignore_ranges = state.ignore_ranges.load(Ordering::Relaxed);
+        if method == "HEAD" {
+            if state.omit_head_length.load(Ordering::Relaxed) {
+                write!(
+                    output,
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\n{etag_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            if !ignore_ranges && requested.is_some() {
+                write!(
+                    output,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nAccept-Ranges: bytes\r\n{etag_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                )?;
+            } else {
+                write!(
+                    output,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{etag_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                )?;
+            }
+            return Ok(());
+        }
+        let if_range = header_lines.iter().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("if-range")
+                .then(|| value.trim().to_string())
+        });
+        let range = if ignore_ranges || if_range.as_deref().is_some_and(|value| value != etag) {
+            None
+        } else {
+            requested
+                .as_deref()
+                .and_then(|header| parse_range(header, total))
+        };
+        let (start, end, status) = match range {
+            Some((start, end)) => (start, end, "206 Partial Content"),
+            None => (0, total - 1, "200 OK"),
+        };
+        if range.is_some() {
+            write!(
+                output,
+                "HTTP/1.1 {status}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{etag_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                end - start + 1
+            )?;
+        } else {
+            write!(
+                output,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{etag_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                end - start + 1
+            )?;
+        }
+        let active = state.active.fetch_add(1, Ordering::SeqCst) + 1;
+        state.max_active.fetch_max(active, Ordering::SeqCst);
+        let truncate_after = state.truncate_once.swap(0, Ordering::SeqCst);
+        let mut delivered = 0usize;
+        for piece in data[start..=end].chunks(state.piece.max(1)) {
+            if state.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            while state.hold_body.load(Ordering::Relaxed) && !state.stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if state.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if state.stall.load(Ordering::Relaxed) {
+                for _ in 0..500 {
+                    if state.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                break;
+            }
+            if state.delay_ms > 0 {
+                thread::sleep(Duration::from_millis(state.delay_ms));
+            }
+            if output.write_all(piece).is_err() {
+                break;
+            }
+            state
+                .bytes_sent
+                .fetch_add(piece.len() as u64, Ordering::Relaxed);
+            delivered += piece.len();
+            if truncate_after > 0 && delivered >= truncate_after {
+                state.hold_body.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        state.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn parse_range(header: &str, total: usize) -> Option<(usize, usize)> {
+        let value = header.trim().strip_prefix("bytes=")?;
+        let (start, end) = value.split_once('-')?;
+        let start = start.parse::<usize>().ok()?;
+        let end = if end.is_empty() {
+            total - 1
+        } else {
+            end.parse::<usize>().ok()?.min(total - 1)
+        };
+        (start < total && end >= start).then_some((start, end))
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "muran-download-test-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pattern(size: usize, seed: u8) -> Vec<u8> {
+        let mut data = vec![0u8; size];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = ((index.wrapping_mul(31).wrapping_add(seed as usize * 17)) % 251) as u8;
+        }
+        data
+    }
+
+    fn make_plan(id: &str, folder: &str, files: &[(&str, &str, u64)]) -> TransferPlan {
+        let entries: Vec<TransferFilePlan> = files
+            .iter()
+            .map(|(relative, url, size)| TransferFilePlan {
+                relative_path: relative.to_string(),
+                url: url.to_string(),
+                size: *size,
+            })
+            .collect();
+        TransferPlan {
+            task_id: id.into(),
+            work_id: "RJ00000010".into(),
+            title: "A harmless local test recording".into(),
+            folder_name: folder.into(),
+            option_label: "01_mp3".into(),
+            total_bytes: entries.iter().map(|file| file.size).sum(),
+            files: entries,
+        }
+    }
+
+    fn wait_for(
+        transfers: &Transfers,
+        id: &str,
+        predicate: impl Fn(&TransferView) -> bool,
+    ) -> TransferView {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(view) = transfers.views().into_iter().find(|view| view.id == id) {
+                if predicate(&view) {
+                    return view;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for receive task; last view: {:?}",
+                    transfers.views()
+                );
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn sum_part_bytes(directory: &Path) -> u64 {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return 0;
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    sum_part_bytes(&path)
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "part")
+                {
+                    entry.metadata().map(|meta| meta.len()).unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn local_cdn_parallel_receive_is_assembled_and_promoted_as_one_work() {
+        let first = pattern(2_000_000, 3);
+        let second = pattern(700_000, 7);
+        let mut routes = HashMap::new();
+        routes.insert("/media/first.wav".to_string(), first.clone());
+        routes.insert("/media/second.wav".to_string(), second.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 4);
+        let first_url = cdn.url("/media/first.wav");
+        let second_url = cdn.url("/media/second.wav");
+        let plan = make_plan(
+            "receive-parallel",
+            "RJ00000010 Harmless test",
+            &[
+                ("01_mp3/01 first.wav", &first_url, first.len() as u64),
+                ("01_mp3/02 second.wav", &second_url, second.len() as u64),
+            ],
+        );
+        let scratch = Scratch::new("parallel");
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let transfers = Transfers::new();
+        let initial = transfers
+            .start(
+                &scratch.0,
+                plan.clone(),
+                Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            )
+            .unwrap();
+        assert_eq!(initial.status, "downloading");
+        let view = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(view.done_bytes, plan.total_bytes);
+        assert_eq!(view.files_done, 2);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "the promoted callback must run"
+        );
+        assert!(
+            cdn.state.max_active.load(Ordering::SeqCst) >= 2,
+            "expected several range streams at once, saw {}",
+            cdn.state.max_active.load(Ordering::SeqCst)
+        );
+        let destination = scratch.0.join(&plan.folder_name);
+        assert_eq!(
+            fs::read(destination.join("音频/01_mp3/01 first.wav")).unwrap(),
+            first
+        );
+        assert_eq!(
+            fs::read(destination.join("音频/01_mp3/02 second.wav")).unwrap(),
+            second
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join(".illustration-player-layout")).unwrap(),
+            "illustration-player-layout=1\n"
+        );
+        assert!(
+            !destination.join("01_mp3").exists(),
+            "only the organized role tree should be published"
+        );
+        assert!(!destination.join("manifest.json").exists());
+        assert!(
+            !scratch.0.join(INCOMING_DIR).exists(),
+            "staging must be gone after promotion"
+        );
+    }
+
+    #[test]
+    fn small_files_share_the_connection_budget_instead_of_waiting_for_each_other() {
+        let mut routes = HashMap::new();
+        let mut expected = Vec::new();
+        for index in 0..8u8 {
+            let data = pattern(150_000, 30 + index);
+            let path = format!("/media/small-{index}.wav");
+            routes.insert(path.clone(), data.clone());
+            expected.push((format!("01_mp3/small-{index}.wav"), path, data));
+        }
+        let cdn = MockCdn::start(routes, 16 * 1024, 4);
+        let owned: Vec<(String, String, u64)> = expected
+            .iter()
+            .map(|(relative, path, data)| (relative.clone(), cdn.url(path), data.len() as u64))
+            .collect();
+        let refs: Vec<(&str, &str, u64)> = owned
+            .iter()
+            .map(|(relative, url, size)| (relative.as_str(), url.as_str(), *size))
+            .collect();
+        let plan = make_plan("receive-small-files", "RJ00000010 Small files", &refs);
+        let scratch = Scratch::new("small-files");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let view = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(view.done_bytes, plan.total_bytes);
+        assert_eq!(view.files_done, 8);
+        let active = cdn.state.max_active.load(Ordering::SeqCst);
+        assert!(
+            active >= 4,
+            "eight small files should fill more than one receive slot; peak was {active}"
+        );
+        assert!(
+            active <= MAX_CONNECTIONS,
+            "the shared budget must cap simultaneous bodies at {MAX_CONNECTIONS}, saw {active}"
+        );
+        let destination = scratch.0.join(&plan.folder_name);
+        for (index, (relative, _, bytes)) in expected.iter().enumerate() {
+            assert_eq!(
+                fs::read(destination.join("音频").join(relative)).unwrap(),
+                *bytes,
+                "small file {index} changed during concurrent receive"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_probe_and_range_throttling_retry_without_user_action() {
+        let data = pattern(2_000_000, 91);
+        let mut routes = HashMap::new();
+        routes.insert("/media/busy.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 32 * 1024, 1);
+        cdn.state.fail_next_head.store(1, Ordering::SeqCst);
+        cdn.state.fail_next_get.store(1, Ordering::SeqCst);
+        let url = cdn.url("/media/busy.wav");
+        let plan = make_plan(
+            "receive-briefly-busy",
+            "RJ00000010 Briefly busy",
+            &[("01_mp3/busy.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("briefly-busy");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/busy.wav")
+            )
+            .unwrap(),
+            data
+        );
+        assert!(
+            cdn.state.head_requests.load(Ordering::SeqCst) >= 2,
+            "the temporarily unavailable HEAD should be tried again"
+        );
+        assert!(
+            cdn.state.get_requests.load(Ordering::SeqCst) >= 5,
+            "four ranges plus the throttled first request should have been sent"
+        );
+    }
+
+    #[test]
+    fn a_missing_object_is_not_treated_as_a_temporary_server_busy_response() {
+        let cdn = MockCdn::start(HashMap::new(), 16 * 1024, 0);
+        let missing = cdn.url("/media/missing.wav");
+        let plan = make_plan(
+            "receive-missing",
+            "RJ00000010 Missing",
+            &[("01_mp3/missing.wav", &missing, 100)],
+        );
+        let scratch = Scratch::new("missing");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let failed = wait_for(&transfers, &plan.task_id, |view| view.status == "failed");
+        assert!(failed.error.as_deref().unwrap_or("").contains("404"));
+        assert_eq!(cdn.state.head_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cdn.state.get_requests.load(Ordering::SeqCst),
+            1,
+            "a permanent 404 gets at most the one fallback GET, never a retry loop"
+        );
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+    }
+
+    #[test]
+    fn pause_keeps_exact_partial_bytes_and_a_fresh_manager_can_resume_them() {
+        let data = pattern(4_000_000, 9);
+        let mut routes = HashMap::new();
+        routes.insert("/media/long.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 18);
+        let url = cdn.url("/media/long.wav");
+        let plan = make_plan(
+            "receive-resume",
+            "RJ00000010 Resume",
+            &[("01_mp3/long.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("resume");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let live = wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes >= 250_000
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        let paused = wait_for(&transfers, &plan.task_id, |view| view.status == "paused");
+        assert!(paused.done_bytes > 0 && paused.done_bytes < paused.total_bytes);
+        assert!(paused.done_bytes >= live.done_bytes);
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        let on_disk = sum_part_bytes(&staging.join("parts"));
+        assert_eq!(
+            on_disk, paused.done_bytes,
+            "every counted byte must be in a resumable part"
+        );
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+
+        // Simulate closing the app: a new manager has no in-memory task and
+        // learns about the paused receive solely from the manifest + parts.
+        let recovered = Transfers::new();
+        recovered.recover(&scratch.0);
+        let restored = recovered.views();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].status, "paused");
+        assert_eq!(restored[0].done_bytes, paused.done_bytes);
+        assert!(restored[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("接着收"));
+        let mut duplicate = plan.clone();
+        duplicate.task_id = "receive-resume-other-entry".into();
+        let duplicate_result = recovered.start(&scratch.0, duplicate, None);
+        assert!(
+            duplicate_result.is_err(),
+            "a recovered task must reserve its folder even if the saved root is not in canonical form"
+        );
+
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let refreshed_by_worker = refreshed.clone();
+        recovered
+            .resume(
+                &plan.task_id,
+                Some(Box::new(move || {
+                    refreshed_by_worker.store(true, Ordering::SeqCst)
+                })),
+            )
+            .unwrap();
+        let done = wait_for(&recovered, &plan.task_id, |view| view.status == "done");
+        assert_eq!(done.done_bytes, plan.total_bytes);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !refreshed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(8));
+        }
+        assert!(
+            refreshed.load(Ordering::SeqCst),
+            "a task resumed on a fresh worker must still announce its completed library"
+        );
+        let destination = scratch.0.join(&plan.folder_name);
+        assert_eq!(
+            fs::read(destination.join("音频/01_mp3/long.wav")).unwrap(),
+            data
+        );
+        assert!(!scratch.0.join(INCOMING_DIR).exists());
+        recovered.dismiss(&plan.task_id).unwrap();
+        assert!(recovered.views().is_empty());
+    }
+
+    #[test]
+    fn cancel_stops_active_range_streams_and_removes_every_partial() {
+        let data = pattern(4_000_000, 11);
+        let mut routes = HashMap::new();
+        routes.insert("/media/cancel.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 8);
+        let url = cdn.url("/media/cancel.wav");
+        let plan = make_plan(
+            "receive-cancel",
+            "RJ00000010 Cancel",
+            &[("01_mp3/cancel.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("cancel");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes > 0
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.cancel(&plan.task_id).unwrap();
+        let cancelled = wait_for(&transfers, &plan.task_id, |view| view.status == "cancelled");
+        assert_eq!(cancelled.connections, 0);
+        assert!(cancelled.error.is_none());
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+        assert!(!scratch.0.join(INCOMING_DIR).join(&plan.task_id).exists());
+        transfers.dismiss(&plan.task_id).unwrap();
+        assert!(transfers.views().is_empty());
+    }
+
+    #[test]
+    fn failed_size_check_retains_the_plan_and_retry_finishes_it() {
+        let data = pattern(700_000, 17);
+        let mut routes = HashMap::new();
+        routes.insert("/media/retry.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 64 * 1024, 0);
+        cdn.state.broken.store(true, Ordering::Relaxed);
+        let url = cdn.url("/media/retry.wav");
+        let plan = make_plan(
+            "receive-retry",
+            "RJ00000010 Retry",
+            &[("01_mp3/retry.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("retry");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let failed = wait_for(&transfers, &plan.task_id, |view| view.status == "failed");
+        assert!(failed.error.as_deref().unwrap_or("").contains("大小"));
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+        let mut another = plan.clone();
+        another.task_id = "receive-retry-other-entry".into();
+        assert!(
+            transfers.start(&scratch.0, another, None).is_err(),
+            "a retryable failed task still owns its planned folder"
+        );
+        assert!(scratch
+            .0
+            .join(INCOMING_DIR)
+            .join(&plan.task_id)
+            .join("manifest.json")
+            .exists());
+        cdn.state.broken.store(false, Ordering::Relaxed);
+        transfers.resume(&plan.task_id, None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/retry.wav"),
+            )
+            .unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn server_without_range_support_falls_back_to_one_plain_stream() {
+        let data = pattern(900_000, 23);
+        let mut routes = HashMap::new();
+        routes.insert("/media/plain.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 64 * 1024, 0);
+        cdn.state.ignore_ranges.store(true, Ordering::Relaxed);
+        let url = cdn.url("/media/plain.wav");
+        let plan = make_plan(
+            "receive-plain",
+            "RJ00000010 Plain",
+            &[("01_mp3/plain.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("plain");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/plain.wav"),
+            )
+            .unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn plain_retry_drops_discarded_bytes_from_progress_without_hiding_transferred_traffic() {
+        let data = pattern(1_000_000, 53);
+        let mut routes = HashMap::new();
+        routes.insert("/media/restart.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 100_000, 0);
+        cdn.state.ignore_ranges.store(true, Ordering::Relaxed);
+        cdn.state.truncate_once.store(500_000, Ordering::SeqCst);
+        let url = cdn.url("/media/restart.wav");
+        let plan = make_plan(
+            "receive-plain-restart",
+            "RJ00000010 Plain restart",
+            &[("01_mp3/restart.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("plain-restart");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !cdn.state.hold_body.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the mock should finish the truncated first response"
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+        // The second GET has its headers but is deliberately held before its
+        // first body byte. Only the retried bytes are useful progress now.
+        let retrying = wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading" && view.connections > 0 && view.done_bytes == 0
+        });
+        assert_eq!(retrying.files_done, 0);
+        assert_eq!(retrying.total_bytes, data.len() as u64);
+        assert!(
+            cdn.state.bytes_sent.load(Ordering::SeqCst) >= 500_000,
+            "the discarded first response really went over the wire"
+        );
+        cdn.state.hold_body.store(false, Ordering::SeqCst);
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/restart.wav")
+            )
+            .unwrap(),
+            data
+        );
+        assert!(
+            cdn.state.bytes_sent.load(Ordering::SeqCst) >= data.len() as u64 + 500_000,
+            "progress is current useful bytes, not a cap on what the network carried"
+        );
+    }
+
+    #[test]
+    fn media_urls_are_limited_and_range_response_metadata_is_strict() {
+        assert!(valid_media_url(
+            "https://raw.kiko-play-niptan.one/media/synthetic.wav?token=fixture"
+        ));
+        assert!(valid_media_url(
+            "https://large.kiko-play-niptan.one/media/synthetic.wav"
+        ));
+        assert!(valid_media_url(
+            "http://127.0.0.1:37221/media/synthetic.wav"
+        ));
+        assert!(!valid_media_url(
+            "https://127.0.0.1:37221/media/synthetic.wav"
+        ));
+        assert!(!valid_media_url("https://example.invalid/media.wav"));
+        assert!(!valid_media_url(
+            "https://kiko-play-niptan.one.evil.invalid/a.wav"
+        ));
+        assert!(!valid_media_url(
+            "http://raw.kiko-play-niptan.one/media.wav"
+        ));
+        assert!(!valid_media_url(
+            "https://user:password@raw.kiko-play-niptan.one/media.wav"
+        ));
+        assert_eq!(content_range("bytes 7-17/100"), Some((7, 17, 100)));
+        assert_eq!(content_range("bytes 7-100/100"), None);
+        assert_eq!(content_range("bytes 7-17/*"), None);
+        assert_eq!(content_range("bytes 17-7/100"), None);
+        assert_eq!(content_range("items 7-17/100"), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(ETAG, "\"version-1\"".parse().unwrap());
+        let strong = Validator::from_headers(&headers).unwrap();
+        assert_eq!(strong.if_range(), Some("\"version-1\""));
+        assert!(strong.matches(&headers));
+        headers.insert(ETAG, "\"version-2\"".parse().unwrap());
+        assert!(!strong.matches(&headers));
+        headers.insert(ETAG, " \"version-3\" ".parse().unwrap());
+        assert!(Validator::from_headers(&headers).is_some());
+        headers.insert(
+            reqwest::header::LAST_MODIFIED,
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        headers.insert(ETAG, "W/\"version-1\"".parse().unwrap());
+        assert!(Validator::from_headers(&headers).is_none());
+        headers.remove(ETAG);
+        assert!(
+            Validator::from_headers(&headers).is_none(),
+            "Last-Modified alone is not a strong byte-range validator"
+        );
+        headers.insert(ETAG, "W/\"version-1\"".parse().unwrap());
+        assert!(Validator::from_headers(&headers).is_none());
+        for malformed in ["", "unquoted", "\"unfinished", "w/\"version-1\""] {
+            headers.insert(ETAG, malformed.parse().unwrap());
+            assert!(Validator::from_headers(&headers).is_none());
+        }
+    }
+
+    #[test]
+    fn restored_or_assembled_bytes_never_count_as_network_speed() {
+        let live = Live::new();
+        live.done.store(4_000_000, Ordering::Relaxed);
+        live.traffic.store(4_000_000, Ordering::Relaxed);
+        live.reset_sampler();
+        // A resumed worker resets the per-run display and only later restores
+        // the saved bytes from disk. During probing the callback can sample.
+        live.done.store(0, Ordering::Relaxed);
+        live.traffic.store(0, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(145));
+        assert_eq!(live.sample(), (0, 0));
+        live.done.store(3_950_000, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(145));
+        assert_eq!(
+            live.sample(),
+            (0, 0),
+            "bytes restored from disk are not traffic in this run"
+        );
+        live.traffic.fetch_add(65_536, Ordering::Relaxed);
+        live.done.fetch_add(65_536, Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(145));
+        let (speed, peak) = live.sample();
+        assert!(speed > 0 && speed <= 65_536 * 10);
+        assert_eq!(speed, peak);
+    }
+
+    #[test]
+    fn late_pause_and_cancel_never_replace_a_committed_outcome() {
+        let data = pattern(350_000, 41);
+        let mut routes = HashMap::new();
+        routes.insert("/media/finished.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 128 * 1024, 0);
+        let url = cdn.url("/media/finished.wav");
+        let plan = make_plan(
+            "receive-committed",
+            "RJ00000010 Committed",
+            &[("01_mp3/finished.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("committed");
+        let transfers = Transfers::new();
+        let callback = Arc::new(AtomicBool::new(false));
+        let flag = callback.clone();
+        transfers
+            .start(
+                &scratch.0,
+                plan.clone(),
+                Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            )
+            .unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        transfers.pause(&plan.task_id).unwrap();
+        transfers.cancel(&plan.task_id).unwrap();
+        assert_eq!(transfers.views()[0].status, "done");
+        assert!(callback.load(Ordering::SeqCst));
+        assert!(scratch
+            .0
+            .join(&plan.folder_name)
+            .join("音频/01_mp3/finished.wav")
+            .exists());
+        transfers.dismiss(&plan.task_id).unwrap();
+        assert!(transfers.views().is_empty());
+    }
+
+    #[test]
+    fn stalled_body_can_be_cancelled_while_pausing_and_never_commits() {
+        let data = pattern(1_200_000, 43);
+        let mut routes = HashMap::new();
+        routes.insert("/media/stall.wav".to_string(), data);
+        let cdn = MockCdn::start(routes, 16 * 1024, 0);
+        cdn.state.stall.store(true, Ordering::Relaxed);
+        let url = cdn.url("/media/stall.wav");
+        let plan = make_plan(
+            "receive-stall",
+            "RJ00000010 Stall",
+            &[("01_mp3/stall.wav", &url, 1_200_000)],
+        );
+        let scratch = Scratch::new("stall");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading" && view.connections > 0
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        assert_eq!(transfers.views()[0].status, "pausing");
+        // There is no server response timeout to wait for in the product's
+        // terms; the per-request bound (shortened under cfg(test)) ends the
+        // blocking read. Cancel is accepted even before that returns.
+        transfers.cancel(&plan.task_id).unwrap();
+        let cancelled = wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "cancelled" || view.status == "failed"
+        });
+        assert_eq!(cancelled.status, "cancelled", "{:?}", cancelled.error);
+        assert_eq!(cancelled.connections, 0);
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+        assert!(!scratch.0.join(INCOMING_DIR).join(&plan.task_id).exists());
+    }
+
+    #[test]
+    fn changed_http_validator_discards_old_parts_before_resuming() {
+        let old = pattern(2_000_000, 47);
+        let replacement = pattern(2_000_000, 73);
+        let mut routes = HashMap::new();
+        routes.insert("/media/revised.wav".to_string(), old.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 14);
+        let url = cdn.url("/media/revised.wav");
+        let plan = make_plan(
+            "receive-revised",
+            "RJ00000010 Revised",
+            &[("01_mp3/revised.wav", &url, old.len() as u64)],
+        );
+        let scratch = Scratch::new("revised");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes >= 150_000
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        let paused = wait_for(&transfers, &plan.task_id, |view| view.status == "paused");
+        assert!(paused.done_bytes > 0);
+        *lock(&cdn.state.routes)
+            .get_mut("/media/revised.wav")
+            .unwrap() = replacement.clone();
+        cdn.state.etag_version.fetch_add(1, Ordering::SeqCst);
+        transfers.resume(&plan.task_id, None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        let finished = fs::read(
+            scratch
+                .0
+                .join(&plan.folder_name)
+                .join("音频/01_mp3/revised.wav"),
+        )
+        .unwrap();
+        assert_eq!(finished.len(), replacement.len());
+        assert_eq!(
+            finished, replacement,
+            "old-version partial bytes must not be mixed into the new version"
+        );
+        assert_ne!(old, replacement);
+    }
+
+    #[test]
+    fn unchanged_weak_etag_never_authorizes_reusing_partial_bytes() {
+        let old = pattern(2_000_000, 45);
+        let replacement = pattern(2_000_000, 91);
+        let mut routes = HashMap::new();
+        routes.insert("/media/weak.wav".to_string(), old.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 14);
+        cdn.state.weak_etag.store(true, Ordering::SeqCst);
+        let url = cdn.url("/media/weak.wav");
+        let plan = make_plan(
+            "receive-weak-etag",
+            "RJ00000010 Weak tag",
+            &[("01_mp3/weak.wav", &url, old.len() as u64)],
+        );
+        let scratch = Scratch::new("weak-etag");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes >= 150_000
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        let paused = wait_for(&transfers, &plan.task_id, |view| view.status == "paused");
+        assert!(paused.done_bytes > 0);
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        assert_eq!(
+            cdn.state.get_requests.load(Ordering::SeqCst),
+            1,
+            "a weak ETag must not split the file into parallel ranges, even in one run"
+        );
+        assert_eq!(cdn.state.max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_to_string(staging.join("parts/0.validator")).unwrap(),
+            "none"
+        );
+        // Same length AND the very same weak ETag. It still cannot prove that
+        // an old prefix and a new suffix are byte-identical.
+        *lock(&cdn.state.routes).get_mut("/media/weak.wav").unwrap() = replacement.clone();
+        assert_eq!(cdn.state.etag_version.load(Ordering::SeqCst), 1);
+        transfers.resume(&plan.task_id, None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            cdn.state.get_requests.load(Ordering::SeqCst),
+            2,
+            "the resumed ordinary response must start from zero"
+        );
+        let finished = fs::read(
+            scratch
+                .0
+                .join(&plan.folder_name)
+                .join("音频/01_mp3/weak.wav"),
+        )
+        .unwrap();
+        assert_eq!(
+            finished, replacement,
+            "a weak validator must force this file to be received from zero"
+        );
+        assert_ne!(old, replacement);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_version_wipe_keeps_the_old_marker_and_retry_replaces_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let old = pattern(2_000_000, 47);
+        let replacement = pattern(2_000_000, 73);
+        let mut routes = HashMap::new();
+        routes.insert("/media/locked.wav".to_string(), old.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 14);
+        let url = cdn.url("/media/locked.wav");
+        let plan = make_plan(
+            "receive-locked-wipe",
+            "RJ00000010 Locked wipe",
+            &[("01_mp3/locked.wav", &url, old.len() as u64)],
+        );
+        let scratch = Scratch::new("locked-wipe");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes >= 150_000
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        let paused = wait_for(&transfers, &plan.task_id, |view| view.status == "paused");
+        assert!(paused.done_bytes > 0);
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        let marker_path = staging.join("parts/0.validator");
+        let old_marker = fs::read_to_string(&marker_path).unwrap();
+        assert!(old_marker.contains("muran-1"));
+        let locked_path = fs::read_dir(staging.join("parts/0"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .expect("a partial chunk should exist while paused");
+        // No sharing: deleting or overwriting this part fails like a file held
+        // by an indexer or antivirus. The marker itself remains writable.
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        *lock(&cdn.state.routes)
+            .get_mut("/media/locked.wav")
+            .unwrap() = replacement.clone();
+        cdn.state.etag_version.fetch_add(1, Ordering::SeqCst);
+        transfers.resume(&plan.task_id, None).unwrap();
+        let failed = wait_for(&transfers, &plan.task_id, |view| view.status == "failed");
+        assert!(
+            failed.error.as_deref().unwrap_or("").contains("没能清干净"),
+            "unexpected failure: {:?}",
+            failed.error
+        );
+        assert!(locked_path.exists(), "the injected lock kept the old part");
+        assert_eq!(
+            fs::read_to_string(&marker_path).unwrap(),
+            old_marker,
+            "failed cleanup must not label stale parts as the new version"
+        );
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+        drop(locked);
+        transfers.resume(&plan.task_id, None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/locked.wav"),
+            )
+            .unwrap(),
+            replacement
+        );
+    }
+
+    #[test]
+    fn stale_completion_marker_is_retired_before_a_forced_redownload() {
+        let data = pattern(200_000, 37);
+        let mut routes = HashMap::new();
+        routes.insert("/media/partial.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 0);
+        let url = cdn.url("/media/partial.wav");
+        let plan = make_plan(
+            "receive-stale-complete",
+            "RJ00000010 Stale complete",
+            &[("01_mp3/partial.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("stale-complete");
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        let target = staging.join("work/01_mp3/partial.wav");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"not the whole file").unwrap();
+        fs::create_dir_all(staging.join("parts/0")).unwrap();
+        let complete_path = staging.join("parts/0.complete");
+        fs::write(&complete_path, "complete").unwrap();
+        fs::write(
+            staging.join("manifest.json"),
+            serde_json::to_vec(&Manifest {
+                version: MANIFEST_VERSION,
+                plan: plan.clone(),
+                status: "paused".into(),
+                error: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let recovered = Transfers::new();
+        recovered.recover(&scratch.0);
+        assert_eq!(recovered.views().len(), 1);
+        cdn.state.broken.store(true, Ordering::SeqCst);
+        recovered.resume(&plan.task_id, None).unwrap();
+        let failed = wait_for(&recovered, &plan.task_id, |view| view.status == "failed");
+        assert!(failed.error.is_some());
+        assert!(
+            !complete_path.exists(),
+            "an untrusted partial target must not inherit an older completion marker"
+        );
+        cdn.state.broken.store(false, Ordering::SeqCst);
+        recovered.resume(&plan.task_id, None).unwrap();
+        wait_for(&recovered, &plan.task_id, |view| view.status == "done");
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/partial.wav"),
+            )
+            .unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn folder_created_during_receive_is_preserved_and_promotion_gets_a_suffix() {
+        let data = pattern(270_000, 79);
+        let mut routes = HashMap::new();
+        routes.insert("/media/suffix.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 64 * 1024, 0);
+        let url = cdn.url("/media/suffix.wav");
+        let plan = make_plan(
+            "receive-suffix",
+            "RJ00000010 A harmless local test recording",
+            &[("01_mp3/suffix.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("suffix");
+        let occupied = scratch.0.join(&plan.folder_name);
+        fs::create_dir_all(&occupied).unwrap();
+        fs::write(occupied.join("someone-else.txt"), b"preserve me").unwrap();
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let finished = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_ne!(finished.folder_name, plan.folder_name);
+        assert_eq!(
+            fs::read(occupied.join("someone-else.txt")).unwrap(),
+            b"preserve me"
+        );
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&finished.folder_name)
+                    .join("音频/01_mp3/suffix.wav")
+            )
+            .unwrap(),
+            data
+        );
+        assert!(!scratch.0.join(INCOMING_DIR).join(&plan.task_id).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_organization_keeps_complete_raw_audio_and_retry_continues_without_another_download() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let data = pattern(1_000_000, 83);
+        let mut routes = HashMap::new();
+        routes.insert("/media/arrange.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 4);
+        let url = cdn.url("/media/arrange.wav");
+        let plan = make_plan(
+            "receive-arrange-retry",
+            "RJ00000010 Arrange retry",
+            &[("01_mp3/arrange.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("arrange-retry");
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        fs::create_dir_all(staging.join("ready")).unwrap();
+        let obstacle = staging.join("ready/held-by-an-indexer");
+        fs::write(&obstacle, b"obstructs the first arranging pass").unwrap();
+        // Deny delete/rename while allowing reads. The audio has already been
+        // assembled and fsynced when organizing tries to clear its old tree.
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&obstacle)
+            .unwrap();
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let failed = wait_for(&transfers, &plan.task_id, |view| view.status == "failed");
+        assert!(
+            failed.error.as_deref().unwrap_or("").contains("还没整理好"),
+            "unexpected failure: {:?}",
+            failed.error
+        );
+        assert_eq!(failed.done_bytes, plan.total_bytes);
+        let raw = staging.join("work/01_mp3/arrange.wav");
+        assert_eq!(fs::read(&raw).unwrap(), data);
+        assert!(staging.join("parts/0.complete").is_file());
+        assert!(!scratch.0.join(&plan.folder_name).exists());
+        let sent_before = cdn.state.bytes_sent.load(Ordering::SeqCst);
+        assert_eq!(sent_before, plan.total_bytes);
+
+        drop(locked);
+        transfers.resume(&plan.task_id, None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        let destination = scratch.0.join(&plan.folder_name);
+        assert_eq!(
+            fs::read(destination.join("音频/01_mp3/arrange.wav")).unwrap(),
+            data
+        );
+        assert!(destination.join(".illustration-player-layout").exists());
+        assert!(!scratch.0.join(INCOMING_DIR).exists());
+        assert_eq!(
+            cdn.state.bytes_sent.load(Ordering::SeqCst),
+            sent_before,
+            "retrying the silent arrangement must use the complete local audio, not refetch it"
+        );
+    }
+
+    #[test]
+    fn recovery_cleans_committed_or_already_promoted_leftovers_without_ghost_tasks() {
+        let scratch = Scratch::new("recovery-cleanup");
+        let incoming = scratch.0.join(INCOMING_DIR);
+        let promoted_plan = make_plan(
+            "receive-promoted-before-marker",
+            "RJ00000010 Promoted",
+            &[(
+                "01_mp3/kept.wav",
+                "https://raw.kiko-play-niptan.one/fixture.wav",
+                100,
+            )],
+        );
+        let promoted = incoming.join(&promoted_plan.task_id);
+        fs::create_dir_all(promoted.join("parts")).unwrap();
+        fs::write(promoted.join("parts/orphan.part"), b"unneeded").unwrap();
+        fs::write(
+            promoted.join("manifest.json"),
+            serde_json::to_vec(&Manifest {
+                version: MANIFEST_VERSION,
+                plan: promoted_plan.clone(),
+                status: "downloading".into(),
+                error: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // No work directory remains: the crash happened after promotion but
+        // before a committed manifest could be written.
+        fs::create_dir_all(scratch.0.join(&promoted_plan.folder_name).join("committed")).unwrap();
+        let marked_plan = make_plan(
+            "receive-marked-done",
+            "RJ00000010 Marked",
+            &[(
+                "01_mp3/kept.wav",
+                "https://raw.kiko-play-niptan.one/fixture.wav",
+                100,
+            )],
+        );
+        let marked = incoming.join(&marked_plan.task_id);
+        fs::create_dir_all(marked.join("parts")).unwrap();
+        fs::write(marked.join("parts/orphan.part"), b"unneeded").unwrap();
+        fs::write(
+            marked.join("manifest.json"),
+            serde_json::to_vec(&Manifest {
+                version: MANIFEST_VERSION,
+                plan: marked_plan,
+                status: "done".into(),
+                error: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let recovered = Transfers::new();
+        recovered.recover(&scratch.0);
+        assert!(recovered.views().is_empty());
+        assert!(!promoted.exists());
+        assert!(!marked.exists());
+        assert!(!incoming.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_keeps_a_visible_done_card_when_terminal_cleanup_still_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = Scratch::new("recovery-locked");
+        let incoming = scratch.0.join(INCOMING_DIR);
+        let plan = make_plan(
+            "receive-terminal-locked",
+            "RJ00000010 Terminal cleanup",
+            &[(
+                "01_mp3/kept.wav",
+                "https://raw.kiko-play-niptan.one/fixture.wav",
+                100,
+            )],
+        );
+        let staging = incoming.join(&plan.task_id);
+        fs::create_dir_all(staging.join("parts")).unwrap();
+        fs::write(staging.join("parts/orphan.part"), b"unneeded").unwrap();
+        let manifest_path = staging.join("manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&Manifest {
+                version: MANIFEST_VERSION,
+                plan: plan.clone(),
+                status: "done".into(),
+                error: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        // Readers (including recovery) may open the manifest, but removal is
+        // denied. This is the persistent-lock case across an app restart.
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&manifest_path)
+            .unwrap();
+        let recovered = Transfers::new();
+        recovered.recover(&scratch.0);
+        let visible = recovered.views();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, plan.task_id);
+        assert_eq!(visible[0].status, "done");
+        assert_eq!(visible[0].done_bytes, plan.total_bytes);
+        assert!(visible[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("临时文件"));
+        assert!(recovered.dismiss(&plan.task_id).is_err());
+        assert_eq!(
+            recovered.views().len(),
+            1,
+            "a failed dismiss must keep the warning and its retry entry"
+        );
+
+        let after_second_restart = Transfers::new();
+        after_second_restart.recover(&scratch.0);
+        let visible_again = after_second_restart.views();
+        assert_eq!(visible_again.len(), 1);
+        assert_eq!(visible_again[0].status, "done");
+        assert!(visible_again[0].error.is_some());
+        assert!(staging.exists());
+
+        drop(locked);
+        recovered.dismiss(&plan.task_id).unwrap();
+        assert!(recovered.views().is_empty());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn atomic_manifest_replacement_keeps_exactly_one_complete_file() {
+        let scratch = Scratch::new("atomic-manifest");
+        let path = scratch.0.join("manifest.json");
+        write_atomic(&path, br#"{"revision":1}"#).unwrap();
+        write_atomic(&path, br#"{"revision":2}"#).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"revision":2}"#,
+            "replacing an existing manifest must not remove it first"
+        );
+        assert!(!path.with_extension("json.tmp").exists());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_etag_uses_one_ordinary_response_for_the_entire_run() {
+        let data = pattern(1_500_000, 12);
+        let mut routes = HashMap::new();
+        routes.insert("/media/no-validator.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 14);
+        cdn.state.omit_etag.store(true, Ordering::SeqCst);
+        let url = cdn.url("/media/no-validator.wav");
+        let plan = make_plan(
+            "receive-no-validator",
+            "RJ00000010 No validator",
+            &[("01_mp3/no-validator.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("no-validator");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let finished = wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "failed" || view.status == "done"
+        });
+        assert_eq!(finished.status, "done", "{:?}", finished.error);
+        assert_eq!(
+            cdn.state.get_requests.load(Ordering::SeqCst),
+            1,
+            "without a strong version one connection must carry the whole file"
+        );
+        assert_eq!(
+            cdn.state.max_active.load(Ordering::SeqCst),
+            1,
+            "multiple range connections could mix two versions even in one run"
+        );
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/no-validator.wav"),
+            )
+            .unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn head_without_length_falls_back_to_a_ranged_get_probe() {
+        let data = pattern(1_200_000, 21);
+        let mut routes = HashMap::new();
+        routes.insert("/media/head-length.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 32 * 1024, 0);
+        cdn.state.omit_head_length.store(true, Ordering::SeqCst);
+        let url = cdn.url("/media/head-length.wav");
+        let plan = make_plan(
+            "receive-head-length",
+            "RJ00000010 Head length",
+            &[("01_mp3/head-length.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("head-length");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let finished = wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "failed" || view.status == "done"
+        });
+        assert_eq!(finished.status, "done", "{:?}", finished.error);
+        assert!(
+            cdn.state.get_requests.load(Ordering::SeqCst) > 1,
+            "the probe must use GET after a length-less HEAD, then receive"
+        );
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/head-length.wav"),
+            )
+            .unwrap(),
+            data
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_paused_task_with_locked_staging_is_terminal_cleanup_only() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let data = pattern(1_500_000, 29);
+        let mut routes = HashMap::new();
+        routes.insert("/media/cancel-locked.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 16 * 1024, 14);
+        let url = cdn.url("/media/cancel-locked.wav");
+        let plan = make_plan(
+            "receive-cancel-locked",
+            "RJ00000010 Cancel locked",
+            &[("01_mp3/cancel-locked.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("cancel-locked");
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "downloading"
+                && view.done_bytes >= 100_000
+                && view.done_bytes < view.total_bytes
+        });
+        transfers.pause(&plan.task_id).unwrap();
+        wait_for(&transfers, &plan.task_id, |view| {
+            view.status == "paused" && view.done_bytes > 0
+        });
+        let staging = scratch.0.join(INCOMING_DIR).join(&plan.task_id);
+        let part = fs::read_dir(staging.join("parts/0"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .expect("a paused range must leave a part");
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&part)
+            .unwrap();
+
+        let error = transfers.cancel(&plan.task_id).unwrap_err();
+        assert!(error.contains("重试清理"), "{error}");
+        let warning = transfers.views().remove(0);
+        assert_eq!(warning.status, "cancelled");
+        assert_eq!(warning.connections, 0);
+        let warning_text = warning.error.unwrap_or_default();
+        assert!(warning_text.contains("重试清理"), "{warning_text}");
+        transfers.resume(&plan.task_id, None).unwrap();
+        let still_warning = transfers.views().remove(0);
+        assert_eq!(still_warning.status, "cancelled");
+        assert!(still_warning.error.unwrap_or_default().contains("重试清理"));
+        assert_eq!(still_warning.connections, 0);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(staging.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(saved["status"], "cancelled");
+        assert!(saved["error"].as_str().unwrap_or("").contains("重试清理"));
+
+        drop(locked);
+        transfers.dismiss(&plan.task_id).unwrap();
+        assert!(transfers.views().is_empty());
+        assert!(!staging.exists());
+    }
+}

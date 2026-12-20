@@ -193,7 +193,13 @@ fn files_under(directory: &Path, max_depth: usize) -> Vec<PathBuf> {
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_type().is_symlink())
+        // The receive shelf writes directly under a library. Its raw files
+        // already use the intended track name, so recursive fallback scans
+        // must never mistake an uncommitted download for a playable work.
+        .filter_entry(|e| {
+            !e.file_type().is_symlink()
+                && e.file_name() != std::ffi::OsStr::new(crate::download::INCOMING_DIR)
+        })
         .filter_map(Result::ok)
     {
         if !entry.file_type().is_file() {
@@ -645,6 +651,7 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
             e.file_type()
                 .map(|t| t.is_dir() && !t.is_symlink())
                 .unwrap_or(false)
+                && e.file_name().to_string_lossy() != crate::download::INCOMING_DIR
         })
         .map(|e| e.path())
         .filter(|child| {
@@ -815,5 +822,43 @@ mod tests {
             cache.join(format!("{hash}.lrc"))
         );
         let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn uncommitted_receive_files_are_never_discovered_as_playable_works() {
+        let base = std::env::temp_dir().join(format!(
+            "muran-incoming-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache = base.join("cache");
+        let root = base.join("library");
+        let staged = root
+            .join(crate::download::INCOMING_DIR)
+            .join("receive-task")
+            .join("work/音频/标准音质");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("01 暂存.wav"), b"uncommitted").unwrap();
+        // Empty/ordinary fallback roots recurse below the library itself.
+        assert!(
+            scan(&root, &Persisted::default(), &cache).is_err(),
+            "a raw file in receive staging is not a playable work"
+        );
+        // A root with directly playable audio also takes the recursive path.
+        std::fs::write(root.join("01 正式.mp3"), b"fixture").unwrap();
+        let found = scan(&root, &Persisted::default(), &cache).unwrap();
+        let tracks: Vec<_> = found.works.iter().flat_map(|work| &work.tracks).collect();
+        assert_eq!(tracks.len(), 1);
+        assert!(
+            tracks
+                .iter()
+                .all(|track| !track.audio_path.contains(crate::download::INCOMING_DIR)),
+            "neither work/ nor ready/ staging may leak into the library"
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 }

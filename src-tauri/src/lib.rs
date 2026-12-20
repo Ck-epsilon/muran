@@ -1,11 +1,14 @@
 mod audio;
+mod download;
 mod library;
 mod model;
 mod moments;
+mod organize;
 mod prefs;
 mod runtime;
 mod subtitles;
 
+use download::{TransferInspection, TransferView};
 use model::{PlaybackView, Snapshot};
 use runtime::Runtime;
 use tauri::menu::{Menu, MenuItem};
@@ -602,6 +605,64 @@ fn toggle_always_on_top(window: tauri::WebviewWindow) -> Result<bool, String> {
     Ok(next)
 }
 
+#[tauri::command]
+async fn download_inspect(
+    runtime: State<'_, Runtime>,
+    input: String,
+) -> Result<TransferInspection, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.inspect_transfer(&input))
+        .await
+        .map_err(|error| format!("收件台没有及时回答：{error}"))?
+}
+
+#[tauri::command]
+async fn download_start(
+    app: AppHandle,
+    runtime: State<'_, Runtime>,
+    work_id: String,
+    option_id: String,
+) -> Result<TransferView, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let plan = runtime.plan_transfer(&work_id, &option_id)?;
+        runtime.begin_transfer(&app, plan)
+    })
+    .await
+    .map_err(|error| format!("收件台没有及时回答：{error}"))?
+}
+
+#[tauri::command]
+fn downloads(runtime: State<'_, Runtime>) -> Vec<TransferView> {
+    runtime.transfers()
+}
+
+#[tauri::command]
+fn download_pause(runtime: State<'_, Runtime>, id: String) -> Result<(), String> {
+    runtime.pause_transfer(&id)
+}
+
+#[tauri::command]
+fn download_resume(app: AppHandle, runtime: State<'_, Runtime>, id: String) -> Result<(), String> {
+    runtime.resume_transfer(&app, &id)
+}
+
+#[tauri::command]
+async fn download_cancel(runtime: State<'_, Runtime>, id: String) -> Result<(), String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.cancel_transfer(&id))
+        .await
+        .map_err(|error| format!("收件台没有及时回答：{error}"))?
+}
+
+#[tauri::command]
+async fn download_dismiss(runtime: State<'_, Runtime>, id: String) -> Result<(), String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.dismiss_transfer(&id))
+        .await
+        .map_err(|error| format!("收件台没有及时回答：{error}"))?
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -641,6 +702,9 @@ pub fn run() {
             .shadow(false)
             .visible(false)
             .center()
+            // Without this, WebView2 consumes the native CF_HDROP drag and
+            // the page never sees the text/uri-list carried by a browser link.
+            .disable_drag_drop_handler()
             .build()?;
             let _ = main.set_background_color(Some(tauri::window::Color(18, 9, 14, 255)));
 
@@ -780,7 +844,14 @@ pub fn run() {
             minimize_window,
             toggle_maximize,
             toggle_always_on_top,
-            close_window
+            close_window,
+            download_inspect,
+            download_start,
+            downloads,
+            download_pause,
+            download_resume,
+            download_cancel,
+            download_dismiss
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

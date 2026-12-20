@@ -1,4 +1,5 @@
 use crate::audio::{AudioEngine, AudioParams, PROFILE_ASMR, PROFILE_ORIGINAL};
+use crate::download::{self, TransferInspection, TransferPlan, TransferView, Transfers};
 use crate::library;
 use crate::model::{
     Annotation, Caption, LibraryView, PlaybackView, PreferencesView, SentenceLoopView,
@@ -18,6 +19,7 @@ struct Inner {
     data: Mutex<Data>,
     engine: AudioEngine,
     stopping: AtomicBool,
+    transfers: Transfers,
 }
 
 #[derive(Clone)]
@@ -295,6 +297,7 @@ impl Runtime {
         }
         let engine = AudioEngine::new(prefs.volume, prefs.muted, false);
         engine.params().set_profile(tone_profile(&prefs.tone));
+        let transfers = Transfers::new();
         let data = Data {
             directory: directory.clone(),
             prefs,
@@ -319,6 +322,7 @@ impl Runtime {
                 data: Mutex::new(data),
                 engine,
                 stopping: AtomicBool::new(false),
+                transfers: transfers.clone(),
             }),
         };
         let root = runtime.lock().prefs.root.clone().map(PathBuf::from);
@@ -328,6 +332,17 @@ impl Runtime {
                 &root,
                 Some((resume.work_id, resume.track_id, resume.position_ms)),
             );
+            // A previous process may have left received bytes behind. Their
+            // manifests live beside those bytes; recovery only ever pauses
+            // them for a one-click resume.
+            let recovered = runtime
+                .lock()
+                .prefs
+                .root
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or(root);
+            runtime.inner.transfers.recover(&recovered);
         }
         runtime
     }
@@ -666,7 +681,87 @@ impl Runtime {
         view
     }
 
+    fn transfer_root(&self) -> Result<PathBuf, String> {
+        let root = self
+            .lock()
+            .prefs
+            .root
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| "先选一个有音频的聆听文件夹，再把作品拖进来。".to_string())?;
+        if !root.is_dir() {
+            return Err("聆听文件夹现在打不开，先把收件台留在这里，重新选择文件夹后再试。".into());
+        }
+        Ok(root)
+    }
+
+    pub fn inspect_transfer(&self, input: &str) -> Result<TransferInspection, String> {
+        let root = self.transfer_root()?;
+        download::inspect_work(&root, input)
+    }
+
+    pub fn plan_transfer(&self, input: &str, option_id: &str) -> Result<TransferPlan, String> {
+        let root = self.transfer_root()?;
+        download::plan_work(&root, input, option_id)
+    }
+
+    pub fn begin_transfer(
+        &self,
+        app: &AppHandle,
+        plan: TransferPlan,
+    ) -> Result<TransferView, String> {
+        let root = self.transfer_root()?;
+        self.inner
+            .transfers
+            .start(&root, plan, Some(self.transfer_completion(app)))
+    }
+
+    /// A promotion changes the library, so refresh it and tell the main view.
+    /// The worker gets a fresh callback for each run: a paused or failed task
+    /// later continues on a new worker, and a task restored at launch had no
+    /// worker at all until the person pressed "接着收".
+    fn transfer_completion(&self, app: &AppHandle) -> Box<dyn FnOnce() + Send> {
+        let runtime = self.clone();
+        let handle = app.clone();
+        Box::new(move || match runtime.rescan() {
+            Ok(snapshot) => {
+                if let Err(error) = handle.emit("library-changed", snapshot) {
+                    eprintln!("failed to announce received library work: {error}");
+                }
+            }
+            Err(error) => eprintln!("failed to refresh library after receive: {error}"),
+        })
+    }
+
+    pub fn transfers(&self) -> Vec<TransferView> {
+        self.inner.transfers.views()
+    }
+
+    pub fn pause_transfer(&self, id: &str) -> Result<(), String> {
+        self.inner.transfers.pause(id)
+    }
+
+    pub fn resume_transfer(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        self.inner
+            .transfers
+            .resume(id, Some(self.transfer_completion(app)))
+    }
+
+    pub fn cancel_transfer(&self, id: &str) -> Result<(), String> {
+        self.inner.transfers.cancel(id)
+    }
+
+    pub fn dismiss_transfer(&self, id: &str) -> Result<(), String> {
+        self.inner.transfers.dismiss(id)
+    }
+
     pub fn choose_folder(&self) -> Result<Snapshot, String> {
+        if !self.transfers().is_empty() {
+            return Err(
+                "收件台还有记录。先等收件入馆，或在收件台取消、清理并用「知道了」关闭卡片，再更换聆听文件夹。"
+                    .into(),
+            );
+        }
         let Some(folder) = rfd::FileDialog::new()
             .set_title("选择聆听收藏")
             .pick_folder()
@@ -1665,6 +1760,7 @@ impl Runtime {
 
     pub fn shutdown(&self) -> Result<(), String> {
         self.inner.stopping.store(true, Ordering::SeqCst);
+        self.inner.transfers.pause_for_shutdown();
         let mut data = self.lock();
         self.flush_listening(&mut data);
         if data.playing {

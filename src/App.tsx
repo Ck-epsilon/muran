@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import CloseDialog, { type CloseChoice } from "./CloseDialog";
 import Drawer from "./Drawer";
 import PostcardStudio from "./PostcardStudio";
-import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, Work } from "./types";
+import TransferLayer from "./Transfer";
+import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
 import { UpdateBanner, updateActionLabel, updateNeedsAttention, useAppUpdater } from "./update";
 import {
   ArrowIcon,
@@ -13,6 +14,7 @@ import {
   CloseIcon,
   FolderIcon,
   HeadphonesIcon,
+  InboxIcon,
   JournalIcon,
   LibraryIcon,
   MaximizeIcon,
@@ -309,6 +311,8 @@ export default function App() {
   const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [closePrompt, setClosePrompt] = useState(false);
   const [postcardNote, setPostcardNote] = useState<Annotation | null>(null);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferSummary, setTransferSummary] = useState<TransferSummary>({ active: 0, stopping: 0, waiting: 0, finished: 0, total: 0 });
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
@@ -402,6 +406,21 @@ export default function App() {
     setJournal(snapshot.journal ?? []);
     if (snapshot.preferences) setPreferences(snapshot.preferences);
   };
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<Snapshot>("library-changed", (event) => {
+      if (!disposed) applySnapshot(event.payload);
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error) => console.error("library listener", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // The drawer is also a small window onto live moments. Refresh on opening it
   // and gently while the journal is visible, without polling on the main view.
@@ -802,6 +821,8 @@ export default function App() {
         <Welcome playback={playback} working={working} onChoose={() => void chooseFolder()} onRetry={() => void rescan()} />
         <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
         {closePromptView}
+        {notice && <div className="notice" role="status"><span>{notice}</span><button onClick={() => setNotice(null)} aria-label="关闭提示"><CloseIcon size={15} /></button></div>}
+        <TransferLayer library={null} open={transferOpen} onOpenChange={setTransferOpen} onOpenLibrary={() => {}} onNotice={setNotice} onSummaryChange={setTransferSummary} />
       </>
     );
   }
@@ -825,6 +846,15 @@ export default function App() {
     "--dock-height": `${dockHeight}px`,
   } as CSSProperties;
   const pendingUpdate = updateNeedsAttention(updates.status);
+  const transferLabel = transferSummary.active > 0
+    ? `收件 · ${transferSummary.active} 件正在收${transferSummary.stopping > 0 ? `，${transferSummary.stopping} 件正在停` : ""}${transferSummary.waiting > 0 ? `，${transferSummary.waiting} 件待处理` : ""}`
+    : transferSummary.stopping > 0
+      ? `收件 · ${transferSummary.stopping} 件正在停${transferSummary.waiting > 0 ? `，${transferSummary.waiting} 件待处理` : ""}`
+      : transferSummary.waiting > 0
+      ? `收件 · ${transferSummary.waiting} 件待处理`
+      : transferSummary.finished > 0
+        ? `收件 · ${transferSummary.finished} 件已收好`
+        : "收件 · 把 asmr.one 的作品地址拖进来，或粘贴地址";
 
   return (
     <div className="window-frame room" style={roomStyle} data-controls={controlsShown ? "awake" : "quiet"} data-glow={!preferences.glowEnabled ? "off" : reducedMotion ? "still" : "breath"} data-update-banner={updates.status.visible ? "shown" : "hidden"} data-update-phase={updates.status.phase} onPointerMove={wakeControls} onPointerDown={wakeControls} onPointerLeave={() => { chromeHoverRef.current = false; wakeControls(); }}>
@@ -841,6 +871,7 @@ export default function App() {
           <button className="moment-entry notes-entry" onClick={() => setDrawer("notes")} aria-label={`留声旁注，旁注架有 ${notes.length} 张`} title="留声旁注 · 留在此刻，也可以写一句只给自己看的话"><BookmarkIcon size={17} />{notes.length > 0 && <span className="nav-badge" aria-hidden="true">{notes.length > 99 ? "99+" : notes.length}</span>}</button>
           <button className="moment-entry journal-entry" onClick={() => setDrawer("journal")} aria-label={`聆听手账，有 ${journal.length} 天的记录`} title="聆听手账 · 真正聆听的时间，只存在本机"><JournalIcon size={18} /></button>
           <button className="moment-entry preferences-entry" onClick={() => setDrawer("preferences")} aria-label="聆听偏好" title="聆听偏好 · 一句之间、随声呼吸与调音"><SettingsIcon size={17} /></button>
+          <button className={`moment-entry transfer-entry ${transferOpen ? "active" : ""}`} onClick={() => setTransferOpen((value) => !value)} aria-label={`收件台，${transferLabel}`} title={`${transferLabel} · 点击查看`}><InboxIcon size={18} />{transferSummary.total > 0 && <span className="nav-badge" aria-hidden="true">{transferSummary.total > 99 ? "99+" : transferSummary.total}</span>}</button>
           <button className="sill-entry" onClick={() => void enterSill()} aria-label="窗台模式" title="窗台模式 · 收起主窗，留一张置顶小画窗，声音继续"><SillIcon size={19} /></button>
           <button className={`pin-entry ${pinned ? "active" : ""}`} onClick={() => void togglePin()} aria-label="主窗口置顶" aria-pressed={pinned} title={pinned ? "已置顶 · 点击取消" : "置顶 · 让幕间留在其他窗口上方"}><PinIcon size={17} /></button>
           <button
@@ -951,6 +982,7 @@ export default function App() {
         />
       )}
 
+      <TransferLayer library={library} open={transferOpen} onOpenChange={setTransferOpen} onOpenLibrary={() => setDrawer("library")} onNotice={setNotice} onSummaryChange={setTransferSummary} />
       {notice && <div className="notice" role="status"><span>{notice}</span><button onClick={() => setNotice(null)} aria-label="关闭提示"><CloseIcon size={15} /></button></div>}
       <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
       {postcardNote && <PostcardStudio note={postcardNote} onClose={() => setPostcardNote(null)} />}
