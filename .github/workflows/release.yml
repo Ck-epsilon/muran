@@ -100,19 +100,23 @@ jobs:
 
             ![幕间安静态：窗口最下沿只有一条极细的暖色进度线](https://raw.githubusercontent.com/Ck-epsilon/muran/main/docs/images/edge-progress.png)
 
-            *隔离调试构建中的真实画面；合成插画、字幕与进度仅作演示，已播进度沿窗口底边从左向右延伸。*
+            *进度线画面来自隔离调试构建；合成插画、字幕与进度仅作演示，已播进度沿窗口底边从左向右延伸。*
 
-            **中文 · 把进度收进窗沿**
+            **中文 · 收件时插画一起回来，进度只留窗沿一线**
 
-            - 重新设计安静态：播放时停手约 2.6 秒后，只在窗口最下沿留一根 1px 暖色细线。已播部分从左侧圆角起，沿整条底边随播放比例向右延伸；未播部分只留几乎融进底边的极淡底轨，两端仍随原来的圆角收住。
-            - 安静态居中的 96px 短轨、线尾亮点和已播／总时长数字都已移除。细线没有底板和按钮，不挡鼠标，也不用悬停或点击就能看到进度。
-            - 移动鼠标或按键唤醒控件后，完整播放栏回到原位，底沿细线淡出；暂停、拖动时间轴或调音量时播放栏常显，完整时间信息仍在。声音、字幕、立体画片、随声呼吸、馆藏、旁注与手账都保持原样。
+            - **修复 v1.3.0 收件台只收音频、没有插画的问题。** 新收件会在选定音质时写清音频首数、随附的插画／字幕／文字资料份数与整包大小。确认后收下所选音质的音频，同时收齐整部作品公开的全部插画、所有非字幕文字资料，以及每首音频至多一份匹配的公开字幕；其他音质、重复或配不上的字幕不收。
+            - 全部文件收齐并核对后，才把音频、字幕、插画和资料整理到 `音频/`、`字幕/`、`封面/`、`资料/`，写好完成标记后整目录入馆。插画会作为该作品的候选原画出现在馆藏里。只覆盖公开目录直接提供的文件，不解锁付费内容；已有作品不改名、不搬动，重名时新作品用带序号的文件夹。
+            - **已有的纯音频下载不会自动补图。** 旧版本从未收过附件，升级不会改写旧目录；请在更新后重新收同一作品，让新链路把插画一同带来。重新收也会遵守重名避让，旧目录仍可继续听。
+            - **把安静态的进度收进窗沿。** 播放时停手约 2.6 秒后，只在窗口最下沿留一根 1px 暖色细线：已播部分从左侧圆角起，沿整条底边随比例向右延伸；未播部分只留极淡底轨。原先居中的 96px 短轨、线尾亮点和已播／总时长数字都已移除。细线没有底板和按钮，不挡鼠标。
+            - 移动鼠标或按键唤醒控件后，完整播放栏回到原位，底沿细线淡出；暂停、拖动时间轴或调音量时播放栏常显。声音、字幕、立体画片、随声呼吸、馆藏、旁注与手账保持原样。
 
-            **English · Progress along the window edge**
+            **English · Artwork arrives with the audio; progress stays on the sill**
 
-            - The quiet state is redesigned: after about 2.6 seconds without input during playback, a single 1 px warm hairline remains at the very bottom of the window. Its played portion starts at the left rounded corner and grows along the full bottom edge with the played fraction; the remainder is an extremely faint sill track that nearly blends into the border and follows the same rounded corners.
-            - The centered 96 px track, bright dot at its tip and elapsed/total time readout are gone from the quiet state. The line has no panel or buttons, does not block the pointer, and shows progress without hovering or clicking.
-            - Moving the pointer or pressing a key brings back the complete transport while the bottom hairline fades. During pause, scrubbing or volume changes the transport stays visible with the full time information. Sound, subtitles, Relief Pictures, sound-reactive glow, library, notes and the journal are unchanged.
+            - **Fixed the v1.3.0 receiver that downloaded only audio and left the illustrations behind.** Each quality now lists its audio tracks, companion illustrations, subtitles, documents and combined size. Confirming it receives the chosen quality together with all public illustrations, every public non-subtitle document and at most one matching public subtitle per audio track. Other qualities, duplicates and unmatched subtitles are not downloaded.
+            - Only after every file is received and checked does the work enter the library, organized into `音频/` (audio), `字幕/` (subtitles), `封面/` (illustrations) and `资料/` (other public documents). The illustrations become candidate artwork for that work. This covers files listed directly by the public catalogue, not paid unlocks. Existing works are not renamed or moved; a same-named new work receives a numbered folder.
+            - **Audio-only downloads from older versions are not backfilled.** Earlier receivers never downloaded the companion files, and upgrading does not rewrite those folders. Receive the work again after updating to bring its illustrations in; duplicate-name protection still applies and the old audio remains playable.
+            - **Progress now lives on the window edge in the quiet state.** After about 2.6 seconds without input during playback, one 1 px warm hairline sits at the bottom edge. Its played portion starts at the left rounded corner and grows along the full bottom edge with the played fraction; the remainder is an extremely faint sill track. The centered 96 px track, bright tip dot and elapsed/total readout are gone. The line has no panel or buttons and does not block the pointer.
+            - Moving the pointer or pressing a key brings back the full transport while the hairline fades. During pause, scrubbing or volume changes the transport stays visible with full time information. Sound, subtitles, Relief Pictures, sound-reactive glow, library, notes and the journal remain unchanged.
 
             **升级与签名 / Updating and signing**
 
