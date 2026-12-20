@@ -124,6 +124,12 @@ export type TransferOption = {
   format: string;
   fileCount: number;
   totalBytes: number;
+  extras: {
+    images: number;
+    subtitles: number;
+    documents: number;
+    totalBytes: number;
+  };
 };
 
 export type TransferInspection = {
@@ -157,6 +163,8 @@ export type TransferTask = {
   peakBps: number;
   filesTotal: number;
   filesDone: number;
+  audioFiles: number;
+  supplementaryFiles: number;
   connections: number;
   currentFile: string | null;
   error: string | null;

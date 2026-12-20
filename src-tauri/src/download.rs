@@ -1,10 +1,11 @@
 //! 「收件」：把一个 asmr.one 作品地址变成一条经过校验的本地下载。
 //!
 //! The browser hands us only a work reference. The public catalogue answers
-//! with its real file tree; the user chooses one audio group and we copy those
-//! bytes directly into a staging directory inside the library. Files are only
-//! renamed into the room once every selected byte is assembled and the right
-//! length. No browser cookies, credentials or login session are involved.
+//! with its real file tree; the user chooses one audio quality and we receive
+//! that audio together with the work's public subtitles, illustrations and
+//! documents. Files are only renamed into the room once every byte is
+//! assembled and has the right length. No browser cookies, credentials or
+//! login session are involved.
 
 use reqwest::header::{
     HeaderMap, ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE,
@@ -40,12 +41,22 @@ static TASK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TransferExtrasView {
+    pub images: u32,
+    pub subtitles: u32,
+    pub documents: u32,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransferOptionView {
     pub id: String,
     pub label: String,
     pub format: String,
     pub file_count: u32,
     pub total_bytes: u64,
+    pub extras: TransferExtrasView,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,6 +87,13 @@ pub struct TransferPlan {
     pub option_label: String,
     pub files: Vec<TransferFilePlan>,
     pub total_bytes: u64,
+    /// 2 means each `relative_path` already includes its organized role folder
+    /// (音频 / 封面 / 字幕 / 资料). Missing values are paused v1.2 plans whose
+    /// audio-only paths still need the legacy 音频 prefix.
+    #[serde(default)]
+    pub layout_version: u32,
+    #[serde(default)]
+    pub audio_file_count: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,6 +114,8 @@ pub struct TransferView {
     pub peak_bps: u64,
     pub files_total: u32,
     pub files_done: u32,
+    pub audio_files: u32,
+    pub supplementary_files: u32,
     pub connections: u8,
     pub current_file: Option<String>,
     pub error: Option<String>,
@@ -326,6 +346,12 @@ impl Task {
         } else {
             "connecting"
         };
+        let files_total = self.plan.files.len() as u32;
+        let audio_files = if self.plan.audio_file_count > 0 {
+            self.plan.audio_file_count.min(files_total)
+        } else {
+            files_total
+        };
         TransferView {
             id: self.plan.task_id.clone(),
             work_id: self.plan.work_id.clone(),
@@ -342,8 +368,10 @@ impl Task {
             },
             speed_bps: speed,
             peak_bps: peak,
-            files_total: self.plan.files.len() as u32,
+            files_total,
             files_done: self.live.files_done.load(Ordering::Relaxed),
+            audio_files,
+            supplementary_files: files_total.saturating_sub(audio_files),
             connections,
             current_file: lock(&self.live.current).clone(),
             error: lock(&self.error).clone(),
@@ -861,11 +889,11 @@ fn api_client() -> Result<reqwest::blocking::Client, String> {
 fn download_client() -> Result<reqwest::blocking::Client, String> {
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
-            attempt.error("音频地址转接次数太多")
+            attempt.error("文件地址转接次数太多")
         } else if valid_media_url(attempt.url().as_str()) {
             attempt.follow()
         } else {
-            attempt.error("音频地址转到了未获允许的来源")
+            attempt.error("文件地址转到了未获允许的来源")
         }
     });
     reqwest::blocking::Client::builder()
@@ -1053,7 +1081,24 @@ fn sanitize_file(raw: &str, fallback: &str) -> String {
         }
         _ => (trimmed, None),
     };
-    let mut safe = sanitize_component(stem, fallback, 96);
+    // Captions can carry the audio suffix before their own extension
+    // (`track.mp3.vtt`). Truncate only the common base and put the suffixes
+    // back afterwards, so a long track and its caption still normalize to the
+    // same stem.
+    let (base, embedded_audio) = match stem.rsplit_once('.') {
+        Some((base, media))
+            if !base.is_empty()
+                && AUDIO_EXTENSIONS.contains(&media.to_ascii_lowercase().as_str()) =>
+        {
+            (base, Some(media.to_ascii_lowercase()))
+        }
+        _ => (stem, None),
+    };
+    let mut safe = sanitize_component(base, fallback, 96);
+    if let Some(media) = embedded_audio {
+        safe.push('.');
+        safe.push_str(&media);
+    }
     if let Some(extension) = extension {
         safe.push('.');
         safe.push_str(&extension);
@@ -1113,11 +1158,39 @@ fn valid_plan(plan: &TransferPlan) -> bool {
         .files
         .iter()
         .try_fold(0u64, |sum, file| sum.checked_add(file.size));
+    let layout_ok = match plan.layout_version {
+        0 => true,
+        2 => {
+            plan.audio_file_count >= 1
+                && plan.audio_file_count as usize
+                    == plan
+                        .files
+                        .iter()
+                        .filter(|file| file.relative_path.starts_with("音频/"))
+                        .count()
+                && plan.files.iter().all(|file| {
+                    let parts: Vec<&str> = file.relative_path.split('/').collect();
+                    parts.len() >= 2
+                        && matches!(parts[0], "音频" | "封面" | "字幕" | "资料")
+                        && parts.last().is_some_and(|name| !name.is_empty())
+                })
+        }
+        _ => false,
+    };
     task_ok
+        && layout_ok
         && total == Some(plan.total_bytes)
         && plan.files.iter().all(|file| {
             file.size > 0 && safe_relative(&file.relative_path) && valid_media_url(&file.url)
         })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafKind {
+    Audio,
+    Image,
+    Subtitle,
+    Document,
 }
 
 #[derive(Clone)]
@@ -1126,6 +1199,7 @@ struct RawLeaf {
     title: String,
     url: String,
     size: u64,
+    kind: LeafKind,
 }
 
 #[derive(Clone)]
@@ -1140,6 +1214,21 @@ struct Catalog {
     title: String,
     options: Vec<RawGroup>,
     views: Vec<TransferOptionView>,
+    extras: Vec<RawLeaf>,
+}
+
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac"];
+const SUBTITLE_EXTENSIONS: &[&str] = &["vtt", "srt", "ass", "ssa", "sbv", "lrc"];
+
+fn extension_lower(title: &str) -> String {
+    title
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_subtitle_name(title: &str) -> bool {
+    SUBTITLE_EXTENSIONS.contains(&extension_lower(title).as_str())
 }
 
 fn collect_leaves(
@@ -1169,30 +1258,40 @@ fn collect_leaves(
         parents.pop();
         return Ok(());
     }
-    if kind != "audio" {
+    // Only the four roles the room can actually present are part of a
+    // package. Do not disguise a different media type as a text document.
+    if !matches!(kind, "audio" | "image" | "text") {
         return Ok(());
     }
     let Some(title) = object.get("title").and_then(Value::as_str) else {
-        return Err("音轨目录里有一项没有文件名。".into());
+        return Err("作品目录里有一项没有文件名。".into());
     };
     let Some(url) = object.get("mediaDownloadUrl").and_then(Value::as_str) else {
-        return Err("音轨目录里有一项没有下载地址。".into());
+        return Err("作品目录里有一项没有下载地址。".into());
     };
     if !valid_media_url(url) {
-        return Err("音轨地址不是安全的 HTTPS 地址，这部作品没有开始下载。".into());
+        return Err("作品目录里有不安全的下载地址，没有开始下载。".into());
     }
     let size = object
         .get("size")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "音轨目录里有一项没有大小。".to_string())?;
+        .ok_or_else(|| "作品目录里有一项没有大小。".to_string())?;
     if size == 0 {
-        return Err("音轨目录里有一项是空文件，这部作品没有开始下载。".into());
+        return Err("作品目录里有一项是空文件，没有开始下载。".into());
     }
+    let kind = match kind {
+        "audio" => LeafKind::Audio,
+        "image" => LeafKind::Image,
+        "text" if is_subtitle_name(title) => LeafKind::Subtitle,
+        "text" => LeafKind::Document,
+        _ => return Ok(()),
+    };
     leaves.push(RawLeaf {
         parents: parents.clone(),
         title: title.to_string(),
         url: url.to_string(),
         size,
+        kind,
     });
     Ok(())
 }
@@ -1216,18 +1315,161 @@ fn format_names(leaves: &[RawLeaf]) -> String {
     }
 }
 
+fn is_mp3_group(group: &RawGroup) -> bool {
+    !group.leaves.is_empty()
+        && group
+            .leaves
+            .iter()
+            .all(|leaf| extension_lower(&leaf.title) == "mp3")
+}
+
+fn looks_like_sample(group: &RawGroup) -> bool {
+    let parents = group.parents.join("/").to_lowercase();
+    [
+        "试听",
+        "お試し",
+        "サンプル",
+        "sample",
+        "teaser",
+        "trial",
+        "preview",
+    ]
+    .iter()
+    .any(|word| parents.contains(word))
+}
+
+fn shared_parent_prefix(groups: &[RawGroup]) -> usize {
+    let Some(first) = groups.first() else {
+        return 0;
+    };
+    let mut shared = first.parents.len();
+    for group in groups.iter().skip(1) {
+        shared = shared.min(group.parents.len());
+        for index in 0..shared {
+            if first.parents[index] != group.parents[index] {
+                shared = index;
+                break;
+            }
+        }
+    }
+    shared
+}
+
+fn display_parents(group: &RawGroup, groups: &[RawGroup]) -> Vec<String> {
+    let shared = shared_parent_prefix(groups);
+    if shared > 0 && group.parents.len() > shared {
+        group.parents[shared..].to_vec()
+    } else {
+        group.parents.clone()
+    }
+}
+
+fn is_subtitle_suffix(suffix: &str) -> bool {
+    suffix.strip_prefix('.').is_some_and(|extension| {
+        SUBTITLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    })
+}
+
+fn subtitle_for_track(track: &RawLeaf, extras: &[RawLeaf]) -> Option<RawLeaf> {
+    let track_lower = track.title.to_lowercase();
+    let appended = |leaf: &&RawLeaf| {
+        leaf.kind == LeafKind::Subtitle
+            && leaf
+                .title
+                .to_lowercase()
+                .strip_prefix(&track_lower)
+                .map(is_subtitle_suffix)
+                .unwrap_or(false)
+    };
+    let replaced = |leaf: &&RawLeaf| {
+        if leaf.kind != LeafKind::Subtitle {
+            return false;
+        }
+        let Some((track_stem, track_extension)) = track.title.rsplit_once('.') else {
+            return false;
+        };
+        if !AUDIO_EXTENSIONS.contains(&track_extension.to_ascii_lowercase().as_str()) {
+            return false;
+        }
+        leaf.title
+            .rsplit_once('.')
+            .is_some_and(|(caption_stem, extension)| {
+                caption_stem.to_lowercase() == track_stem.to_lowercase()
+                    && SUBTITLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            })
+    };
+    extras
+        .iter()
+        .find(|leaf| leaf.parents == track.parents && appended(leaf))
+        .or_else(|| extras.iter().find(appended))
+        .or_else(|| {
+            extras
+                .iter()
+                .find(|leaf| leaf.parents == track.parents && replaced(leaf))
+        })
+        .or_else(|| extras.iter().find(replaced))
+        .cloned()
+}
+
+/// A work can publish copies of each subtitle beside both its MP3 and WAV
+/// folders. Keep the copy belonging to the chosen audio, one per track, so
+/// automatic subtitle pairing is never ambiguous. Images and documents are
+/// all part of the work regardless of which audio quality is chosen.
+fn supplementary_for(option: &RawGroup, extras: &[RawLeaf]) -> Vec<RawLeaf> {
+    let mut kept = Vec::new();
+    for track in &option.leaves {
+        if let Some(subtitle) = subtitle_for_track(track, extras) {
+            if !kept.iter().any(|leaf: &RawLeaf| {
+                leaf.title == subtitle.title
+                    && leaf.size == subtitle.size
+                    && leaf.url == subtitle.url
+            }) {
+                kept.push(subtitle);
+            }
+        }
+    }
+    kept.extend(
+        extras
+            .iter()
+            .filter(|leaf| matches!(leaf.kind, LeafKind::Image | LeafKind::Document))
+            .cloned(),
+    );
+    kept
+}
+
+fn extras_view(extras: &[RawLeaf]) -> TransferExtrasView {
+    TransferExtrasView {
+        images: extras
+            .iter()
+            .filter(|leaf| leaf.kind == LeafKind::Image)
+            .count() as u32,
+        subtitles: extras
+            .iter()
+            .filter(|leaf| leaf.kind == LeafKind::Subtitle)
+            .count() as u32,
+        documents: extras
+            .iter()
+            .filter(|leaf| leaf.kind == LeafKind::Document)
+            .count() as u32,
+        total_bytes: extras.iter().map(|leaf| leaf.size).sum(),
+    }
+}
+
 fn build_catalog(work_id: &str, title: &str, tree: &Value) -> Result<Catalog, String> {
     let mut leaves = Vec::new();
     collect_leaves(tree, &mut Vec::new(), &mut leaves)?;
-    if leaves.is_empty() {
+    let (audio, extras): (Vec<RawLeaf>, Vec<RawLeaf>) = leaves
+        .into_iter()
+        .partition(|leaf| leaf.kind == LeafKind::Audio);
+    if audio.is_empty() {
         return Err("公开目录里没有这部作品的可下载音轨。".into());
     }
     let mut options: Vec<RawGroup> = Vec::new();
-    for leaf in leaves {
-        if let Some(existing) = options
-            .iter_mut()
-            .find(|group| group.parents == leaf.parents)
-        {
+    for leaf in audio {
+        let extension = extension_lower(&leaf.title);
+        if let Some(existing) = options.iter_mut().find(|group| {
+            group.parents == leaf.parents && extension_lower(&group.leaves[0].title) == extension
+        }) {
             existing.leaves.push(leaf);
         } else {
             options.push(RawGroup {
@@ -1237,29 +1479,59 @@ fn build_catalog(work_id: &str, title: &str, tree: &Value) -> Result<Catalog, St
             });
         }
     }
+    // A main MP3 group is the least surprising default. Sample tracks from
+    // related works and alternate quality folders stay available, but never
+    // displace the work's own standard recording.
+    options.sort_by(|a, b| {
+        looks_like_sample(a)
+            .cmp(&looks_like_sample(b))
+            .then_with(|| is_mp3_group(b).cmp(&is_mp3_group(a)))
+            .then_with(|| b.leaves.len().cmp(&a.leaves.len()))
+            .then_with(|| a.parents.cmp(&b.parents))
+            .then_with(|| {
+                extension_lower(&a.leaves[0].title).cmp(&extension_lower(&b.leaves[0].title))
+            })
+    });
+    for (index, group) in options.iter_mut().enumerate() {
+        group.id = format!("group-{index}");
+    }
+    let labels: Vec<String> = options
+        .iter()
+        .map(|group| {
+            let parents = display_parents(group, &options);
+            if parents.is_empty() {
+                "音轨".to_string()
+            } else {
+                parents
+                    .iter()
+                    .map(|part| sanitize_component(part, "文件夹", 60))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            }
+        })
+        .collect();
     let mut views = Vec::new();
-    for group in &options {
-        let total_bytes = group
+    for (index, group) in options.iter().enumerate() {
+        let audio_bytes = group
             .leaves
             .iter()
             .try_fold(0u64, |sum, leaf| sum.checked_add(leaf.size))
-            .ok_or_else(|| "这些音频加起来超出了可下载的大小。".to_string())?;
-        let label = if group.parents.is_empty() {
-            "音轨".to_string()
+            .ok_or_else(|| "这部作品的文件加起来超出了可下载的大小。".to_string())?;
+        let format = format_names(&group.leaves);
+        let raw_label = &labels[index];
+        let label = if labels.iter().filter(|label| *label == raw_label).count() > 1 {
+            format!("{raw_label} · {format}")
         } else {
-            group
-                .parents
-                .iter()
-                .map(|part| sanitize_component(part, "文件夹", 60))
-                .collect::<Vec<_>>()
-                .join(" / ")
+            raw_label.clone()
         };
+        let supplements = supplementary_for(group, &extras);
         views.push(TransferOptionView {
             id: group.id.clone(),
             label,
-            format: format_names(&group.leaves),
+            format,
             file_count: group.leaves.len() as u32,
-            total_bytes,
+            total_bytes: audio_bytes,
+            extras: extras_view(&supplements),
         });
     }
     Ok(Catalog {
@@ -1271,6 +1543,7 @@ fn build_catalog(work_id: &str, title: &str, tree: &Value) -> Result<Catalog, St
         },
         options,
         views,
+        extras,
     })
 }
 
@@ -1288,13 +1561,11 @@ fn fetch_catalog(input: &str) -> Result<Catalog, String> {
     build_catalog(&work_id, title, &tree)
 }
 
-fn base_folder_name(work_id: &str, title: &str) -> String {
-    let suffix = sanitize_component(title, "作品", 58);
-    if suffix.is_empty() || suffix == work_id {
-        work_id.to_string()
-    } else {
-        format!("{work_id} {suffix}")
-    }
+fn base_folder_name(work_id: &str, _title: &str) -> String {
+    // Match the plain RJ folders already used by the listening library. The
+    // catalogue title stays in metadata and the receiver UI, not in a folder
+    // name that can be hundreds of characters long.
+    work_id.to_string()
 }
 
 fn existing_folder(root: &Path, work_id: &str) -> bool {
@@ -1345,11 +1616,63 @@ pub fn plan_work(root: &Path, input: &str, option_id: &str) -> Result<TransferPl
         return Err("聆听文件夹现在打不开，先把收件台留在这里，重新选择文件夹后再试。".into());
     }
     let catalog = fetch_catalog(input)?;
-    let option = catalog
+    plan_from_catalog(root, &catalog, option_id)
+}
+
+fn add_planned_file(
+    files: &mut Vec<TransferFilePlan>,
+    used: &mut HashSet<String>,
+    total_bytes: &mut u64,
+    role: &str,
+    parents: &[String],
+    leaf: &RawLeaf,
+    fallback: &str,
+) -> Result<(), String> {
+    let path_parts: Vec<String> = parents
+        .iter()
+        .map(|part| sanitize_component(part, "文件夹", 72))
+        .collect();
+    let relative = path_parts.join("/");
+    let mut name = sanitize_file(&leaf.title, fallback);
+    let mut number = 2usize;
+    let relative_path = loop {
+        let candidate = if relative.is_empty() {
+            format!("{role}/{name}")
+        } else {
+            format!("{role}/{relative}/{name}")
+        };
+        if used.insert(candidate.to_lowercase()) {
+            break candidate;
+        }
+        let (stem, extension) = name
+            .rsplit_once('.')
+            .map(|(stem, extension)| (stem.to_string(), format!(".{extension}")))
+            .unwrap_or((name.clone(), String::new()));
+        name = format!("{stem} ({number}){extension}");
+        number += 1;
+    };
+    *total_bytes = total_bytes
+        .checked_add(leaf.size)
+        .ok_or_else(|| "这部作品的文件加起来超出了可下载的大小。".to_string())?;
+    files.push(TransferFilePlan {
+        relative_path,
+        url: leaf.url.clone(),
+        size: leaf.size,
+    });
+    Ok(())
+}
+
+fn plan_from_catalog(
+    root: &Path,
+    catalog: &Catalog,
+    option_id: &str,
+) -> Result<TransferPlan, String> {
+    let option_index = catalog
         .options
         .iter()
-        .find(|option| option.id == option_id)
+        .position(|option| option.id == option_id)
         .ok_or_else(|| "这份目录已经变了，请重新把作品地址拖进来再选一次。".to_string())?;
+    let option = &catalog.options[option_index];
     let incoming = format!(
         "{:x}{:x}",
         SystemTime::now()
@@ -1362,45 +1685,41 @@ pub fn plan_work(root: &Path, input: &str, option_id: &str) -> Result<TransferPl
     let mut used: HashSet<String> = HashSet::new();
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
-    for file_index in 0..option.leaves.len() {
-        let leaf = &option.leaves[file_index];
-        let path_parts: Vec<String> = leaf
-            .parents
-            .iter()
-            .map(|part| sanitize_component(part, "文件夹", 72))
-            .collect();
-        let mut name = sanitize_file(&leaf.title, &format!("音轨-{}", file_index + 1));
-        let mut relative = path_parts.join("/");
-        loop {
-            let candidate = if relative.is_empty() {
-                name.clone()
-            } else {
-                format!("{relative}/{name}")
-            };
-            if used.insert(candidate.to_ascii_lowercase()) {
-                break;
-            }
-            let (stem, extension) = name
-                .rsplit_once('.')
-                .map(|(stem, extension)| (stem.to_string(), format!(".{extension}")))
-                .unwrap_or((name.clone(), String::new()));
-            name = format!("{stem} ({}){extension}", used.len() + 1);
-            relative = path_parts.join("/");
-        }
-        let relative_path = if relative.is_empty() {
-            name
-        } else {
-            format!("{relative}/{name}")
+    let audio_parents = display_parents(option, &catalog.options);
+    for (file_index, leaf) in option.leaves.iter().enumerate() {
+        add_planned_file(
+            &mut files,
+            &mut used,
+            &mut total_bytes,
+            "音频",
+            &audio_parents,
+            leaf,
+            &format!("音轨-{}", file_index + 1),
+        )?;
+    }
+    for (file_index, leaf) in supplementary_for(option, &catalog.extras)
+        .iter()
+        .enumerate()
+    {
+        let (role, parents, fallback) = match leaf.kind {
+            LeafKind::Subtitle => ("字幕", Vec::new(), "字幕".to_string()),
+            LeafKind::Image => ("封面", Vec::new(), "插画".to_string()),
+            LeafKind::Document => (
+                "资料",
+                leaf.parents.clone(),
+                format!("资料-{}", file_index + 1),
+            ),
+            LeafKind::Audio => continue,
         };
-        let subtotal = total_bytes
-            .checked_add(leaf.size)
-            .ok_or_else(|| "这些音频加起来超出了可下载的大小。".to_string())?;
-        total_bytes = subtotal;
-        files.push(TransferFilePlan {
-            relative_path,
-            url: leaf.url.clone(),
-            size: leaf.size,
-        });
+        add_planned_file(
+            &mut files,
+            &mut used,
+            &mut total_bytes,
+            role,
+            &parents,
+            leaf,
+            &fallback,
+        )?;
     }
     let label = catalog
         .views
@@ -1410,12 +1729,14 @@ pub fn plan_work(root: &Path, input: &str, option_id: &str) -> Result<TransferPl
         .unwrap_or_else(|| "音轨".into());
     let plan = TransferPlan {
         task_id: format!("receive-{incoming}"),
-        work_id: catalog.work_id,
-        title: catalog.title,
+        work_id: catalog.work_id.clone(),
+        title: catalog.title.clone(),
         folder_name,
         option_label: label,
         files,
         total_bytes,
+        layout_version: 2,
+        audio_file_count: option.leaves.len() as u32,
     };
     if !valid_plan(&plan) {
         return Err("这份目录里的文件信息没有通过检查，没有开始下载。".into());
@@ -1555,7 +1876,7 @@ fn probe_once(
         Ok(response) => response,
         Err(error) => {
             return Ok(ProbeOutcome::Retry(
-                format!("没能连上音频所在的服务器：{}", error.without_url()),
+                format!("没能连上文件所在的服务器：{}", error.without_url()),
                 None,
             ));
         }
@@ -1569,7 +1890,7 @@ fn probe_once(
     if retryable_status(head_status) {
         return Ok(ProbeOutcome::Retry(
             format!(
-                "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                "文件服务器暂时忙不过来（HTTP {}），会接着试。",
                 head_status.as_u16()
             ),
             header_wait,
@@ -1590,7 +1911,7 @@ fn probe_once(
         Ok(response) => response,
         Err(error) => {
             return Ok(ProbeOutcome::Retry(
-                format!("没能连上音频所在的服务器：{}", error.without_url()),
+                format!("没能连上文件所在的服务器：{}", error.without_url()),
                 None,
             ));
         }
@@ -1603,14 +1924,14 @@ fn probe_once(
     if retryable_status(status) {
         return Ok(ProbeOutcome::Retry(
             format!(
-                "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                "文件服务器暂时忙不过来（HTTP {}），会接着试。",
                 status.as_u16()
             ),
             header_wait,
         ));
     }
     Ok(ProbeOutcome::Permanent(format!(
-        "音频服务器没有接受这次下载（HTTP {}）。",
+        "文件服务器没有接受这次下载（HTTP {}）。",
         status.as_u16()
     )))
 }
@@ -1623,7 +1944,7 @@ fn probe(
     gate: &NetworkGate,
     abort: &AtomicBool,
 ) -> Result<(u64, bool, Option<Validator>), String> {
-    let mut last_error = "没能读到音频文件的目录信息".to_string();
+    let mut last_error = "没能读到文件的目录信息".to_string();
     for attempt in 0..PROBE_ATTEMPTS {
         match probe_once(client, url, live, control, gate, abort)? {
             ProbeOutcome::Ready(result) => return Ok(result),
@@ -1766,14 +2087,12 @@ fn download_chunk(
                         && status == reqwest::StatusCode::OK
                         && validator.and_then(Validator::if_range).is_some()
                     {
-                        return Err(
-                            "音频文件在接收期间更新了，请点「再试一次」从头收当前文件。".into()
-                        );
+                        return Err("文件在接收期间更新了，请点「再试一次」从头收当前文件。".into());
                     }
                     if retryable_status(status) {
                         transient_failures += 1;
                         last_error = format!(
-                            "音频服务器暂时忙不过来（HTTP {}），会接着试。",
+                            "文件服务器暂时忙不过来（HTTP {}），会接着试。",
                             status.as_u16()
                         );
                         retry_hint = retry_after(response.headers());
@@ -1783,13 +2102,13 @@ fn download_chunk(
                         break 'response;
                     }
                     return Err(format!(
-                        "音频服务器没有按段返回文件（HTTP {}）。",
+                        "文件服务器没有按段返回文件（HTTP {}）。",
                         status.as_u16()
                     ));
                 }
                 if let Some(expected) = validator {
                     if !expected.matches(response.headers()) {
-                        return Err("音频文件在接收期间发生了变化。已停止拼收；点「再试一次」会丢弃旧版本的分段，从头收当前文件。".into());
+                        return Err("文件在接收期间发生了变化。已停止拼收；点「再试一次」会丢弃旧版本的分段，从头收当前文件。".into());
                     }
                 }
                 if ranges {
@@ -1799,7 +2118,7 @@ fn download_chunk(
                         .and_then(|value| value.to_str().ok())
                         .and_then(content_range);
                     if actual != Some((start, chunk.end, expected_total)) {
-                        return Err("音频服务器返回了错位的一小段，不能拼收。".into());
+                        return Err("文件服务器返回了错位的一小段，不能拼收。".into());
                     }
                     let expected_length = chunk.end - start + 1;
                     if response
@@ -1808,7 +2127,7 @@ fn download_chunk(
                         .and_then(|value| value.to_str().ok())
                         .is_some_and(|value| value.parse::<u64>().ok() != Some(expected_length))
                     {
-                        return Err("音频服务器给出的一小段长度不对，不能拼收。".into());
+                        return Err("文件服务器给出的一小段长度不对，不能拼收。".into());
                     }
                 }
                 let mut output = OpenOptions::new()
@@ -1847,7 +2166,7 @@ fn download_chunk(
                     live.done.fetch_add(room as u64, Ordering::Relaxed);
                     live.traffic.fetch_add(room as u64, Ordering::Relaxed);
                     if room < count {
-                        return Err("音频服务器给出的分段比目录稍大，已停止拼收。".into());
+                        return Err("文件服务器给出的分段比目录稍大，已停止拼收。".into());
                     }
                 }
                 let _ = output.flush();
@@ -1856,7 +2175,7 @@ fn download_chunk(
                 last_error = if error.is_timeout() {
                     "网络等了一会儿没有回应".into()
                 } else {
-                    format!("连接到音频服务器失败：{}", error.without_url())
+                    format!("连接到文件服务器失败：{}", error.without_url())
                 };
             }
         }
@@ -1913,7 +2232,7 @@ fn run_file(
     // marker so a later failure cannot let an un-synced replacement inherit it.
     if complete_path.exists() {
         fs::remove_file(&complete_path)
-            .map_err(|error| format!("没能作废旧音频的完成标记：{error}"))?;
+            .map_err(|error| format!("没能作废旧文件的完成标记：{error}"))?;
     }
     let (total, mut ranges, validator) = probe(client, &plan.url, live, control, gate, abort)?;
     // Ranges from different connections can only be proven to belong to the
@@ -1921,7 +2240,7 @@ fn run_file(
     // validators get one ordinary response, even within this same run.
     ranges = ranges && validator.is_some();
     if total != plan.size {
-        return Err("音频文件和目录里记录的大小不再一致，请重新拖入作品后再收。".into());
+        return Err("文件和目录里记录的大小不再一致，请重新拖入作品后再收。".into());
     }
     let parts_dir = parts_root.join(index.to_string());
     let marker_path = parts_root.join(format!("{index}.validator"));
@@ -1946,7 +2265,7 @@ fn run_file(
             })
             .map_err(|error| {
                 format!(
-                    "这个音频旧版本的临时分段没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
+                    "这个文件的旧版本临时分段没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
                 )
             })?;
         fs::remove_file(&target)
@@ -1959,7 +2278,7 @@ fn run_file(
             })
             .map_err(|error| {
                 format!(
-                    "这个音频的旧临时文件没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
+                    "这个文件的旧临时文件没能清干净（{error}）。没有把新旧内容拼在一起；请关闭占用文件的程序后再点「接着收」。"
                 )
             })?;
     }
@@ -2038,25 +2357,25 @@ fn run_file(
     // Every part is complete. Assemble into the final name only inside the
     // staging work directory; the whole directory is renamed in one step later.
     ensure_parent(&target)?;
-    let mut output = File::create(&target).map_err(|error| format!("没能保存音频：{error}"))?;
+    let mut output = File::create(&target).map_err(|error| format!("没能保存文件：{error}"))?;
     for chunk in &chunks {
         let mut input = File::open(&chunk.path).map_err(|error| error.to_string())?;
         let copied = std::io::copy(&mut input, &mut output)
-            .map_err(|error| format!("没能拼接收下的音频：{error}"))?;
+            .map_err(|error| format!("没能拼接收下的文件：{error}"))?;
         if copied != chunk.len() {
-            return Err("收下的分段大小不对，没有把这首交给播放器。".into());
+            return Err("收下的分段大小不对，没有把这份文件当作已收好。".into());
         }
         let _ = fs::remove_file(&chunk.path);
     }
     output
         .sync_all()
-        .map_err(|error| format!("音频没能完整写到磁盘：{error}"))?;
+        .map_err(|error| format!("文件没能完整写到磁盘：{error}"))?;
     drop(output);
     if target.metadata().map(|meta| meta.len()).unwrap_or(0) != total {
-        return Err("保存后的音频长度不对，没有把这首交给播放器。".into());
+        return Err("保存后的文件长度不对，没有把这份文件当作已收好。".into());
     }
     fs::write(&complete_path, "complete")
-        .map_err(|error| format!("音频已保存，但没能记下它的完成状态：{error}"))?;
+        .map_err(|error| format!("文件已保存，但没能记下它的完成状态：{error}"))?;
     Ok(())
 }
 
@@ -2204,13 +2523,14 @@ fn worker_main(
             &staging.join(RAW_DIR),
             &staging.join(READY_DIR),
             &plan.files,
+            plan.layout_version,
             || control.stopped(),
         ) {
             result = Err(if error == "paused" {
                 error
             } else {
                 format!(
-                    "音频已经收齐，但还没整理好：{error}。已收下的音频仍在原处；点「再试一次」会接着整理，不会重新下载。"
+                    "文件已经收齐，但还没整理好：{error}。已收下的文件仍在原处；点「再试一次」会接着整理，不会重新下载。"
                 )
             });
         }
@@ -2256,7 +2576,7 @@ fn worker_main(
                 }
                 Err(error) => {
                     result = Err(format!(
-                        "音频已经收齐并整理好，但没能放进曲库：{error}。重试会再试一次。"
+                        "文件已经收齐并整理好，但没能放进曲库：{error}。重试会再试一次。"
                     ));
                     break;
                 }
@@ -2379,6 +2699,19 @@ mod tests {
             ".._.._escape.wav"
         );
         assert_eq!(sanitize_file("CON.mp3", "fallback"), "_CON.mp3");
+        let boundary = "B".repeat(93);
+        let long_track = sanitize_file(&format!("{boundary}.mp3"), "fallback");
+        assert_eq!(
+            sanitize_file(&format!("{boundary}.mp3.vtt"), "fallback"),
+            format!("{long_track}.vtt")
+        );
+        let too_long = "长".repeat(120);
+        let shortened_track = sanitize_file(&format!("{too_long}.wav"), "fallback");
+        assert_eq!(
+            sanitize_file(&format!("{too_long}.wav.vtt"), "fallback"),
+            format!("{shortened_track}.vtt")
+        );
+        assert_eq!(sanitize_file("01 a.MP3.VTT", "fallback"), "01 a.mp3.vtt");
         assert_eq!(sanitize_component("..", "fallback", 50), "fallback");
         assert!(safe_relative("01_mp3/01.mp3"));
         assert!(!safe_relative("../escape.mp3"));
@@ -2386,27 +2719,109 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_groups_audio_only_and_keeps_one_non_overlapping_plan() {
+    fn catalogue_keeps_audio_choices_with_matching_captions_illustrations_and_documents() {
         let tree: Value = serde_json::from_str(
             r#"[
-              {"type":"folder","title":"01_mp3","children":[
-                {"type":"audio","title":"01 a.mp3","size":7,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.mp3"},
-                {"type":"image","title":"cover.png","size":10,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/c.png"},
-                {"type":"audio","title":"02 b.MP3","size":9,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/b.mp3"}
-              ]},
-              {"type":"folder","title":"02_wav","children":[
-                {"type":"audio","title":"01 a.wav","size":17,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.wav"}
+              {"type":"folder","title":"SKU","children":[
+                {"type":"folder","title":"05：关联作品试听","children":[
+                  {"type":"folder","title":"【SAMPLE】","children":[
+                    {"type":"audio","title":"sample.mp3","size":1,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/sample.mp3"}
+                  ]}
+                ]},
+                {"type":"folder","title":"01_mp3","children":[
+                  {"type":"audio","title":"01 a.mp3","size":7,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.mp3"},
+                  {"type":"text","title":"01 a.mp3.vtt","size":4,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.vtt"},
+                  {"type":"text","title":"notes.txt","size":3,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/notes.txt"},
+                  {"type":"image","title":"cover.png","size":10,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/c.png"},
+                  {"type":"audio","title":"02 b.MP3","size":9,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/b.mp3"},
+                  {"type":"text","title":"02 b.MP3.vtt","size":5,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/b.vtt"},
+                  {"type":"audio","title":"03 c.mp3","size":6,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/c.mp3"},
+                  {"type":"text","title":"03 c.vtt","size":2,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/c.vtt"},
+                  {"type":"video","title":"bonus.mp4","size":99,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/bonus.mp4"}
+                ]},
+                {"type":"folder","title":"02_wav","children":[
+                  {"type":"audio","title":"01 a.wav","size":17,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a.wav"},
+                  {"type":"text","title":"01 a.wav.vtt","size":4,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/a-wav.vtt"}
+                ]},
+                {"type":"folder","title":"03_free","children":[
+                  {"type":"audio","title":"talk.mp3","size":11,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/talk.mp3"},
+                  {"type":"audio","title":"talk.wav","size":13,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/talk.wav"},
+                  {"type":"text","title":"talk.mp3.vtt","size":2,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/talk-mp3.vtt"},
+                  {"type":"text","title":"talk.wav.vtt","size":2,"mediaDownloadUrl":"https://raw.kiko-play-niptan.one/talk-wav.vtt"}
+                ]}
               ]}
             ]"#,
         )
         .unwrap();
         let catalog = build_catalog("RJ00000001", "Title / test", &tree).unwrap();
-        assert_eq!(catalog.options.len(), 2);
-        assert_eq!(catalog.views[0].file_count, 2);
-        assert_eq!(catalog.views[0].total_bytes, 16);
+        assert_eq!(catalog.options.len(), 5);
+        assert_eq!(catalog.views[0].file_count, 3);
+        assert_eq!(catalog.views[0].total_bytes, 22);
         assert_eq!(catalog.views[0].format, "MP3");
         assert_eq!(catalog.views[0].label, "01_mp3");
-        assert_eq!(catalog.views[1].format, "WAV");
+        assert_eq!(catalog.views[0].extras.images, 1);
+        assert_eq!(catalog.views[0].extras.subtitles, 3);
+        assert_eq!(catalog.views[0].extras.documents, 1);
+        assert_eq!(catalog.views[0].extras.total_bytes, 24);
+        assert_eq!(catalog.views[1].label, "03_free · MP3");
+        assert_eq!(catalog.views[2].label, "02_wav");
+        assert_eq!(catalog.views[3].label, "03_free · WAV");
+        assert_eq!(catalog.views[4].label, "05：关联作品试听 / 【SAMPLE】");
+        let scratch = Scratch::new("catalog-layout");
+        let plan = plan_from_catalog(&scratch.0, &catalog, "group-0").unwrap();
+        assert_eq!(plan.folder_name, "RJ00000001");
+        assert_eq!(plan.layout_version, 2);
+        assert_eq!(plan.audio_file_count, 3);
+        assert_eq!(plan.total_bytes, 46);
+        let paths: Vec<&str> = plan
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "音频/01_mp3/01 a.mp3",
+                "音频/01_mp3/02 b.mp3",
+                "音频/01_mp3/03 c.mp3",
+                "字幕/01 a.mp3.vtt",
+                "字幕/02 b.mp3.vtt",
+                "字幕/03 c.vtt",
+                "资料/SKU/01_mp3/notes.txt",
+                "封面/cover.png",
+            ]
+        );
+        let wav = plan_from_catalog(&scratch.0, &catalog, "group-2").unwrap();
+        assert!(wav
+            .files
+            .iter()
+            .any(|file| file.relative_path == "音频/02_wav/01 a.wav"));
+        assert!(wav
+            .files
+            .iter()
+            .any(|file| file.relative_path == "字幕/01 a.wav.vtt"));
+        assert!(!wav
+            .files
+            .iter()
+            .any(|file| file.relative_path.contains("mp3.vtt")));
+        assert!(wav
+            .files
+            .iter()
+            .any(|file| file.relative_path == "封面/cover.png"));
+        assert!(wav
+            .files
+            .iter()
+            .any(|file| file.relative_path == "资料/SKU/01_mp3/notes.txt"));
+        let free_mp3 = plan_from_catalog(&scratch.0, &catalog, "group-1").unwrap();
+        assert_eq!(free_mp3.files.len(), 4);
+        assert!(free_mp3
+            .files
+            .iter()
+            .any(|file| file.relative_path == "字幕/talk.mp3.vtt"));
+        assert!(!free_mp3
+            .files
+            .iter()
+            .any(|file| file.relative_path.ends_with("talk.wav")));
     }
 
     #[test]
@@ -2778,6 +3193,8 @@ mod tests {
             option_label: "01_mp3".into(),
             total_bytes: entries.iter().map(|file| file.size).sum(),
             files: entries,
+            layout_version: 0,
+            audio_file_count: 0,
         }
     }
 
@@ -2889,6 +3306,120 @@ mod tests {
             !scratch.0.join(INCOMING_DIR).exists(),
             "staging must be gone after promotion"
         );
+    }
+
+    #[test]
+    fn real_layout_receives_captions_illustration_and_documents_then_library_loads_them() {
+        let first = pattern(26_000, 11);
+        let second = pattern(13_000, 17);
+        let caption_a = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nfirst caption\n".to_vec();
+        let caption_b = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nsecond caption\n".to_vec();
+        let cover = pattern(18_000, 5);
+        let notes = b"public booklet notes\n".to_vec();
+        let cdn = MockCdn::start(HashMap::new(), 4096, 1);
+        {
+            let mut routes = cdn.state.routes.lock().unwrap();
+            routes.insert("/a.mp3".into(), first.clone());
+            routes.insert("/b.mp3".into(), second.clone());
+            routes.insert("/a.vtt".into(), caption_a.clone());
+            routes.insert("/b.vtt".into(), caption_b.clone());
+            routes.insert("/cover.jpg".into(), cover.clone());
+            routes.insert("/notes.txt".into(), notes.clone());
+            routes.insert("/not-chosen.wav".into(), pattern(9000, 2));
+            routes.insert("/not-chosen.wav.vtt".into(), b"not selected".to_vec());
+        }
+        let tree = serde_json::json!([
+            {"type":"folder","title":"SKU","children":[
+                {"type":"folder","title":"01：【mp3】本篇","children":[
+                    {"type":"audio","title":"01 a.mp3","size":first.len(),"mediaDownloadUrl":cdn.url("/a.mp3")},
+                    {"type":"text","title":"01 a.mp3.vtt","size":caption_a.len(),"mediaDownloadUrl":cdn.url("/a.vtt")},
+                    {"type":"image","title":"cover.jpg","size":cover.len(),"mediaDownloadUrl":cdn.url("/cover.jpg")},
+                    {"type":"audio","title":"02 b.mp3","size":second.len(),"mediaDownloadUrl":cdn.url("/b.mp3")},
+                    {"type":"text","title":"02 b.mp3.vtt","size":caption_b.len(),"mediaDownloadUrl":cdn.url("/b.vtt")},
+                    {"type":"text","title":"notes.txt","size":notes.len(),"mediaDownloadUrl":cdn.url("/notes.txt")}
+                ]},
+                {"type":"folder","title":"02：【wav】本篇","children":[
+                    {"type":"audio","title":"01 a.wav","size":9000,"mediaDownloadUrl":cdn.url("/not-chosen.wav")},
+                    {"type":"text","title":"01 a.wav.vtt","size":12,"mediaDownloadUrl":cdn.url("/not-chosen.wav.vtt")}
+                ]}
+            ]}
+        ]);
+        let catalog = build_catalog("RJ00000010", "Harmless complete work", &tree).unwrap();
+        let scratch = Scratch::new("complete-layout");
+        let plan = plan_from_catalog(&scratch.0, &catalog, "group-0").unwrap();
+        assert_eq!(plan.folder_name, "RJ00000010");
+        assert_eq!(plan.files.len(), 6);
+        assert_eq!(
+            plan.total_bytes,
+            (first.len()
+                + second.len()
+                + caption_a.len()
+                + caption_b.len()
+                + cover.len()
+                + notes.len()) as u64
+        );
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let view = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(view.files_total, 6);
+        assert_eq!(view.audio_files, 2);
+        assert_eq!(view.supplementary_files, 4);
+        let destination = scratch.0.join("RJ00000010");
+        assert_eq!(
+            fs::read(destination.join("音频/01：【mp3】本篇/01 a.mp3")).unwrap(),
+            first
+        );
+        assert_eq!(
+            fs::read(destination.join("音频/01：【mp3】本篇/02 b.mp3")).unwrap(),
+            second
+        );
+        assert_eq!(
+            fs::read(destination.join("字幕/01 a.mp3.vtt")).unwrap(),
+            caption_a
+        );
+        assert_eq!(
+            fs::read(destination.join("字幕/02 b.mp3.vtt")).unwrap(),
+            caption_b
+        );
+        assert_eq!(fs::read(destination.join("封面/cover.jpg")).unwrap(), cover);
+        assert_eq!(
+            fs::read(destination.join("资料/SKU/01：【mp3】本篇/notes.txt")).unwrap(),
+            notes
+        );
+        assert!(
+            fs::read_to_string(destination.join(".illustration-player-layout")).unwrap()
+                == "illustration-player-layout=1\n"
+        );
+        assert!(!destination.join("音频/02：【wav】本篇").exists());
+        assert!(!destination.join(".muran-incoming").exists());
+        let cache = scratch.0.join("bindings");
+        fs::create_dir_all(&cache).unwrap();
+        let library =
+            crate::library::scan(&scratch.0, &crate::prefs::Persisted::default(), &cache).unwrap();
+        assert_eq!(library.works.len(), 1);
+        let work = &library.works[0];
+        // The legacy scanner labels a single-child collection with the chosen
+        // listening root's name; the work's actual directory stays plain RJ.
+        assert!(Path::new(&work.directory).ends_with("RJ00000010"));
+        assert_eq!(work.tracks.len(), 2);
+        assert_eq!(
+            work.tracks[0].subtitle_name.as_deref(),
+            Some("01 a.mp3.vtt")
+        );
+        assert_eq!(work.tracks[0].subtitle_status, "loaded");
+        assert_eq!(work.tracks[0].cues.len(), 1);
+        assert_eq!(
+            work.tracks[0].cues[0].lines,
+            vec!["first caption".to_string()]
+        );
+        assert_eq!(
+            work.tracks[1].subtitle_name.as_deref(),
+            Some("02 b.mp3.vtt")
+        );
+        assert_eq!(work.tracks[1].subtitle_status, "loaded");
+        assert_eq!(work.artworks.len(), 1);
+        assert!(work.artworks[0].ends_with("cover.jpg"));
+        assert!(work.selected_art.is_some());
     }
 
     #[test]

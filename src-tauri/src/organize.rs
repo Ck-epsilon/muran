@@ -1,7 +1,7 @@
-//! 入馆前最后一步：把已经逐首校验的音频整理成幕间认得的有序馆藏。
+//! 入馆前最后一步：把已经逐份校验的作品文件整理成幕间认得的有序馆藏。
 //!
 //! The downloaded bytes stay in `work/` until the new tree is complete. Files
-//! are hard-linked into `ready/音频/…`, so arranging never rewrites an audio
+//! are hard-linked into their role folders, so arranging never rewrites a
 //! payload and an interrupted attempt can be rebuilt without re-downloading.
 //! Only the app-created staging tree is touched; existing library folders are
 //! never renamed or reorganized.
@@ -89,10 +89,14 @@ pub(crate) fn organize_received_work(
     raw: &Path,
     ready: &Path,
     files: &[TransferFilePlan],
+    layout_version: u32,
     interrupted: impl Fn() -> bool,
 ) -> Result<(), String> {
     if files.is_empty() {
-        return Err("没有可整理的音频".into());
+        return Err("没有可整理的文件".into());
+    }
+    if !matches!(layout_version, 0 | 2) {
+        return Err("这份收件记录使用了不认识的目录布局，没有入馆。".into());
     }
     if interrupted() {
         return Err("paused".into());
@@ -116,7 +120,17 @@ pub(crate) fn organize_received_work(
                 file.relative_path
             ));
         }
-        let target = ready.join(AUDIO_DIRECTORY).join(&file.relative_path);
+        let target = if layout_version == 0 {
+            ready.join(AUDIO_DIRECTORY).join(&file.relative_path)
+        } else {
+            let role = file.relative_path.split('/').next().unwrap_or("");
+            if !matches!(role, "音频" | "封面" | "字幕" | "资料")
+                || !file.relative_path.contains('/')
+            {
+                return Err("文件的目录角色不在约定范围内，不能整理入馆".into());
+            }
+            ready.join(&file.relative_path)
+        };
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("没能准备「{}」的位置（{error}）", file.relative_path))?;
@@ -210,7 +224,7 @@ mod tests {
         let ready = scratch.0.join("ready");
         fs::create_dir_all(&ready).unwrap();
         fs::write(ready.join("old-incomplete"), b"stale").unwrap();
-        organize_received_work(&raw, &ready, &files(), || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
         assert_eq!(
             fs::read(ready.join("音频/01_原音/序.wav")).unwrap(),
             b"first"
@@ -226,11 +240,52 @@ mod tests {
 
         // A second call is a rebuild from raw, never a link into itself or a
         // duplicate tree. This is the retry path after a failed promotion.
-        organize_received_work(&raw, &ready, &files(), || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
         assert_eq!(
             fs::read(ready.join("音频/01_原音/序.wav")).unwrap(),
             b"first"
         );
+    }
+
+    #[test]
+    fn new_layout_commits_audio_captions_illustrations_and_documents_in_their_roles() {
+        let scratch = Scratch::new("complete-roles");
+        let raw = scratch.0.join("work");
+        let ready = scratch.0.join("ready");
+        let files = vec![
+            ("音频/01_原音/序.wav", b"audio" as &[u8]),
+            ("字幕/序.wav.vtt", b"captions"),
+            ("封面/插画_无文字.png", b"artwork"),
+            ("资料/翻译/说明.txt", b"notes"),
+        ];
+        for (relative, bytes) in &files {
+            let path = raw.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let plan: Vec<TransferFilePlan> = files
+            .iter()
+            .map(|(relative, bytes)| TransferFilePlan {
+                relative_path: (*relative).into(),
+                url: "https://example.invalid/unused".into(),
+                size: bytes.len() as u64,
+            })
+            .collect();
+        organize_received_work(&raw, &ready, &plan, 2, || false).unwrap();
+        for (relative, bytes) in &files {
+            assert_eq!(fs::read(ready.join(relative)).unwrap(), *bytes);
+            assert_eq!(fs::read(raw.join(relative)).unwrap(), *bytes);
+        }
+        assert!(!ready.join("音频/音频").exists());
+        assert_eq!(fs::read(ready.join(LAYOUT_MARKER)).unwrap(), LAYOUT_VERSION);
+        fs::remove_dir_all(&ready).unwrap();
+        let wrong_role = vec![TransferFilePlan {
+            relative_path: "其他/序.wav".into(),
+            url: "https://example.invalid/unused".into(),
+            size: 5,
+        }];
+        assert!(organize_received_work(&raw, &ready, &wrong_role, 2, || false).is_err());
+        assert!(!ready.join(LAYOUT_MARKER).exists());
     }
 
     #[test]
@@ -240,13 +295,13 @@ mod tests {
         let ready = scratch.0.join("ready");
         fs::create_dir_all(&ready).unwrap();
         let calls = Cell::new(0);
-        let result = organize_received_work(&raw, &ready, &files(), || {
+        let result = organize_received_work(&raw, &ready, &files(), 0, || {
             calls.set(calls.get() + 1);
             calls.get() > 2
         });
         assert_eq!(result.unwrap_err(), "paused");
         assert!(!ready.join(LAYOUT_MARKER).exists());
-        organize_received_work(&raw, &ready, &files(), || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
         assert_eq!(fs::read(ready.join("音频/附/二.wav")).unwrap(), b"two");
     }
 
@@ -258,11 +313,11 @@ mod tests {
         fs::create_dir_all(&ready).unwrap();
         let mut wrong = files();
         wrong[1].relative_path = "../outside.wav".into();
-        assert!(organize_received_work(&raw, &ready, &wrong, || false).is_err());
+        assert!(organize_received_work(&raw, &ready, &wrong, 0, || false).is_err());
         assert!(!ready.join(LAYOUT_MARKER).exists());
         let mut missing = files();
         missing[1].size = 8;
-        assert!(organize_received_work(&raw, &ready, &missing, || false).is_err());
+        assert!(organize_received_work(&raw, &ready, &missing, 0, || false).is_err());
         assert!(!ready.join(LAYOUT_MARKER).exists());
     }
 }

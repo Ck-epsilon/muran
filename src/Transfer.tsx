@@ -42,6 +42,15 @@ function formatSpeed(bytes: number) {
   return bytes > 0 ? `${formatBytes(bytes)}/s` : "";
 }
 
+function extrasText(extras: TransferInspection["options"][number]["extras"]) {
+  const parts = [
+    extras.images > 0 ? `${extras.images} 张插画` : "",
+    extras.subtitles > 0 ? `${extras.subtitles} 份字幕` : "",
+    extras.documents > 0 ? `${extras.documents} 份文字资料` : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? `随附 ${parts.join(" · ")}` : "公开目录没有另附字幕、插画或文字资料";
+}
+
 function percentOf(task: TransferTask) {
   if (task.status === "done") return 100;
   if (task.totalBytes <= 0) return 0;
@@ -97,8 +106,8 @@ function TaskRow({
         : task.speedBps > 0
           ? `正在收 · ${formatSpeed(task.speedBps)}`
           : task.connections > 0
-            ? "已连上，等下一段音频"
-            : "正在等音频服务器回应"
+            ? "已连上，等下一份文件"
+            : "正在等文件服务器回应"
       : status === "pausing"
         ? "正在停下"
         : status === "paused"
@@ -119,7 +128,10 @@ function TaskRow({
         <span className="transfer-task-mark" aria-hidden="true"><i /></span>
         <div className="transfer-task-copy">
           <strong title={task.title}>{task.title}</strong>
-          <span>{task.workId} · {task.optionLabel} · {task.filesTotal} 首</span>
+          <span>
+            {task.workId} · {task.optionLabel} · {task.audioFiles} 首音频
+            {task.supplementaryFiles > 0 ? ` · ${task.supplementaryFiles} 份随附文件` : ""}
+          </span>
         </div>
         <span className="transfer-task-percent">{percent}%</span>
       </div>
@@ -137,7 +149,7 @@ function TaskRow({
         </div>
       )}
       {status === "downloading" && (assembling
-        ? <p className="transfer-task-file">音频已经收齐，正在替你放进馆藏…</p>
+        ? <p className="transfer-task-file">文件已经收齐，正在替你放进馆藏…</p>
         : fileName && <p className="transfer-task-file" title={task.currentFile ?? undefined}>{task.filesDone} / {task.filesTotal} · {fileName}</p>)}
       {(status === "pausing" || status === "cancelling") && <p className="transfer-task-file">等手上的这一小段停稳…</p>}
       {task.error && status === "paused" && <p className="transfer-task-note" role="status">{task.error}</p>}
@@ -145,7 +157,9 @@ function TaskRow({
       {task.error && (onlyCleanup || status === "done") && <p className="transfer-task-warning" role="status">{task.error}</p>}
       {done && (
         <p className="transfer-task-finished">
-          {task.filesTotal} 首都在「{task.folderName}」
+          {task.supplementaryFiles > 0
+            ? `${task.audioFiles} 首音频、${task.supplementaryFiles} 份字幕 / 插画 / 资料都在「${task.folderName}」`
+            : `${task.audioFiles} 首音频都在「${task.folderName}」`}
           {task.peakBps > 0 ? ` · 最高约 ${formatSpeed(task.peakBps)}` : ""}
         </p>
       )}
@@ -566,7 +580,7 @@ export default function TransferLayer({ library, open, onOpenChange, onOpenLibra
           <span className="transfer-drop-mark"><InboxIcon size={34} /></span>
           <p className="transfer-eyebrow">收件</p>
           <strong>{inspecting ? "正在看作品目录…" : "松手，收进幕间"}</strong>
-          <span>asmr.one 的作品地址 · 只收你选中的音频</span>
+          <span>asmr.one 的作品地址 · 选音质，匹配的字幕、插画和资料一起收</span>
         </div>
       </div>
 
@@ -575,15 +589,15 @@ export default function TransferLayer({ library, open, onOpenChange, onOpenLibra
           <section ref={dialogRef} tabIndex={starting ? 0 : -1} aria-busy={starting} onKeyDown={dialogKeys} className="transfer-modal" role="dialog" aria-modal="true" aria-labelledby="transfer-dialog-title">
             <button type="button" className="transfer-modal-close" aria-label="关闭收件" disabled={starting} onClick={() => { if (!starting) { setInspection(null); setStartError(null); } }}><CloseIcon size={17} /></button>
             <p className="transfer-eyebrow">收件 · {inspection.workId}</p>
-            <h2 id="transfer-dialog-title">这一部，要收哪一组？</h2>
+            <h2 id="transfer-dialog-title">这一部，选哪种音质？</h2>
             <p className="transfer-work-title">{inspection.title}</p>
             <p className="transfer-intro">
               {inspection.options.length > 1
-                ? "不同音质分开选。先替你勾了第一组，不会把几组一起收下来。"
-                : "目录里只有这一组音频。确认后整组收进馆藏。"}
+                ? "只选一种音质，不会重复收其他格式。插画和文字资料随所选音频一起收；每首音频至多自动对应一份字幕，重复或没有对应的字幕不会硬配。"
+                : "目录里只有这一种音质。确认后，所选音频会连同作品公开的插画、文字资料一起收进馆藏；每首音频至多自动对应一份字幕，重复或没有对应的字幕不会硬配。"}
             </p>
             {inspection.existingFolder && <p className="transfer-existing">馆藏里已经有这个编号的文件夹。这次会另起一个名字，不覆盖原来的。</p>}
-            <div className={`transfer-options ${inspection.options.length === 1 ? "is-single" : ""}`} role="radiogroup" aria-label="选择要收的音频组">
+            <div className={`transfer-options ${inspection.options.length === 1 ? "is-single" : ""}`} role="radiogroup" aria-label="选择要收的音频音质">
               {inspection.options.map((option, index) => (
                 <button
                   type="button"
@@ -599,22 +613,23 @@ export default function TransferLayer({ library, open, onOpenChange, onOpenLibra
                   <span className="transfer-radio" aria-hidden="true"><i /></span>
                   <span className="transfer-option-copy">
                     <strong>{option.label}</strong>
-                    <span>{option.format} · {option.fileCount} 首</span>
+                    <span>{option.format} · {option.fileCount} 首音频</span>
+                    <span className="transfer-option-extras">{extrasText(option.extras)}</span>
                   </span>
-                  <span className="transfer-option-size">{formatBytes(option.totalBytes)}</span>
+                  <span className="transfer-option-size" title="所选音频与随附文件合计大小">{formatBytes(option.totalBytes + option.extras.totalBytes)}</span>
                   {index === 0 && <span className="transfer-option-tag">默认</span>}
                 </button>
               ))}
             </div>
             <div className="transfer-guard">
-              <span aria-hidden="true">只收这一组</span>
-              <p>插画、字幕和其他音质不下载。全部收齐并核对大小后，作品才会整部出现在馆藏。</p>
+              <span aria-hidden="true">同收附件</span>
+              <p>只收所选音质，不重复下载其他格式。每首音频至多自动匹配一份公开字幕，全部公开插画和文字资料随件入馆；核对全部文件后才会出现在馆藏。</p>
             </div>
             {startError && <p className="transfer-start-error" role="alert">{startError}</p>}
             <div className="transfer-modal-actions">
               <button type="button" className="transfer-button quiet" disabled={starting} onClick={() => { setInspection(null); setStartError(null); }}>先不收</button>
               <button type="button" className="transfer-button primary begin" disabled={starting || !chosen} onClick={() => void begin()}>
-                {starting ? "正在准备收件…" : "收这一组"}
+                {starting ? "正在准备收件…" : "收进馆藏"}
                 {!starting && <ArrowIcon size={16} />}
               </button>
             </div>
@@ -637,7 +652,7 @@ export default function TransferLayer({ library, open, onOpenChange, onOpenLibra
               <div className="transfer-empty">
                 <span className="transfer-empty-mark" aria-hidden="true"><InboxIcon size={28} /></span>
                 <strong>拖作品页的地址，不是文件按钮本身。</strong>
-                <p>浏览器里把 <code>asmr.one/work/RJ…</code> 的地址拖到幕间窗口，松手后选一组音频。也可以直接把地址粘贴在下面。</p>
+                <p>浏览器里把 <code>asmr.one/work/RJ…</code> 的地址拖到幕间窗口，松手后选一种音质，字幕、插画和资料一起收。也可以直接把地址粘贴在下面。</p>
               </div>
             ) : (
               <div className="transfer-task-list">
@@ -668,7 +683,7 @@ export default function TransferLayer({ library, open, onOpenChange, onOpenLibra
                   spellCheck={false}
                   disabled={inspecting}
                 />
-                <button type="submit" disabled={inspecting || !paste.trim()} aria-label="查看这部作品的音频组">{inspecting ? "查看中…" : "查看目录"}</button>
+                <button type="submit" disabled={inspecting || !paste.trim()} aria-label="查看这部作品的音质和随附文件">{inspecting ? "查看中…" : "查看目录"}</button>
               </div>
             </form>
             <p className="transfer-privacy">只读取 asmr.one 的公开目录，不读取浏览器登录状态。下载到当前聆听文件夹；速度取决于网络和对方服务器。</p>
