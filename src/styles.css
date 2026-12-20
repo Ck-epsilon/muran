@@ -216,14 +216,9 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
 .caption-card { max-width: 100%; padding: 13px 44px 15px; text-align: center; color: #fffaf3; background: radial-gradient(ellipse 55% 60% at 50% 52%, rgba(15, 9, 13, 0.55) 0%, rgba(15, 9, 13, 0.36) 45%, rgba(15, 9, 13, 0.1) 72%, transparent 100%); border-radius: 18px; text-shadow: 0 2px 16px rgba(0, 0, 0, 0.82), 0 1px 2px rgba(0, 0, 0, 0.9); animation: caption-in 0.24s var(--ease) both; }
 .caption-card p { font-size: clamp(21px, 2.4vw, 33px); line-height: 1.5; font-weight: 500; letter-spacing: 0.045em; text-wrap: balance; overflow-wrap: anywhere; }
 .caption-card p + p { margin-top: 2px; }
-.quiet-progress { position: absolute; z-index: 8; left: 50%; bottom: 9px; transform: translate(-50%, 4px); display: flex; align-items: center; gap: 9px; pointer-events: none; opacity: 0; transition: opacity 0.28s ease, transform 0.42s var(--ease); white-space: nowrap; }
-.room[data-controls="quiet"] .quiet-progress { opacity: 1; transform: translate(-50%, 0); }
-.quiet-progress-track { position: relative; display: block; width: 96px; height: 1px; border-radius: 99px; background: rgba(247, 234, 219, 0.16); }
-.quiet-progress-track i { position: absolute; left: 0; top: 0; display: block; height: 1px; border-radius: inherit; background: rgba(239, 204, 169, 0.72); transition: width 0.16s linear; }
-.quiet-progress-track i::after { content: ""; position: absolute; right: -1.5px; top: -1px; width: 3px; height: 3px; border-radius: 50%; background: rgba(255, 235, 210, 0.86); box-shadow: 0 0 6px rgba(239, 196, 151, 0.4); }
-.quiet-progress-time { display: inline-flex; align-items: baseline; gap: 3px; color: rgba(248, 233, 215, 0.4); font-family: "Segoe UI", sans-serif; font-size: 9px; line-height: 1; letter-spacing: 0.035em; font-variant-numeric: tabular-nums; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.56); }
-.quiet-progress-time b { font-weight: 500; color: rgba(255, 239, 220, 0.58); }
-.quiet-progress-time i { font-style: normal; opacity: 0.45; }
+.quiet-progress { position: absolute; z-index: 8; left: 0; right: 0; bottom: 0; height: 1px; pointer-events: none; overflow: hidden; opacity: 0; background: rgba(16, 10, 13, 0.22); transition: opacity 0.28s ease; }
+.room[data-controls="quiet"] .quiet-progress { opacity: 1; }
+.quiet-progress i { display: block; height: 100%; background: rgba(245, 221, 193, 0.5); transition: width 0.16s linear; }
 .scrub-hint { position: absolute; z-index: 29; top: 76px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 14px; background: rgba(20, 11, 16, 0.82); border: 1px solid var(--hairline); border-radius: 99px; backdrop-filter: blur(18px); color: rgba(247, 235, 220, 0.56); font-size: 11px; white-space: nowrap; box-shadow: 0 7px 25px rgba(0, 0, 0, 0.24); animation: hint-in 0.2s var(--ease) both; }
 .scrub-hint span { color: #e1b58f; letter-spacing: 0.09em; }
 .scrub-hint strong { font-weight: 500; color: #fff0de; font-variant-numeric: tabular-nums; font-size: 12px; letter-spacing: 0.03em; }

@@ -984,8 +984,7 @@ export default function App() {
       </div>
 
       <div className="quiet-progress" aria-hidden="true">
-        <span className="quiet-progress-track"><i style={{ width: `${progress}%` }} /></span>
-        <span className="quiet-progress-time"><b>{formatTime(shownPosition)}</b><i>/</i>{formatTime(playback.durationMs)}</span>
+        <i style={{ width: `${progress}%` }} />
       </div>
 
       {scrub !== null && (
