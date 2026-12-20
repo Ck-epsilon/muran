@@ -100,6 +100,8 @@ export type JournalDay = {
 export type Preferences = {
   glowEnabled: boolean;
   glowIntensity: number;
+  reliefEnabled: boolean;
+  reliefDepth: number;
   sentence: {
     beforeMs: number;
     afterMs: number;

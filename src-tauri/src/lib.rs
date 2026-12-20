@@ -346,6 +346,11 @@ fn set_glow(
 }
 
 #[tauri::command]
+fn set_relief(enabled: bool, depth: f32, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
+    runtime.set_relief(enabled, depth)
+}
+
+#[tauri::command]
 fn add_note(text: String, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
     runtime.add_note(&text)
 }
@@ -827,6 +832,7 @@ pub fn run() {
             sentence_step,
             set_sentence_settings,
             set_glow,
+            set_relief,
             add_note,
             update_note,
             delete_note,

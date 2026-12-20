@@ -194,6 +194,8 @@ fn preferences_view(prefs: &Persisted) -> PreferencesView {
     PreferencesView {
         glow_enabled: prefs.glow_enabled,
         glow_intensity: prefs.glow_intensity,
+        relief_enabled: prefs.relief_enabled,
+        relief_depth: prefs.relief_depth,
         sentence: SentenceSettings {
             before_ms: prefs.sentence_before_ms,
             after_ms: prefs.sentence_after_ms,
@@ -1307,6 +1309,17 @@ impl Runtime {
         let mut data = self.lock();
         data.prefs.glow_enabled = enabled;
         data.prefs.glow_intensity = intensity.clamp(0.0, 1.0);
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    pub fn set_relief(&self, enabled: bool, depth: f32) -> Result<Snapshot, String> {
+        if !depth.is_finite() {
+            return Err("画片起伏需要一个有效的数值".into());
+        }
+        let mut data = self.lock();
+        data.prefs.relief_enabled = enabled;
+        data.prefs.relief_depth = depth.clamp(0.0, 100.0);
         self.save(&mut data);
         Ok(self.snapshot_from(&data))
     }

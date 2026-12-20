@@ -71,7 +71,7 @@ jobs:
           if (-not (Test-Path -LiteralPath "$probe.sig")) { throw "The updater signing preflight did not produce a signature" }
           Remove-Item -LiteralPath $probe, "$probe.sig" -Force
 
-      - name: Test postcard layout boundaries
+      - name: Test postcard layout and relief math
         run: npm test
 
       - name: Build frontend and type-check
@@ -96,21 +96,33 @@ jobs:
           tagName: v__VERSION__
           releaseName: 幕间 v__VERSION__
           releaseBody: |
-            幕间 v1.2.0 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
+            幕间 v1.3.0 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
 
-            **收件台完成打磨：从选组到真正放进书库。**
+            ![幕间中的合成月夜插画：暖光随指针聚拢](https://raw.githubusercontent.com/Ck-epsilon/muran/main/docs/images/relief-hero.png)
 
-            - **收好以后，自动成为馆藏。** 所选音频全部收齐并核对后，在后台安静整理为作品的 `音频/<音频组>/<音轨>`，写好完成标记才整目录入馆并刷新馆藏，不必再手动移动或重扫。只动这次新建的收件暂存与新作品；原有馆藏不改名、不搬。整理或入馆遇到问题会保留已收下的原始音频，解除原因后「再试一次」接着整理，不重新下载。
-            - **真正用上并行的接收。** 同一次收件的所选文件共用最多 8 路实际在途的网络请求；小文件可以一起收，只有带有效强 ETag 且服务器支持范围的文件才分段并行；没有强校验器的文件用单个普通响应接收，不用多路去拼可能不同的版本。重试或收尾时会让出名额。界面显示实际采样速度与「最高约」，连接数和阶段来自后台真实状态。速度仍取决于线路与对方服务器，不保证线路满速；付费内容、真实 CDN 与 TLS 未作为测试对象。
-            - **短暂繁忙会有限次自愈。** 媒体长度／Range 探测或音频分段遇到 408、429、500、502、503、504 时按短暂服务器繁忙退避重试，支持数字 `Retry-After`；永久拒绝、版本、范围或长度不符不会被当成繁忙循环。暂停、恢复、取消、再试和清理重试都保留；取消或入馆后若临时文件删不掉，任务停在带原因的终态警告：已取消的只保留「重试清理」，已入馆的仍可「看馆藏」并以「重试清理」代替再次收件，不会一边自称还能继续、一边只让用户清文件。
-            - **收起之后也有安静、真实的反馈。** 顶栏入口与角标区分正在收、需要处理与已经收好；收件台收起时，后台失败或完成会用一条简短提示说明结果。声音还没收齐时只说明是等待服务器、已连上等数据还是正在收尾，不把零速说成正在下载。选组弹窗现在可用方向键换组、`Tab` 圈定焦点、`Esc` 关闭并回到入口；在较小的窗口里，收件台正文可以滚动，底部说明与粘贴框不再被裁掉。
+            *隔离调试构建中的真实画面，示例为合成月夜插画；指针停在画面中央时，光向那里聚来，近处表面轻轻收拢，一小圈暖晕跟随。*
 
-            - 1.0.1 及更早版本没有更新器，请先手动下载安装一次 1.0.2 或更新的正式版；1.0.2 起可在应用内收到本版。
-            - 更新用嵌入的 minisign 公钥验签；你点「重启更新」后才会退出并安装，完成后自动重新打开。下载不自动安装。
-            - 无需账号，也没有遥测、上传或排行。检查和下载更新会访问 GitHub；收件台只在你确认后访问 asmr.one 的公开目录与所选音频地址。
-            - 安装包没有 Windows Authenticode 代码签名证书，Windows 可能显示未知发布者或 SmartScreen 提示；应用内 minisign 验签不能消除该提示。签名私钥请离线备份。
+            **中文 · 立体画片：让静止的画，随光轻轻起伏。**
 
-            完整操作、迁移、数据位置与验证边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md) 与 [架构与验证](https://github.com/Ck-epsilon/muran/blob/main/docs/%E6%9E%B6%E6%9E%84%E4%B8%8E%E9%AA%8C%E8%AF%81.md)。
+            - **光跟着指针走。** 鼠标滑过主画面，虚拟光源向指针聚来，画面自身的亮暗化为柔和的表面起伏，近处的像素像被轻轻收拢，暖晕随之移动；移开后表面与光缓缓归位。宽幅裁切、方形、竖图和透明边缘的静态画片都保留比例，不必手绘法线贴图或手动抠图。GIF、动画 WebP 与 APNG 仍用原来的画片播放动画，不被静止的立体画面替代。
+            - **只在本机，算的是一幅画的艺术感。** 起伏、重照明与指针附近的小幅折射都由本机处理器完成。不上传图片，不下载模型，不联网，不新增服务或依赖。它是屏幕空间的艺术化重照明，不是真三维重建，也不会生成原图没有的几何细节。
+            - **开关和起伏由你决定。** 从顶栏「插画」进入主画面设置，可开关「立体画片」或把「画片起伏」从 0 调到 100。首次打开及从旧版升级后默认开启、起伏 65；原有的声音、字幕、随声呼吸、旁注、手账与画片选择不被改写。关闭或调到 0 即回到原画；换图、重新开始仍保留偏好。首次计算整幅画可能要一小会儿，开启「减少动画」时不做缓动。
+            - **升级照旧。** 已安装 1.0.2 或更新正式版，点顶部更新图标检查并等待签名下载完成，再点「重启更新」。1.0.1 及更早版本没有应用内更新器，请手动安装一次 1.0.2 或更新的正式版。
+
+            **English · Relief Pictures: a still illustration that answers your pointer with light.**
+
+            - **Let the light follow you.** Move your pointer across the main artwork. A virtual lamp gathers toward it, the picture's own light and shade become gently varying surface relief, nearby pixels draw slightly inward, and a warm halo travels with the light. When the pointer leaves, the surface and lamp settle back. Wide cropped, square, portrait and transparent-edge still pictures keep their proportions. GIFs, animated WebP and APNG stay on their original image and keep playing; the relief effect only relights still artwork. No painted normal maps or hand-drawn masks.
+            - **Local pixels, an artistic interpretation.** Relief, relighting and the small refraction around your pointer are computed by your processor. Nothing is uploaded, no model is downloaded, and no service or dependency is added. This is artistic screen-space relighting, not true 3D reconstruction, and it does not invent geometric detail that the original lacks.
+            - **You set the character.** Open Illustrations from the top bar to switch Relief Pictures on or off and set Relief depth from 0 to 100. It starts on, at depth 65, for new users and after upgrading an existing profile; your sound, subtitles, sound-reactive glow, notes, journal and chosen artwork are left intact. Turn it off or set depth to 0 to see the original; your choice remains when you change pictures or restart. The first pass may take a moment. With Reduce motion enabled, the picture follows without easing.
+            - **Updating.** If you have a formal release from 1.0.2 onward, select the top-bar update icon, wait for the signed download to finish, then choose 「重启更新」 (Restart to update). Versions 1.0.1 and earlier have no in-app updater: install this or another release from 1.0.2 onward manually once.
+
+            **安装与签名说明 / Install and signing**
+
+            - 更新由应用内固定的 minisign 公钥验签，只有明确点「重启更新」才退出并安装，完成后自动重新打开；下载不会自动安装。The embedded minisign key verifies the update; Muran exits and installs only after you choose Restart to update, then reopens the app.
+            - 无需账号，没有遥测、上传、排行或常驻后台服务。检查与下载更新会访问 GitHub；可选的收件台只在你确认后访问公开目录与所选音频。No account, telemetry, uploads, rankings or background service. Muran contacts GitHub for updates and the public catalog plus selected audio only when you use the optional receiver.
+            - 安装包没有 Windows Authenticode 代码签名证书，Windows 可能显示未知发布者或 SmartScreen 提示；应用内 minisign 验签不能消除该提示。The installer is updater-signed but has no paid Windows Authenticode certificate, so SmartScreen or an unknown-publisher warning is still possible.
+
+            完整中英文介绍见 [v1.3.0 发布说明](https://github.com/Ck-epsilon/muran/blob/v1.3.0/docs/releases/v1.3.0.md)；操作、迁移与真实验证边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md) 和 [架构与验证](https://github.com/Ck-epsilon/muran/blob/main/docs/%E6%9E%B6%E6%9E%84%E4%B8%8E%E9%AA%8C%E8%AF%81.md)。
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true

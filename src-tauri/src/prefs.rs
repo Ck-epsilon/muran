@@ -20,6 +20,12 @@ fn default_glow_enabled() -> bool {
 fn default_glow_intensity() -> f32 {
     0.55
 }
+fn default_relief_enabled() -> bool {
+    true
+}
+fn default_relief_depth() -> f32 {
+    65.0
+}
 fn default_before_ms() -> u32 {
     250
 }
@@ -69,6 +75,12 @@ pub struct Persisted {
     pub glow_enabled: bool,
     #[serde(default = "default_glow_intensity")]
     pub glow_intensity: f32,
+    /// Whole-picture screen-space relief is on out of the box. Older state
+    /// files gain it on update without touching any of their other choices.
+    #[serde(default = "default_relief_enabled")]
+    pub relief_enabled: bool,
+    #[serde(default = "default_relief_depth")]
+    pub relief_depth: f32,
     #[serde(default = "default_before_ms")]
     pub sentence_before_ms: u32,
     #[serde(default = "default_after_ms")]
@@ -102,6 +114,8 @@ impl Default for Persisted {
             journal: Vec::new(),
             glow_enabled: default_glow_enabled(),
             glow_intensity: default_glow_intensity(),
+            relief_enabled: default_relief_enabled(),
+            relief_depth: default_relief_depth(),
             sentence_before_ms: default_before_ms(),
             sentence_after_ms: default_after_ms(),
             sentence_pause_ms: default_pause_ms(),
@@ -145,6 +159,10 @@ impl Persisted {
             p.glow_intensity = default_glow_intensity();
         }
         p.glow_intensity = p.glow_intensity.clamp(0.0, 1.0);
+        if !p.relief_depth.is_finite() {
+            p.relief_depth = default_relief_depth();
+        }
+        p.relief_depth = p.relief_depth.clamp(0.0, 100.0);
         p.sentence_before_ms = p.sentence_before_ms.min(2_000);
         p.sentence_after_ms = p.sentence_after_ms.min(3_000);
         p.sentence_pause_ms = p.sentence_pause_ms.min(5_000);
@@ -381,6 +399,8 @@ mod tests {
         assert_eq!(old.volume, 0.4);
         assert!(old.glow_enabled);
         assert_eq!(old.glow_intensity, 0.55);
+        assert!(old.relief_enabled);
+        assert_eq!(old.relief_depth, 65.0);
         assert_eq!(old.sentence_before_ms, 250);
         assert_eq!(old.sentence_after_ms, 400);
         assert_eq!(old.sentence_pause_ms, 800);
@@ -390,6 +410,8 @@ mod tests {
         assert_eq!(defaults.tone, "tuned");
         assert!(defaults.glow_enabled);
         assert_eq!(defaults.glow_intensity, 0.55);
+        assert!(defaults.relief_enabled);
+        assert_eq!(defaults.relief_depth, 65.0);
         assert_eq!(defaults.sentence_before_ms, 250);
         assert_eq!(defaults.sentence_after_ms, 400);
         assert_eq!(defaults.sentence_pause_ms, 800);
@@ -422,6 +444,8 @@ mod tests {
         let mut prefs = Persisted::default();
         prefs.glow_enabled = false;
         prefs.glow_intensity = 0.8;
+        prefs.relief_enabled = false;
+        prefs.relief_depth = 42.0;
         prefs.sentence_before_ms = 400;
         prefs.sentence_after_ms = 600;
         prefs.sentence_pause_ms = 900;
@@ -430,6 +454,8 @@ mod tests {
         let restored = Persisted::read(&path).unwrap();
         assert!(!restored.glow_enabled);
         assert_eq!(restored.glow_intensity, 0.8);
+        assert!(!restored.relief_enabled);
+        assert_eq!(restored.relief_depth, 42.0);
         assert_eq!(restored.sentence_before_ms, 400);
         assert_eq!(restored.sentence_after_ms, 600);
         assert_eq!(restored.sentence_pause_ms, 900);
@@ -439,13 +465,14 @@ mod tests {
         // safe settings; the frontend receives values within its control range.
         std::fs::write(
             &path,
-            br#"{"volume":2.5,"tone":"unknown","glowIntensity":9.0,"sentenceBeforeMs":9999,"sentenceAfterMs":9999,"sentencePauseMs":9999,"sentenceRepeats":0}"#,
+            br#"{"volume":2.5,"tone":"unknown","glowIntensity":9.0,"reliefDepth":999,"sentenceBeforeMs":9999,"sentenceAfterMs":9999,"sentencePauseMs":9999,"sentenceRepeats":0}"#,
         )
         .unwrap();
         let high = Persisted::read_checked(&path).unwrap();
         assert_eq!(high.volume, 1.0);
         assert_eq!(high.tone, "tuned");
         assert_eq!(high.glow_intensity, 1.0);
+        assert_eq!(high.relief_depth, 100.0);
         assert_eq!(high.sentence_before_ms, 2_000);
         assert_eq!(high.sentence_after_ms, 3_000);
         assert_eq!(high.sentence_pause_ms, 5_000);
@@ -453,12 +480,13 @@ mod tests {
 
         std::fs::write(
             &path,
-            br#"{"volume":-1.0,"glowIntensity":-0.2,"sentenceRepeats":99}"#,
+            br#"{"volume":-1.0,"glowIntensity":-0.2,"reliefDisabled":true,"reliefDepth":-4,"sentenceRepeats":99}"#,
         )
         .unwrap();
         let low = Persisted::read_checked(&path).unwrap();
         assert_eq!(low.volume, 0.0);
         assert_eq!(low.glow_intensity, 0.0);
+        assert_eq!(low.relief_depth, 0.0);
         assert_eq!(low.sentence_repeats, 20);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -105,6 +105,8 @@ pub struct SentenceSettings {
 pub struct PreferencesView {
     pub glow_enabled: bool,
     pub glow_intensity: f32,
+    pub relief_enabled: bool,
+    pub relief_depth: f32,
     pub sentence: SentenceSettings,
 }
 

@@ -43,7 +43,7 @@ jobs:
       - name: Install locked JavaScript dependencies
         run: npm ci
 
-      - name: Test postcard layout boundaries
+      - name: Test postcard layout and relief math
         run: npm test
 
       - name: Build frontend and type-check

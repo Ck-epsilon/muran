@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, Work } from "./types";
 import { ChevronIcon, CloseIcon, FolderIcon, HeadphonesIcon, PictureIcon, RefreshIcon, titleGlyph } from "./ui";
 import JournalPanel from "./JournalPanel";
@@ -19,7 +19,7 @@ function subtitleNote(track: Track) {
   }
 }
 
-export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, notes, journal, preferences, onSnapshot, onJumped, onSentence, onGlow, onTone, onPostcard, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
+export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, notes, journal, preferences, onSnapshot, onJumped, onSentence, onGlow, onRelief, onTone, onPostcard, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
   initialTab: DrawerTab;
   library: Library;
   playback: Playback;
@@ -33,6 +33,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
   onJumped: (snapshot: Snapshot) => void;
   onSentence: (value: Preferences["sentence"]) => void;
   onGlow: (enabled: boolean, intensity: number) => void;
+  onRelief: (enabled: boolean, depth: number) => void;
   onTone: (tone: Tone) => void;
   onPostcard: (note: Annotation) => void;
   onClose: () => void;
@@ -214,6 +215,39 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                   <p>把 PNG、JPG、WebP、BMP 或 GIF 放进作品目录，再重新扫描。</p>
                 </div>
               )}
+              <section className={`relief-settings ${preferences.reliefEnabled ? "" : "is-off"}`} aria-labelledby="relief-settings-title">
+                <div className="relief-settings-head">
+                  <div>
+                    <p>立体画片 · 只在本机计算</p>
+                    <h3 id="relief-settings-title">让整幅画，随光起伏</h3>
+                  </div>
+                  <label className="switch">
+                    <input
+                      type="checkbox"
+                      checked={preferences.reliefEnabled}
+                      aria-label="立体画片"
+                      onChange={(event) => onRelief(event.currentTarget.checked, preferences.reliefDepth)}
+                    />
+                    <span aria-hidden="true"><i /></span>
+                  </label>
+                </div>
+                <p className="relief-settings-copy">把鼠标滑过主画面：光向指针聚来，近处的表面与一小圈暖晕跟着收拢；移开后会缓缓归位。起伏从画面本身的明暗里算出来，不联网，也不需要手动抠图。</p>
+                <label className={`pref-range relief-range ${preferences.reliefEnabled ? "" : "is-disabled"}`}>
+                  <span><b>画片起伏</b><output>{Math.round(preferences.reliefDepth)}</output></span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={preferences.reliefDepth}
+                    style={{ "--fill": `${preferences.reliefDepth}%` } as CSSProperties}
+                    disabled={!preferences.reliefEnabled}
+                    aria-label="画片起伏"
+                    onChange={(event) => onRelief(preferences.reliefEnabled, Number(event.currentTarget.value))}
+                  />
+                </label>
+                <p className="pref-foot">关闭立体，或把起伏调到 0，就回到原画；GIF、动画 WebP 与 APNG 保留原画播放。换一张画时会保留这个偏好。开启系统“减少动画”后，移到即应，不作缓动；首次计算整幅画需要一小会儿。</p>
+              </section>
             </div>
           )}
 

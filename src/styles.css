@@ -159,6 +159,27 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
 .art-wide { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; animation: wide-in 1.05s var(--ease) forwards; }
 .art-wide-grade { position: absolute; inset: 0; background: linear-gradient(to bottom, rgba(15, 8, 12, 0.5) 0%, rgba(15, 8, 12, 0.13) 18%, rgba(15, 8, 12, 0.02) 43%, rgba(15, 8, 12, 0.17) 68%, rgba(15, 8, 12, 0.56) 87%, rgba(13, 7, 10, 0.82) 100%); }
 .art-wide-vignette { position: absolute; inset: 0; background: radial-gradient(ellipse at center, transparent 38%, rgba(9, 5, 8, 0.44) 100%); mix-blend-mode: multiply; }
+.relief-canvas { pointer-events: auto; touch-action: none; cursor: crosshair; opacity: 1 !important; animation: none !important; }
+.art-wide.relief-canvas { transform: scale(1.008); }
+.art-wide.is-flat, .art-poster.is-flat { opacity: 1 !important; animation: none !important; }
+/* Until the first relief frame is shown, or while depth zero keeps the
+   original poster on screen, the unused canvas must not be a second flex
+   item. visibility alone still takes space and would push the poster off
+   centre. */
+.art-poster-wrap:has(> img.art-poster) > canvas.relief-canvas { position: absolute; visibility: hidden; pointer-events: none; }
+.relief-aura {
+  --relief-aura-x: 50%; --relief-aura-y: 50%; --relief-aura-r: 140px;
+  position: absolute; pointer-events: none; overflow: hidden; border-radius: 5px;
+  opacity: 0; transition: opacity 0.32s var(--ease); mix-blend-mode: screen;
+  background:
+    radial-gradient(circle var(--relief-aura-r) at var(--relief-aura-x) var(--relief-aura-y), rgba(255, 240, 207, 0.22) 0%, rgba(255, 225, 177, 0.115) 16%, rgba(244, 206, 188, 0.042) 40%, transparent 68%),
+    radial-gradient(circle calc(var(--relief-aura-r) * 0.62) at var(--relief-aura-x) var(--relief-aura-y), transparent 51%, rgba(255, 234, 199, 0.065) 61%, transparent 74%);
+}
+.relief-aura.is-cover { border-radius: 0; }
+.relief-canvas.is-awake + .relief-aura { opacity: 1; }
+/* A cover canvas is deliberately wider than the frame. Clip it without a
+   scrollport so focus/scrollIntoView can never drift the whole room. */
+.room:has(.relief-canvas) { overflow: clip; }
 .art-scene.is-empty { background: radial-gradient(ellipse 800px 620px at 50% 42%, #4a1f2f 0%, #29121d 37%, #140a10 77%, #0f080c 100%); display: flex; align-items: center; justify-content: center; }
 .empty-monogram { font-family: "Songti SC", "STSong", "SimSun", serif; font-size: clamp(200px, 38vw, 500px); line-height: 1; color: rgba(250, 226, 197, 0.035); transform: translateY(-7%); letter-spacing: -0.08em; }
 .empty-art-rule { position: absolute; left: 50%; top: 20%; height: 37%; width: 1px; background: linear-gradient(to bottom, transparent, rgba(222, 171, 132, 0.28), transparent); }
@@ -346,6 +367,12 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
 .art-tile-copy strong { font-size: 11.2px; line-height: 1.45; font-weight: 500; color: rgba(255, 239, 222, 0.85); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .art-tile-copy small { font-size: 9.7px; line-height: 1.4; letter-spacing: 0.035em; color: rgba(246, 224, 203, 0.38); }
 .art-tile.active .art-tile-copy small { color: #e4b68e; }
+.relief-settings { margin-top: 17px; padding: 17px 17px 16px; border-radius: 15px; border: 1px solid rgba(255, 233, 208, 0.105); background: linear-gradient(148deg, rgba(255, 235, 213, 0.062), rgba(255, 235, 213, 0.021)); }
+.relief-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.relief-settings-head p { color: #d5a27a; font-size: 10px; line-height: 1.5; font-weight: 500; letter-spacing: 0.13em; }
+.relief-settings-head h3 { margin-top: 4px; color: #ffecd8; font-family: "Songti SC", "STSong", "SimSun", serif; font-size: 19px; font-weight: 600; line-height: 1.45; letter-spacing: 0.035em; }
+.relief-settings-copy { margin-top: 10px; color: rgba(245, 223, 200, 0.59); font-size: 11.8px; line-height: 1.82; }
+.relief-range { margin-top: 14px; }
 .drawer-empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 51px 25px 35px; color: rgba(245, 222, 198, 0.35); }
 .drawer-empty strong { margin-top: 16px; color: rgba(255, 236, 216, 0.84); font-size: 14px; font-weight: 520; letter-spacing: 0.035em; }
 .drawer-empty p { margin-top: 11px; max-width: 285px; font-size: 11.5px; line-height: 1.9; color: rgba(243, 223, 201, 0.45); }

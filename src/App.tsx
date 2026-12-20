@@ -4,6 +4,8 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import CloseDialog, { type CloseChoice } from "./CloseDialog";
 import Drawer from "./Drawer";
 import PostcardStudio from "./PostcardStudio";
+import ReliefPicture from "./ReliefPicture";
+import { reliefCanRelightPath, reliefImageBytesAreAnimated, reliefNeedsStillProbe } from "./reliefMath";
 import TransferLayer from "./Transfer";
 import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
 import { UpdateBanner, updateActionLabel, updateNeedsAttention, useAppUpdater } from "./update";
@@ -42,6 +44,8 @@ const TONE_ORDER: Tone[] = ["original", "tuned"];
 const DEFAULT_PREFERENCES: Preferences = {
   glowEnabled: true,
   glowIntensity: 0.55,
+  reliefEnabled: true,
+  reliefDepth: 65,
   sentence: { beforeMs: 250, afterMs: 400, pauseMs: 800, repeats: 2 },
 };
 
@@ -129,14 +133,44 @@ function Welcome({ playback, working, onChoose, onRetry }: { playback: Playback;
   );
 }
 
-function ArtScene({ work, positionMs, track, caption, previewCaption }: { work: Work; positionMs: number; track?: Track; caption: string[] | null; previewCaption: boolean }) {
+function ArtScene({ work, positionMs, track, caption, previewCaption, reliefEnabled, reliefDepth }: { work: Work; positionMs: number; track?: Track; caption: string[] | null; previewCaption: boolean; reliefEnabled: boolean; reliefDepth: number }) {
   const artPath = work.selectedArt;
-  const [ratio, setRatio] = useState<number | null>(null);
+  const [measured, setMeasured] = useState<{ path: string; ratio: number } | null>(null);
   const [failed, setFailed] = useState(false);
+  const [reliefReadyFor, setReliefReadyFor] = useState<string | null>(null);
+  const [reliefErrorFor, setReliefErrorFor] = useState<string | null>(null);
+  const [reliefStillFor, setReliefStillFor] = useState<string | null>(null);
   useEffect(() => {
-    setRatio(null);
     setFailed(false);
+    // A path is only a key for the current visit. Returning to a picture
+    // that succeeded before must mount and finish a fresh engine pass before
+    // hiding its original again; never inherit the previous visit's readiness.
+    setReliefReadyFor(null);
   }, [artPath]);
+  useEffect(() => {
+    if (!reliefEnabled) {
+      setReliefReadyFor(null);
+      setReliefErrorFor(null);
+    }
+  }, [reliefEnabled]);
+  useEffect(() => {
+    setReliefStillFor(null);
+    if (!artPath || !reliefEnabled || !reliefCanRelightPath(artPath) || !reliefNeedsStillProbe(artPath)) return;
+    const controller = new AbortController();
+    // Probe the local file before replacing the native image. A single
+    // decoded frame cannot represent the later frames of WebP or APNG.
+    void (async () => {
+      try {
+        const response = await fetch(convertFileSrc(artPath), { signal: controller.signal });
+        if (!response.ok) return;
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (!controller.signal.aborted && !reliefImageBytesAreAnimated(bytes)) setReliefStillFor(artPath);
+      } catch {
+        // No confirmed still image means no replacement: the original stays.
+      }
+    })();
+    return () => controller.abort();
+  }, [artPath, reliefEnabled]);
   if (!artPath || failed) {
     const monogram = titleGlyph(work.title);
     return (
@@ -147,15 +181,24 @@ function ArtScene({ work, positionMs, track, caption, previewCaption }: { work: 
     );
   }
   const url = convertFileSrc(artPath);
+  // Keyed by path so a newly selected picture can never inherit the previous
+  // one's ratio (and briefly mount the relief with the wrong fit).
+  const ratio = measured?.path === artPath ? measured.ratio : null;
   const wide = (ratio ?? 0) > 1.28;
+  const stillConfirmed = !reliefNeedsStillProbe(artPath) || reliefStillFor === artPath;
+  const showRelief = reliefEnabled && reliefCanRelightPath(artPath) && stillConfirmed && ratio !== null && reliefErrorFor !== artPath;
+  const reliefVisible = showRelief && reliefReadyFor === artPath;
+  const depth = Number.isFinite(reliefDepth) ? Math.min(100, Math.max(0, reliefDepth)) : 65;
+  const flat = reliefVisible && depth <= 0;
   const onLoad = (event: React.SyntheticEvent<HTMLImageElement>) => {
     const image = event.currentTarget;
-    if (image.naturalWidth > 0 && image.naturalHeight > 0) setRatio(image.naturalWidth / image.naturalHeight);
+    if (image.naturalWidth > 0 && image.naturalHeight > 0) setMeasured({ path: artPath, ratio: image.naturalWidth / image.naturalHeight });
   };
   if (wide) {
     return (
       <div className="art-scene is-wide">
-        <img className="art-wide" src={url} alt={`${work.title} 的插画`} draggable={false} onLoad={onLoad} onError={() => setFailed(true)} />
+        {(!reliefVisible || flat) && <img className={`art-wide ${flat ? "is-flat" : ""}`} src={url} alt={`${work.title} 的插画`} draggable={false} onLoad={onLoad} onError={() => setFailed(true)} />}
+        {showRelief && <ReliefPicture url={url} title={work.title} fit="cover" depth={depth} onReady={() => setReliefReadyFor(artPath)} onError={() => { setReliefReadyFor(null); setReliefErrorFor(artPath); }} />}
         <div className="art-wide-grade" />
         <div className="art-wide-vignette" />
       </div>
@@ -166,7 +209,8 @@ function ArtScene({ work, positionMs, track, caption, previewCaption }: { work: 
       <img className="art-ambient" src={url} alt="" aria-hidden="true" draggable={false} onError={() => setFailed(true)} />
       <div className="art-ambient-grade" />
       <div className="art-poster-wrap">
-        <img className="art-poster" src={url} alt={`${work.title} 的插画`} draggable={false} onLoad={onLoad} onError={() => setFailed(true)} />
+        {(!reliefVisible || flat) && <img className={`art-poster ${flat ? "is-flat" : ""}`} src={url} alt={`${work.title} 的插画`} draggable={false} onLoad={onLoad} onError={() => setFailed(true)} />}
+        {showRelief && <ReliefPicture url={url} title={work.title} fit="contain" depth={depth} onReady={() => setReliefReadyFor(artPath)} onError={() => { setReliefReadyFor(null); setReliefErrorFor(artPath); }} />}
         <div className="art-poster-edge" />
       </div>
     </div>
@@ -323,7 +367,7 @@ export default function App() {
   const chromeHoverRef = useRef(false);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const sentenceRequestRef = useRef(0);
-  const glowRequestRef = useRef(0);
+  const preferenceRequestRef = useRef(0);
   const updates = useAppUpdater();
 
   useEffect(() => {
@@ -428,8 +472,12 @@ export default function App() {
     if (!drawer) return;
     let disposed = false;
     const refresh = () => {
+      const request = preferenceRequestRef.current;
       void invoke<Snapshot>("bootstrap").then((snapshot) => {
-        if (!disposed) applySnapshot(snapshot);
+        // A bootstrap begun before a relief/glow edit may finish after the
+        // command has acknowledged newer pixels. Never let it restore the old
+        // controls over the saved value.
+        if (!disposed && request === preferenceRequestRef.current) applySnapshot(snapshot);
       }).catch(() => {});
     };
     refresh();
@@ -525,12 +573,34 @@ export default function App() {
   };
 
   const changeGlow = async (enabled: boolean, intensity: number) => {
-    const request = ++glowRequestRef.current;
+    const request = ++preferenceRequestRef.current;
     try {
       const snapshot = await invoke<Snapshot>("set_glow", { enabled, intensity });
-      if (request === glowRequestRef.current) applySnapshot(snapshot);
+      if (request === preferenceRequestRef.current) applySnapshot(snapshot);
     } catch (error) {
       setNotice(errorText(error));
+    }
+  };
+
+  const changeRelief = async (enabled: boolean, depth: number) => {
+    if (!Number.isFinite(depth)) return;
+    const nextDepth = Math.min(100, Math.max(0, depth));
+    const request = ++preferenceRequestRef.current;
+    // Depth is applied to the pixels before the disk round-trip finishes;
+    // older snapshots are then dropped so a slow reply cannot roll it back.
+    setPreferences((previous) => ({ ...previous, reliefEnabled: enabled, reliefDepth: nextDepth }));
+    try {
+      const snapshot = await invoke<Snapshot>("set_relief", { enabled, depth: nextDepth });
+      if (request === preferenceRequestRef.current) applySnapshot(snapshot);
+    } catch (error) {
+      if (request !== preferenceRequestRef.current) return;
+      setNotice(errorText(error));
+      try {
+        const snapshot = await invoke<Snapshot>("bootstrap");
+        if (request === preferenceRequestRef.current) applySnapshot(snapshot);
+      } catch {
+        // The notice already explains that this change was not saved.
+      }
     }
   };
 
@@ -857,8 +927,8 @@ export default function App() {
         : "收件 · 把 asmr.one 的作品地址拖进来，或粘贴地址";
 
   return (
-    <div className="window-frame room" style={roomStyle} data-controls={controlsShown ? "awake" : "quiet"} data-glow={!preferences.glowEnabled ? "off" : reducedMotion ? "still" : "breath"} data-update-banner={updates.status.visible ? "shown" : "hidden"} data-update-phase={updates.status.phase} onPointerMove={wakeControls} onPointerDown={wakeControls} onPointerLeave={() => { chromeHoverRef.current = false; wakeControls(); }}>
-      <ArtScene work={work} positionMs={shownPosition} track={track} caption={captionLines} previewCaption={scrub !== null} />
+    <div className="window-frame room" style={roomStyle} data-controls={controlsShown ? "awake" : "quiet"} data-glow={!preferences.glowEnabled ? "off" : reducedMotion ? "still" : "breath"} data-relief={preferences.reliefEnabled ? "on" : "original"} data-update-banner={updates.status.visible ? "shown" : "hidden"} data-update-phase={updates.status.phase} onPointerMove={wakeControls} onPointerDown={wakeControls} onPointerLeave={() => { chromeHoverRef.current = false; wakeControls(); }}>
+      <ArtScene work={work} positionMs={shownPosition} track={track} caption={captionLines} previewCaption={scrub !== null} reliefEnabled={preferences.reliefEnabled} reliefDepth={preferences.reliefDepth} />
       <div className="breath-wash" aria-hidden="true" />
       <div className="room-veil" aria-hidden="true" />
       <header className="room-header" data-tauri-drag-region onDoubleClick={(event) => { if (!(event.target as HTMLElement).closest("button")) maximize(); }}>
@@ -968,6 +1038,7 @@ export default function App() {
           onJumped={(snapshot) => { applySnapshot(snapshot); setDrawer(null); }}
           onSentence={(value) => { void changeSentence(value); }}
           onGlow={(enabled, intensity) => { void changeGlow(enabled, intensity); }}
+          onRelief={(enabled, depth) => { void changeRelief(enabled, depth); }}
           onTone={(tone) => { void playbackAction("set_tone", { tone }); }}
           onPostcard={setPostcardNote}
           onClose={() => setDrawer(null)}
