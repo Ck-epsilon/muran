@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, Work } from "./types";
-import { ChevronIcon, CloseIcon, FolderIcon, HeadphonesIcon, PictureIcon, RefreshIcon, titleGlyph } from "./ui";
+import { ChevronIcon, CloseIcon, FolderIcon, HeadphonesIcon, PictureIcon, RefreshIcon, TrashIcon, titleGlyph } from "./ui";
 import JournalPanel from "./JournalPanel";
 import NotesPanel from "./NotesPanel";
 import PreferencesPanel from "./PreferencesPanel";
@@ -19,7 +19,12 @@ function subtitleNote(track: Track) {
   }
 }
 
-export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, notes, journal, preferences, onSnapshot, onJumped, onSentence, onGlow, onRelief, onTone, onPostcard, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
+function isRootWork(directory: string, root: string) {
+  const clean = (path: string) => path.trim().replace(/[\\/]+$/, "").toLowerCase();
+  return clean(directory) === clean(root);
+}
+
+export default function Drawer({ initialTab, library, playback, currentWork, currentTrack, working, notes, journal, preferences, onAutoOrganize, onDeleteWork, onSnapshot, onJumped, onSentence, onGlow, onRelief, onTone, onPostcard, onClose, onSelectTrack, onSelectWork, onSelectArt, onNudgeOffset, onResetOffset, onChooseSubtitle, onChoose, onRescan }: {
   initialTab: DrawerTab;
   library: Library;
   playback: Playback;
@@ -29,6 +34,8 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
   notes: Annotation[];
   journal: JournalDay[];
   preferences: Preferences;
+  onAutoOrganize: (enabled: boolean) => void;
+  onDeleteWork: (id: string) => Promise<boolean>;
   onSnapshot: (snapshot: Snapshot) => void;
   onJumped: (snapshot: Snapshot) => void;
   onSentence: (value: Preferences["sentence"]) => void;
@@ -49,10 +56,73 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
   const [tab, setTab] = useState<DrawerTab>(initialTab);
   const closeRef = useRef<HTMLButtonElement>(null);
   const asideRef = useRef<HTMLElement>(null);
+  const deleteDialogRef = useRef<HTMLDivElement>(null);
+  const deleteCancelRef = useRef<HTMLButtonElement>(null);
+  const deleteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<Work | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     closeRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (!pendingDelete) return;
+    deleteCancelRef.current?.focus();
+    return () => {
+      const previous = deleteReturnFocusRef.current;
+      if (previous?.isConnected) previous.focus();
+    };
+  }, [pendingDelete]);
+
+  useEffect(() => {
+    if (!pendingDelete) return;
+    // The confirmation owns every key while it is open. Capture on document
+    // so shortcuts for the player and drawer beneath it cannot fire.
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Tab") {
+        const focusable = Array.from(deleteDialogRef.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? []);
+        if (focusable.length === 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (active === first || !deleteDialogRef.current?.contains(active))) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && (active === last || !deleteDialogRef.current?.contains(active))) {
+          event.preventDefault();
+          first.focus();
+        }
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        if (!deleting) setPendingDelete(null);
+      }
+      event.stopPropagation();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [pendingDelete, deleting]);
+
+  useEffect(() => {
+    if (pendingDelete && !deleting) deleteCancelRef.current?.focus();
+  }, [pendingDelete, deleting]);
+
+  const requestDelete = (work: Work) => {
+    deleteReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setPendingDelete(work);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    const completed = await onDeleteWork(pendingDelete.id);
+    setDeleting(false);
+    if (completed) setPendingDelete(null);
+  };
 
   const tabs: { id: DrawerTab; label: string; count?: number }[] = [
     { id: "tracks", label: "曲目", count: currentWork.tracks.length },
@@ -105,7 +175,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
   return (
     <div className="drawer-layer">
       <div className="drawer-scrim" onPointerDown={onClose} aria-hidden="true" />
-      <aside className="drawer" ref={asideRef} role="dialog" aria-modal="true" aria-labelledby="drawer-title" onKeyDown={keepFocusInside}>
+      <aside className="drawer" ref={asideRef} role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden={pendingDelete ? true : undefined} inert={pendingDelete !== null ? true : undefined} onKeyDown={keepFocusInside}>
         <header className="drawer-head">
           <div>
             <p className="drawer-eyebrow">{eyebrow}</p>
@@ -231,7 +301,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                     <span aria-hidden="true"><i /></span>
                   </label>
                 </div>
-                <p className="relief-settings-copy">把鼠标滑过主画面：光向指针聚来，近处的表面与一小圈暖晕跟着收拢；移开后会缓缓归位。起伏从画面本身的明暗里算出来，不联网，也不需要手动抠图。</p>
+                <p className="relief-settings-copy">整幅画保持固定的底光；鼠标滑到主画面某处，只在与指针相近的一小片区域添一点暖光与轻微起伏，移开后缓缓平息。起伏从画面本身的明暗里算出来，不联网，也不需要手动抠图。</p>
                 <label className={`pref-range relief-range ${preferences.reliefEnabled ? "" : "is-disabled"}`}>
                   <span><b>画片起伏</b><output>{Math.round(preferences.reliefDepth)}</output></span>
                   <input
@@ -246,7 +316,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                     onChange={(event) => onRelief(preferences.reliefEnabled, Number(event.currentTarget.value))}
                   />
                 </label>
-                <p className="pref-foot">关闭立体，或把起伏调到 0，就回到原画；GIF、动画 WebP 与 APNG 保留原画播放。换一张画时会保留这个偏好。开启系统“减少动画”后，移到即应，不作缓动；首次计算整幅画需要一小会儿。</p>
+                <p className="pref-foot">关闭立体，或把起伏调到 0，就回到原画；GIF、动画 WebP 与 APNG 保留原画播放。换一张画时会保留这个偏好。开启系统“减少动画”后只留静止底光，不跟随指针；首次计算整幅画需要一小会儿。</p>
               </section>
             </div>
           )}
@@ -258,18 +328,34 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
                   const active = work.id === currentWork.id;
                   const art = work.selectedArt ?? work.artworks[0];
                   const first = titleGlyph(work.title);
+                  const protectedRoot = isRootWork(work.directory, library.root);
                   return (
-                    <button key={work.id} className={`work-row ${active ? "active" : ""}`} onClick={() => onSelectWork(work.id)} aria-current={active ? "true" : undefined} title={work.title}>
-                      <span className="work-thumb">
-                        <i>{first}</i>
-                        {art && <img src={convertFileSrc(art)} alt="" loading="lazy" draggable={false} onError={(event) => { event.currentTarget.style.display = "none"; }} />}
-                      </span>
-                      <span className="work-copy">
-                        <strong>{work.title}</strong>
-                        <small>{work.tracks.length} 首{active ? (playback.phase === "error" ? " · 未能播放" : playback.playing ? " · 正在聆听" : " · 已暂停") : ""}</small>
-                      </span>
-                      <ChevronIcon size={17} />
-                    </button>
+                    <div key={work.id} className={`work-item ${active ? "active" : ""}`}>
+                      <button className={`work-row ${active ? "active" : ""}`} onClick={() => onSelectWork(work.id)} aria-current={active ? "true" : undefined} title={work.title}>
+                        <span className="work-thumb">
+                          <i>{first}</i>
+                          {art && <img src={convertFileSrc(art)} alt="" loading="lazy" draggable={false} onError={(event) => { event.currentTarget.style.display = "none"; }} />}
+                        </span>
+                        <span className="work-copy">
+                          <strong>{work.title}</strong>
+                          <small>{work.tracks.length} 首{active ? (playback.phase === "error" ? " · 未能播放" : playback.playing ? " · 正在聆听" : " · 已暂停") : ""}</small>
+                        </span>
+                        <ChevronIcon size={17} />
+                      </button>
+                      <button
+                        type="button"
+                        className="work-delete"
+                        disabled={protectedRoot}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          requestDelete(work);
+                        }}
+                        aria-label={protectedRoot ? `《${work.title}》占据整个聆听文件夹，不能当作普通作品删除` : `删除作品《${work.title}》`}
+                        title={protectedRoot ? "这是整个聆听文件夹本身。请把作品放进单独的子文件夹，再从这里删除。" : "从磁盘永久删除这部作品"}
+                      >
+                        <TrashIcon size={16} />
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -299,6 +385,7 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
               <PreferencesPanel
                 preferences={preferences}
                 tone={playback.tone}
+                onAutoOrganize={onAutoOrganize}
                 onSentence={onSentence}
                 onGlow={onGlow}
                 onTone={onTone}
@@ -364,6 +451,29 @@ export default function Drawer({ initialTab, library, playback, currentWork, cur
           <p className="root-path" title={library.root}><span>当前文件夹</span><b>{library.root}</b></p>
         </footer>
       </aside>
+      {pendingDelete && (
+        <div
+          className="delete-layer"
+          onPointerDown={(event) => {
+            if (event.target === event.currentTarget && !deleting) setPendingDelete(null);
+          }}
+        >
+          <div className="delete-dialog" ref={deleteDialogRef} role="alertdialog" aria-modal="true" aria-labelledby="delete-dialog-title" aria-describedby="delete-dialog-description">
+            <div className="delete-mark" aria-hidden="true"><TrashIcon size={22} /></div>
+            <p className="delete-kicker">馆藏 · 从磁盘删除</p>
+            <h3 id="delete-dialog-title">永久删除这部作品？</h3>
+            <div className="delete-copy" id="delete-dialog-description">
+              <p>将删除 <strong>《{pendingDelete.title}》</strong> 的整个作品文件夹。</p>
+              <p>音频、插画、字幕、资料，以及文件夹里其他未显示的文件都会一并永久删除。不会进入回收站，也无法恢复。</p>
+              <p className="delete-kept">你写过的旁注和手账记录会保留。</p>
+            </div>
+            <div className="delete-actions">
+              <button ref={deleteCancelRef} type="button" className="delete-cancel" disabled={deleting} onClick={() => setPendingDelete(null)}>取消</button>
+              <button type="button" className="delete-confirm" disabled={deleting} onClick={() => { void confirmDelete(); }}>{deleting ? "正在删除…" : "永久删除"}</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

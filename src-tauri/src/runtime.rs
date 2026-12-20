@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 struct Inner {
@@ -89,6 +89,7 @@ struct LoopState {
 }
 
 static NOTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static DELETE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn tone_name(profile: u8) -> &'static str {
     if profile == PROFILE_ORIGINAL {
@@ -149,7 +150,7 @@ fn sentence_loop_view(data: &Data) -> SentenceLoopView {
     }
 }
 
-fn playback_view(data: &Data, params: &AudioParams) -> PlaybackView {
+fn playback_view(data: &Data, params: &AudioParams, audio_recovering: bool) -> PlaybackView {
     let work = data.works.get(data.work_index);
     let track = current_track(data);
     let phase = if data.works.is_empty() {
@@ -183,6 +184,7 @@ fn playback_view(data: &Data, params: &AudioParams) -> PlaybackView {
             None
         },
         error: data.error.clone(),
+        audio_recovering: data.playing && audio_recovering,
         storage_warning: data.storage_warning.clone(),
         floating: data.window_mode == WindowMode::Floating,
         window_mode: data.window_mode.as_str().into(),
@@ -196,6 +198,7 @@ fn preferences_view(prefs: &Persisted) -> PreferencesView {
         glow_intensity: prefs.glow_intensity,
         relief_enabled: prefs.relief_enabled,
         relief_depth: prefs.relief_depth,
+        auto_organize: prefs.auto_organize,
         sentence: SentenceSettings {
             before_ms: prefs.sentence_before_ms,
             after_ms: prefs.sentence_after_ms,
@@ -245,6 +248,16 @@ fn rescanned_loop_is_valid(
     duration_ms: f64,
 ) -> bool {
     state.is_none_or(|state| sentence_window(track, state.cue_index, prefs, duration_ms).is_some())
+}
+
+fn append_storage_warning(data: &mut Data, warning: &str) {
+    match data.storage_warning.as_mut() {
+        Some(existing) => {
+            existing.push(' ');
+            existing.push_str(warning);
+        }
+        None => data.storage_warning = Some(warning.to_string()),
+    }
 }
 
 impl Runtime {
@@ -344,7 +357,13 @@ impl Runtime {
                 .clone()
                 .map(PathBuf::from)
                 .unwrap_or(root);
-            runtime.inner.transfers.recover(&recovered);
+            let cleanup_warnings = runtime.inner.transfers.recover(&recovered);
+            if !cleanup_warnings.is_empty() {
+                let mut data = runtime.lock();
+                for warning in cleanup_warnings {
+                    append_storage_warning(&mut data, &warning);
+                }
+            }
         }
         runtime
     }
@@ -482,6 +501,7 @@ impl Runtime {
     ) -> Result<(), String> {
         let new_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let display_root = library::display_path(&new_root);
+        let resuming_saved_root = restore.is_some();
         let (mut scan_prefs, binding_cache, epoch, old_ids) = {
             let mut data = self.lock();
             self.flush_listening(&mut data);
@@ -553,6 +573,15 @@ impl Runtime {
                     return Ok(());
                 }
                 Err(message) => {
+                    // Deleting the last work can leave a readable, intentionally
+                    // empty root saved in settings. On a later launch that is
+                    // an empty library, not a folder failure. An explicit
+                    // rescan or choosing an empty folder still reports why it
+                    // has nothing to play.
+                    let calmly_empty = resuming_saved_root
+                        && data.works.is_empty()
+                        && message == library::NO_AUDIO_MESSAGE
+                        && new_root.is_dir();
                     // A failed folder change must not erase a library that is still playable.
                     // On a cold start there is nothing loaded, but the resume ids
                     // and position stay in prefs for when a removable/network
@@ -565,13 +594,17 @@ impl Runtime {
                         data.position_ms = 0.0;
                         data.duration_ms = 0.0;
                         data.prefs.root = Some(display_root);
-                        data.error = Some(message.clone());
+                        data.error = if calmly_empty {
+                            None
+                        } else {
+                            Some(message.clone())
+                        };
                         self.save(&mut data);
                     }
-                    if data.works.is_empty() {
+                    if data.works.is_empty() && !calmly_empty {
                         data.error = Some(message.clone());
                     }
-                    return Err(message);
+                    return if calmly_empty { Ok(()) } else { Err(message) };
                 }
             }
         }
@@ -658,8 +691,9 @@ impl Runtime {
     pub fn snapshot(&self) -> Snapshot {
         let data = self.lock();
         let params = self.inner.engine.params();
+        let audio_recovering = self.inner.engine.is_recovering();
         Snapshot {
-            playback: playback_view(&data, &params),
+            playback: playback_view(&data, &params, audio_recovering),
             library: if data.works.is_empty() {
                 None
             } else {
@@ -677,7 +711,11 @@ impl Runtime {
     pub fn emit(&self, app: &AppHandle) -> PlaybackView {
         let view = {
             let data = self.lock();
-            playback_view(&data, &self.inner.engine.params())
+            playback_view(
+                &data,
+                &self.inner.engine.params(),
+                self.inner.engine.is_recovering(),
+            )
         };
         let _ = app.emit("playback", &view);
         view
@@ -703,8 +741,20 @@ impl Runtime {
     }
 
     pub fn plan_transfer(&self, input: &str, option_id: &str) -> Result<TransferPlan, String> {
-        let root = self.transfer_root()?;
-        download::plan_work(&root, input, option_id)
+        let (root, auto_organize) =
+            {
+                let data = self.lock();
+                (
+                    data.prefs.root.clone().map(PathBuf::from).ok_or_else(|| {
+                        "先选一个有音频的聆听文件夹，再把作品拖进来。".to_string()
+                    })?,
+                    data.prefs.auto_organize,
+                )
+            };
+        if !root.is_dir() {
+            return Err("聆听文件夹现在打不开，先把收件台留在这里，重新选择文件夹后再试。".into());
+        }
+        download::plan_work(&root, input, option_id, auto_organize)
     }
 
     pub fn begin_transfer(
@@ -1110,7 +1160,11 @@ impl Runtime {
     fn snapshot_from(&self, data: &Data) -> Snapshot {
         Snapshot {
             playback: {
-                let mut view = playback_view(data, &self.inner.engine.params());
+                let mut view = playback_view(
+                    data,
+                    &self.inner.engine.params(),
+                    self.inner.engine.is_recovering(),
+                );
                 if data.playing && !data.works.is_empty() {
                     view.position_ms = self.inner.engine.position_ms().max(0.0).round() as u64;
                 }
@@ -1322,6 +1376,192 @@ impl Runtime {
         data.prefs.relief_depth = depth.clamp(0.0, 100.0);
         self.save(&mut data);
         Ok(self.snapshot_from(&data))
+    }
+
+    pub fn set_auto_organize(&self, enabled: bool) -> Result<Snapshot, String> {
+        let mut data = self.lock();
+        data.prefs.auto_organize = enabled;
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
+    /// Delete exactly the work the listener confirmed, addressed by the id in
+    /// the live library. Paths never come from the frontend.
+    ///
+    /// A child work is one folder directly inside the chosen listening root.
+    /// That folder is renamed into the app's incoming area first: the rename
+    /// is the commit point, so a locked or half-deleted directory can never
+    /// stay visible as a damaged work. Only app-owned staging is then removed.
+    pub fn delete_work(&self, id: &str) -> Result<crate::model::DeleteOutcome, String> {
+        let mut data = self.lock();
+        self.flush_listening(&mut data);
+        let index = data
+            .works
+            .iter()
+            .position(|work| work.id == id)
+            .ok_or_else(|| "这部作品已经不在馆藏里，可能刚刚被另一处操作移除了。".to_string())?;
+        let root_text = data
+            .prefs
+            .root
+            .clone()
+            .ok_or_else(|| "当前没有打开聆听文件夹。".to_string())?;
+        let root = std::fs::canonicalize(&root_text)
+            .map_err(|_| "聆听文件夹现在打不开，没有删除任何文件。".to_string())?;
+        let work = data.works[index].clone();
+        let target = std::fs::canonicalize(Path::new(&work.directory)).map_err(|_| {
+            "这部作品的文件夹已经不在原处，馆藏没有改动；点「重新扫描」更新后再试。".to_string()
+        })?;
+        if target == root {
+            return Err(
+                "整个聆听文件夹本身也是一部作品，不能当成普通作品删除。请在系统文件管理器里处理它，或把作品放进单独的子文件夹。"
+                    .into(),
+            );
+        }
+        if target.parent() != Some(root.as_path())
+            || !std::fs::metadata(&target)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        {
+            return Err("这部作品不在当前聆听文件夹的直接子目录里，为安全起见没有删除。".into());
+        }
+        let incoming = root.join(download::INCOMING_DIR);
+        std::fs::create_dir_all(&incoming)
+            .map_err(|error| format!("没能准备删除所需的临时位置，没有删除作品：{error}"))?;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tombstone = loop {
+            let candidate = incoming.join(format!(
+                "{}{}-{unique}-{}",
+                download::PENDING_DELETE_PREFIX,
+                std::process::id(),
+                DELETE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            if !candidate.exists() {
+                break candidate;
+            }
+        };
+        let deleting_current = index == data.work_index;
+        let was_playing = data.playing;
+        let resume_track = data.track_index;
+        let mut resume_position = if was_playing {
+            self.inner.engine.position_ms().max(0.0)
+        } else {
+            data.position_ms
+        };
+        let resume_loop = if deleting_current {
+            data.sentence_loop.take()
+        } else {
+            None
+        };
+        if resume_loop
+            .as_ref()
+            .is_some_and(|state| state.waiting_until.is_some())
+        {
+            // During a rest the decoder is already paused at its rear buffer
+            // edge. That is not the canonical spoken endpoint: the loop UI
+            // shows the window end saved with the waiting state. Reopen at
+            // that displayed position rather than carrying decoder overshoot
+            // into the next pass.
+            resume_position = data.position_ms;
+        }
+        let resume_breath_rest = data.breath_rest;
+        if deleting_current {
+            // Release the decoder and its file handle before the rename. The
+            // playback loop is paused until a remaining work is reopened. Keep
+            // its sentence state aside so a refused rename can put it back.
+            self.inner.engine.release();
+            data.playing = false;
+        }
+        if let Err(error) = std::fs::rename(&target, &tombstone) {
+            if deleting_current {
+                // Nothing changed on disk. Put the listener back where they
+                // were, including the same track and position where possible.
+                let waiting_in_loop = resume_loop
+                    .as_ref()
+                    .is_some_and(|state| state.waiting_until.is_some());
+                self.load_track_locked(
+                    &mut data,
+                    index,
+                    resume_track,
+                    was_playing && !waiting_in_loop,
+                    resume_position,
+                );
+                if data.error.is_none() {
+                    if waiting_in_loop && was_playing {
+                        // A sentence rest keeps playing intent but no output.
+                        // Reload paused, then restore the intent and its last
+                        // displayed breath without making a sound during rest.
+                        data.playing = true;
+                        data.last_listen_tick = Some(Instant::now());
+                        data.breath_rest = resume_breath_rest;
+                    }
+                    data.sentence_loop = resume_loop;
+                }
+            }
+            return Err(format!(
+                "没能删除《{}》：文件夹里有文件正被占用或没有写入权限（{error}）。作品还在原处，请关闭占用它的程序后再试。",
+                work.title
+            ));
+        }
+
+        let removed = data.works.remove(index);
+        for track in &removed.tracks {
+            data.prefs.played.remove(&track.id);
+            data.prefs.offsets.remove(&track.id);
+            data.prefs.bindings.remove(&track.id);
+            data.prefs.binding_names.remove(&track.id);
+            data.prefs.legacy_bindings.remove(&track.id);
+        }
+        data.prefs.artworks.remove(&removed.id);
+        data.prefs.legacy_artworks.remove(&removed.id);
+        if deleting_current {
+            if data.works.is_empty() {
+                data.work_index = 0;
+                data.track_index = 0;
+                data.position_ms = 0.0;
+                data.duration_ms = 0.0;
+                data.error = None;
+                data.breath_rest = 0.0;
+                data.last_listen_tick = Some(Instant::now());
+            } else {
+                let next_work = index.min(data.works.len().saturating_sub(1));
+                self.load_track_locked(&mut data, next_work, 0, false, 0.0);
+            }
+        } else if index < data.work_index {
+            data.work_index -= 1;
+        }
+        self.save(&mut data);
+        let snapshot = self.snapshot_from(&data);
+        drop(data);
+
+        // The work is already out of the library and its persisted selection
+        // points only at surviving files. Finishing the physical removal does
+        // not need to hold the runtime lock and interrupt other controls.
+        if let Err(error) = std::fs::remove_dir_all(&tombstone) {
+            let mut data = self.lock();
+            let warning = format!(
+                "《{}》已从馆藏删除，但原文件暂时没能全部清理（{error}）。下次启动会再试；如果仍然失败，请检查聆听文件夹的权限。",
+                removed.title
+            );
+            self.save(&mut data);
+            append_storage_warning(&mut data, &warning);
+            // The library change already committed. Return the refreshed
+            // snapshot with its warning rather than a command
+            // error: the confirmation must close for a removed work, while
+            // the alert still says that physical cleanup is incomplete.
+            return Ok(crate::model::DeleteOutcome {
+                snapshot: self.snapshot_from(&data),
+                cleanup_warning: Some(warning),
+            });
+        } else {
+            let _ = std::fs::remove_dir(&incoming);
+        }
+        Ok(crate::model::DeleteOutcome {
+            snapshot,
+            cleanup_warning: None,
+        })
     }
 
     pub fn add_note(&self, text: &str) -> Result<Snapshot, String> {
@@ -1721,12 +1961,11 @@ impl Runtime {
             return;
         }
         self.flush_listening(&mut data);
-        if self.inner.engine.take_output_error().is_some() {
-            data.position_ms = self.inner.engine.position_ms();
-            self.inner.engine.release();
+        if let Err(message) = self.inner.engine.maintain_output() {
             data.playing = false;
             data.sentence_loop = None;
-            data.error = Some("声音输出中断了。请检查耳机或扬声器，再点「再试一次」。".into());
+            data.position_ms = self.inner.engine.position_ms();
+            data.error = Some(message);
             self.save(&mut data);
         } else if data.playing {
             self.advance_sentence_loop(&mut data);
@@ -1766,7 +2005,11 @@ impl Runtime {
         if data.playing && data.last_save.elapsed() >= Duration::from_secs(4) {
             self.save(&mut data);
         }
-        let view = playback_view(&data, &self.inner.engine.params());
+        let view = playback_view(
+            &data,
+            &self.inner.engine.params(),
+            self.inner.engine.is_recovering(),
+        );
         drop(data);
         let _ = app.emit("playback", &view);
     }
@@ -1930,5 +2173,47 @@ mod tests {
             assert!(name == "original" || name == "tuned");
             assert!(!name.contains("asmr") && !name.contains("人声"));
         }
+    }
+
+    #[test]
+    fn saved_empty_root_reopens_calm_but_explicit_empty_folder_still_explains_error() {
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!(
+            "muran-v132-saved-empty-root-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("emptied-listening-root");
+        fs::create_dir_all(&root).unwrap();
+        let saved_root = library::display_path(&fs::canonicalize(&root).unwrap());
+        let app_data = base.join("saved");
+        let mut prefs = Persisted::default();
+        prefs.root = Some(saved_root.clone());
+        prefs.write(&app_data).unwrap();
+
+        let restored = Runtime::new(Some(app_data));
+        let snapshot = restored.snapshot();
+        assert!(snapshot.library.is_none());
+        assert_eq!(snapshot.playback.phase, "empty");
+        assert_eq!(snapshot.playback.error, None);
+        {
+            let data = restored.lock();
+            assert!(data.works.is_empty());
+            assert_eq!(data.prefs.root.as_deref(), Some(saved_root.as_str()));
+        }
+        drop(restored);
+
+        let manual = Runtime::new(Some(base.join("fresh")));
+        assert_eq!(
+            manual.open_root(&root, None).unwrap_err(),
+            library::NO_AUDIO_MESSAGE
+        );
+        assert_eq!(
+            manual.lock().error.as_deref(),
+            Some(library::NO_AUDIO_MESSAGE)
+        );
+        drop(manual);
+        let _ = fs::remove_dir_all(&base);
     }
 }

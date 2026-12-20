@@ -1,7 +1,9 @@
 import {
   auraRadiusForPaintedWidth,
   clampReliefDepth,
+  criticallyDampedStep,
   lampFromPointer,
+  localLightWeight,
   normalizeDirection,
   paintedRectFor,
   PULL_DEPTH,
@@ -37,6 +39,16 @@ const PULL_RADIUS = PULL_RADIUS_FRACTION;
 const LUT_SIZE = 4096;
 const LUT_LAST = LUT_SIZE - 1;
 const DEFAULT_LAMP = Float32Array.from(normalizeDirection(-0.43, -0.61, 0.665));
+// The picture keeps one fixed base light. A pointer only mixes part of a
+// second light into the small pool where its lens and aura already live.
+// Leaving the rest of the picture on the same illumination avoids the whole
+// artwork's highlights and shadows sweeping whenever the hand moves.
+const POINTER_LIGHT_MIX = 0.62;
+const LIGHT_SMOOTH_TIME = 0.12;
+const MOTION_EPSILON = 0.0005;
+const MOTION_VELOCITY_EPSILON = 0.001;
+const POSITION_EPSILON = 0.02;
+const MAX_FRAME_SECONDS = 0.05;
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 
 export type ReliefDiagnostics = {
@@ -158,15 +170,19 @@ export class ReliefEngine {
 
   private readonly lamp = Float32Array.from(DEFAULT_LAMP);
   private readonly targetLamp = Float32Array.from(DEFAULT_LAMP);
+  private readonly lampVelocity = new Float32Array(3);
   private gravityX = 0;
   private gravityY = 0;
   private targetGravityX = 0;
   private targetGravityY = 0;
+  private gravityVelocityX = 0;
+  private gravityVelocityY = 0;
   private gravityStrength = 0;
+  private gravityStrengthVelocity = 0;
   private targetPull = 0;
   private lastWarpPull = 0;
   private lastWarpEdgeClamps = 0;
-  private returning = false;
+  private lastMotionAt = 0;
   private pendingFrame = 0;
   private pendingAuraFrame = 0;
   private auraRadius = 100;
@@ -179,6 +195,8 @@ export class ReliefEngine {
   private normalsX: Float32Array | null = null;
   private normalsY: Float32Array | null = null;
   private normalsZ: Float32Array | null = null;
+  private baseShades: Float32Array | null = null;
+  private baseLit: ImageData | null = null;
   private litImage: ImageData | null = null;
   private output: ImageData | null = null;
   private gammaLut: Uint8Array | null = null;
@@ -193,15 +211,18 @@ export class ReliefEngine {
     if (!ctx) throw new Error("Canvas 2D unavailable");
     this.ctx = ctx;
 
-    canvas.addEventListener("pointermove", this.onPointer);
     canvas.addEventListener("pointerdown", this.onPointer);
-    canvas.addEventListener("pointerleave", this.onPointerRelease);
-    canvas.addEventListener("pointercancel", this.onPointerRelease);
-    canvas.addEventListener("pointerup", this.onPointerRelease);
     canvas.addEventListener("animationend", this.onAnimationEnd);
+    // Track on the window so passing over overlaid captions is a continuous
+    // move over the same artwork, not a pointerleave followed by a new entry.
+    // onPointer still admits only artwork pixels and the caption itself.
+    window.addEventListener("pointermove", this.onPointer, { passive: true });
+    window.addEventListener("pointerup", this.onPointerEnd);
+    window.addEventListener("pointercancel", this.onPointerEnd);
     window.addEventListener("pointerout", this.onWindowPointerOut);
     window.addEventListener("blur", this.onWindowBlur);
     window.addEventListener("resize", this.onAnimationEnd, { passive: true });
+    this.reducedMotion.addEventListener("change", this.onReducedMotionChange);
   }
 
   async load(url: string): Promise<void> {
@@ -306,10 +327,8 @@ export class ReliefEngine {
     this.depth = depth;
     if (!this.ready || this.destroyed) return;
     if (depth <= 0) {
-      this.targetPull = 0;
-      this.gravityStrength = 0;
+      this.settleAtRest();
       this.lastWarpPull = 0;
-      this.canvas.classList.remove("is-awake");
     } else {
       this.buildNormals(depth / DEFAULT_DEPTH);
     }
@@ -325,15 +344,15 @@ export class ReliefEngine {
     this.pendingAuraFrame = 0;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.canvas.removeEventListener("pointermove", this.onPointer);
     this.canvas.removeEventListener("pointerdown", this.onPointer);
-    this.canvas.removeEventListener("pointerleave", this.onPointerRelease);
-    this.canvas.removeEventListener("pointercancel", this.onPointerRelease);
-    this.canvas.removeEventListener("pointerup", this.onPointerRelease);
     this.canvas.removeEventListener("animationend", this.onAnimationEnd);
+    window.removeEventListener("pointermove", this.onPointer);
+    window.removeEventListener("pointerup", this.onPointerEnd);
+    window.removeEventListener("pointercancel", this.onPointerEnd);
     window.removeEventListener("pointerout", this.onWindowPointerOut);
     window.removeEventListener("blur", this.onWindowBlur);
     window.removeEventListener("resize", this.onAnimationEnd);
+    this.reducedMotion.removeEventListener("change", this.onReducedMotionChange);
     this.canvas.classList.remove("is-awake");
     if (window.__MURAN_RELIEF__ === this.diagnostics) delete window.__MURAN_RELIEF__;
   }
@@ -398,6 +417,45 @@ export class ReliefEngine {
     this.normalsX = nx;
     this.normalsY = ny;
     this.normalsZ = nz;
+    this.buildBaseLight(nx, ny, nz);
+  }
+
+  /**
+   * Cache the ordinary illumination. It is the resting appearance and the
+   * stable background every pointer frame starts from. Only the small,
+   * feathered pointer pool is then rewritten with the secondary light.
+   */
+  private buildBaseLight(nx: Float32Array, ny: Float32Array, nz: Float32Array): void {
+    const lin = this.sourceLinear;
+    const raw = this.originalImage?.data;
+    const lut = this.gammaLut;
+    if (!lin || !raw || !lut) return;
+    const N = this.N;
+    const shades = new Float32Array(N);
+    const base = this.ctx.createImageData(this.W, this.H);
+    const bytes = base.data;
+    const lx = DEFAULT_LAMP[0];
+    const ly = DEFAULT_LAMP[1];
+    const lz = DEFAULT_LAMP[2];
+    const invLz = 1 / lz;
+    for (let i = 0, j = 0, k = 0; i < N; i++, j += 3, k += 4) {
+      const ndl = nx[i] * lx + ny[i] * ly + nz[i] * lz;
+      let sh = ndl > 0 ? 1 + GAIN * (ndl * invLz - 1) : 1 - GAIN;
+      if (sh < FLOOR) sh = FLOOR;
+      shades[i] = sh;
+      let r = (lin[j] * sh * LUT_LAST + 0.5) | 0;
+      let g = (lin[j + 1] * sh * LUT_LAST + 0.5) | 0;
+      let b = (lin[j + 2] * sh * LUT_LAST + 0.5) | 0;
+      if (r > LUT_LAST) r = LUT_LAST;
+      if (g > LUT_LAST) g = LUT_LAST;
+      if (b > LUT_LAST) b = LUT_LAST;
+      bytes[k] = lut[r];
+      bytes[k + 1] = lut[g];
+      bytes[k + 2] = lut[b];
+      bytes[k + 3] = raw[k + 3];
+    }
+    this.baseShades = shades;
+    this.baseLit = base;
   }
 
   private draw(): void {
@@ -419,37 +477,60 @@ export class ReliefEngine {
     const nx = this.normalsX;
     const ny = this.normalsY;
     const nz = this.normalsZ;
-    if (!lit || !output || !lut || !lin || !nx || !ny || !nz) return;
+    const base = this.baseLit;
+    const baseShades = this.baseShades;
+    if (!lit || !output || !lut || !lin || !nx || !ny || !nz || !base || !baseShades) return;
     const W = this.W;
     const H = this.H;
     const N = this.N;
     const d = lit.data;
     const raw = original.data;
     const t0 = performance.now();
-    const lx = this.lamp[0];
-    const ly = this.lamp[1];
-    const lz = this.lamp[2];
-    const invLz = 1 / lz;
-    for (let i = 0, j = 0, a = 3; i < N; i++, j += 3, a += 4) {
-      const ndl = nx[i] * lx + ny[i] * ly + nz[i] * lz;
-      let sh = ndl > 0 ? 1 + GAIN * (ndl * invLz - 1) : 1 - GAIN;
-      if (sh < FLOOR) sh = FLOOR;
-      let r = (lin[j] * sh * LUT_LAST + 0.5) | 0;
-      let g = (lin[j + 1] * sh * LUT_LAST + 0.5) | 0;
-      let b = (lin[j + 2] * sh * LUT_LAST + 0.5) | 0;
-      if (r > LUT_LAST) r = LUT_LAST;
-      if (g > LUT_LAST) g = LUT_LAST;
-      if (b > LUT_LAST) b = LUT_LAST;
-      const k = i << 2;
-      d[k] = lut[r];
-      d[k + 1] = lut[g];
-      d[k + 2] = lut[b];
-      // Keep the original alpha. Transparent artwork stays transparent over
-      // the same dark room / poster backing as the ordinary <img>.
-      d[a] = raw[a];
-    }
-
     const pull = this.gravityStrength * Math.min(1, this.depth / DEFAULT_DEPTH);
+    // Every frame starts with the same picture-wide illumination. This also
+    // erases last frame's local pool as it moves; no old highlight lingers.
+    d.set(base.data);
+    const poolStrength = pull * POINTER_LIGHT_MIX;
+    const poolRadius = W * PULL_RADIUS;
+    const r2max = poolRadius * poolRadius;
+    if (poolStrength > MOTION_EPSILON) {
+      const cx = this.gravityX;
+      const cy = this.gravityY;
+      const left = Math.max(0, Math.floor(cx - poolRadius));
+      const right = Math.min(W - 1, Math.ceil(cx + poolRadius));
+      const top = Math.max(0, Math.floor(cy - poolRadius));
+      const bottom = Math.min(H - 1, Math.ceil(cy + poolRadius));
+      const lx = this.lamp[0];
+      const ly = this.lamp[1];
+      const lz = this.lamp[2];
+      const invLz = 1 / lz;
+      for (let y = top; y <= bottom; y++) {
+        const dy = y - cy;
+        for (let x = left; x <= right; x++) {
+          const dx = x - cx;
+          const weight = localLightWeight(dx * dx + dy * dy, r2max, poolStrength);
+          if (weight <= 0) continue;
+          const i = y * W + x;
+          const ndl = nx[i] * lx + ny[i] * ly + nz[i] * lz;
+          let pointerShade = ndl > 0 ? 1 + GAIN * (ndl * invLz - 1) : 1 - GAIN;
+          if (pointerShade < FLOOR) pointerShade = FLOOR;
+          const sh = baseShades[i] + (pointerShade - baseShades[i]) * weight;
+          const j = i * 3;
+          const k = i << 2;
+          let r = (lin[j] * sh * LUT_LAST + 0.5) | 0;
+          let g = (lin[j + 1] * sh * LUT_LAST + 0.5) | 0;
+          let b = (lin[j + 2] * sh * LUT_LAST + 0.5) | 0;
+          if (r > LUT_LAST) r = LUT_LAST;
+          if (g > LUT_LAST) g = LUT_LAST;
+          if (b > LUT_LAST) b = LUT_LAST;
+          d[k] = lut[r];
+          d[k + 1] = lut[g];
+          d[k + 2] = lut[b];
+          // Transparent artwork keeps its original alpha over the dark room.
+          d[k + 3] = raw[k + 3];
+        }
+      }
+    }
     this.lastWarpPull = pull < 0.0005 ? 0 : pull;
     if (pull < 0.0005) {
       this.lastWarpEdgeClamps = 0;
@@ -457,7 +538,6 @@ export class ReliefEngine {
     } else {
       const src = d;
       const dst = output.data;
-      const r2max = this.W * PULL_RADIUS * (this.W * PULL_RADIUS);
       const invR2 = 1 / r2max;
       const cx = this.gravityX;
       const cy = this.gravityY;
@@ -532,66 +612,151 @@ export class ReliefEngine {
   private readonly tick = (): void => {
     this.pendingFrame = 0;
     if (!this.ready || this.destroyed) return;
+    if (this.reducedMotion.matches) {
+      // Respect the stillness preference as a state, not only as a different
+      // easing speed: no pointer transition animates through.
+      this.settleAtRest();
+      this.draw();
+      this.updateAuraLight();
+      this.lastMotionAt = 0;
+      return;
+    }
+    const now = performance.now();
+    const delta = this.lastMotionAt === 0
+      ? 1 / 60
+      : Math.min(MAX_FRAME_SECONDS, Math.max(1 / 1000, (now - this.lastMotionAt) / 1000));
+    this.lastMotionAt = now;
     let again = false;
-    const reduced = this.reducedMotion.matches;
-    if (this.returning) {
-      let far = 0;
-      for (let i = 0; i < 3; i++) {
-        this.lamp[i] += (this.targetLamp[i] - this.lamp[i]) * 0.18;
-        far = Math.max(far, Math.abs(this.targetLamp[i] - this.lamp[i]));
-      }
-      if (far < 0.0015 || reduced) {
-        this.lamp.set(this.targetLamp);
-        this.returning = false;
-      } else {
-        again = true;
+
+    let [strength, strengthVelocity] = criticallyDampedStep(
+      this.gravityStrength, this.gravityStrengthVelocity, this.targetPull, delta, LIGHT_SMOOTH_TIME,
+    );
+    if (Math.abs(strength - this.targetPull) <= MOTION_EPSILON && Math.abs(strengthVelocity) <= MOTION_VELOCITY_EPSILON) {
+      strength = this.targetPull;
+      strengthVelocity = 0;
+    } else {
+      again = true;
+    }
+    this.gravityStrength = strength;
+    this.gravityStrengthVelocity = strengthVelocity;
+
+    let lampAtTarget = true;
+    for (let i = 0; i < 3; i++) {
+      const [position, velocity] = criticallyDampedStep(
+        this.lamp[i], this.lampVelocity[i], this.targetLamp[i], delta, LIGHT_SMOOTH_TIME,
+      );
+      this.lamp[i] = position;
+      this.lampVelocity[i] = velocity;
+      if (Math.abs(position - this.targetLamp[i]) > MOTION_EPSILON || Math.abs(velocity) > MOTION_VELOCITY_EPSILON) {
+        lampAtTarget = false;
       }
     }
+    if (lampAtTarget) {
+      this.lamp.set(this.targetLamp);
+      this.lampVelocity.fill(0);
+    } else {
+      again = true;
+    }
 
-    if (reduced) {
-      this.gravityStrength = this.targetPull;
+    let [gx, gvx] = criticallyDampedStep(
+      this.gravityX, this.gravityVelocityX, this.targetGravityX, delta, LIGHT_SMOOTH_TIME,
+    );
+    let [gy, gvy] = criticallyDampedStep(
+      this.gravityY, this.gravityVelocityY, this.targetGravityY, delta, LIGHT_SMOOTH_TIME,
+    );
+    if (Math.abs(gx - this.targetGravityX) <= POSITION_EPSILON) {
+      gx = this.targetGravityX;
+      gvx = 0;
+    }
+    if (Math.abs(gy - this.targetGravityY) <= POSITION_EPSILON) {
+      gy = this.targetGravityY;
+      gvy = 0;
+    }
+    this.gravityX = gx;
+    this.gravityVelocityX = gvx;
+    this.gravityY = gy;
+    this.gravityVelocityY = gvy;
+    if (gvx !== 0 || gvy !== 0) again = true;
+
+    if (this.targetPull === 0 && this.gravityStrength === 0) {
+      // Nothing is visible now. Finish retiring the transient values so the
+      // next visit starts cleanly at its new pointer position.
+      this.lamp.set(DEFAULT_LAMP);
+      this.targetLamp.set(DEFAULT_LAMP);
+      this.lampVelocity.fill(0);
       this.gravityX = this.targetGravityX;
       this.gravityY = this.targetGravityY;
-    } else {
-      this.gravityStrength += (this.targetPull - this.gravityStrength) * 0.2;
-      if (Math.abs(this.targetPull - this.gravityStrength) < 0.002) this.gravityStrength = this.targetPull;
-      else again = true;
-      this.gravityX += (this.targetGravityX - this.gravityX) * 0.32;
-      this.gravityY += (this.targetGravityY - this.gravityY) * 0.32;
-      if (this.targetPull === 1) {
-        if (Math.abs(this.targetGravityX - this.gravityX) < 0.05 && Math.abs(this.targetGravityY - this.gravityY) < 0.05) {
-          this.gravityX = this.targetGravityX;
-          this.gravityY = this.targetGravityY;
-        } else {
-          again = true;
-        }
-      }
+      this.gravityVelocityX = 0;
+      this.gravityVelocityY = 0;
+      again = false;
     }
     this.draw();
     this.updateAuraLight();
-    if (again) this.schedule();
+    if (again) {
+      this.schedule();
+    } else {
+      this.lastMotionAt = 0;
+    }
   };
 
+  private readonly onReducedMotionChange = (): void => {
+    if (!this.ready || this.destroyed || !this.reducedMotion.matches) return;
+    // The OS preference can change while a settled pointer light is still on
+    // screen. No animation is pending then, so settle on this event instead of
+    // waiting for a pointer move that reduced mode deliberately ignores.
+    if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
+    this.pendingFrame = 0;
+    this.settleAtRest();
+    this.draw();
+    this.updateAuraLight();
+    this.lastMotionAt = 0;
+  };
+
+  private settleAtRest(): void {
+    this.targetPull = 0;
+    this.gravityStrength = 0;
+    this.gravityStrengthVelocity = 0;
+    this.targetLamp.set(DEFAULT_LAMP);
+    this.lamp.set(DEFAULT_LAMP);
+    this.lampVelocity.fill(0);
+    this.gravityX = this.targetGravityX = this.W / 2;
+    this.gravityY = this.targetGravityY = this.H / 2;
+    this.gravityVelocityX = 0;
+    this.gravityVelocityY = 0;
+    this.canvas.classList.remove("is-awake");
+  }
+
+  private canBeOverArtwork(target: EventTarget | null): boolean {
+    if (target === this.canvas) return true;
+    // Captions are deliberately transparent to the pointer: moving over the
+    // words is still moving over the same picture underneath.
+    return target instanceof Element && target.closest(".caption-card") !== null;
+  }
+
   private readonly onPointer = (event: PointerEvent): void => {
-    if (!this.ready || this.destroyed || !event.isPrimary) return;
+    if (!this.ready || this.destroyed || !event.isPrimary || this.reducedMotion.matches) return;
+    if (!this.canBeOverArtwork(event.target)) {
+      this.release();
+      return;
+    }
     const rect = this.canvas.getBoundingClientRect();
     const point = reliefPointFromPointer(event.clientX, event.clientY, rect, this.W, this.H, this.fit);
     if (!point) {
-      // Touch capture can deliver moves beyond the picture; mouse moves stop
-      // at pointerleave instead. Releasing here keeps both paths honest.
-      if (event.pointerType === "touch") this.release();
+      this.release();
       return;
     }
     const nx = (event.clientX - rect.left) / rect.width;
     const ny = (event.clientY - rect.top) / rect.height;
     const nextLamp = lampFromPointer(nx, ny);
     this.targetLamp.set(nextLamp);
-    this.lamp.set(nextLamp);
-    this.returning = false;
     if (this.depth > 0) {
-      if (this.targetPull === 0) {
+      if (this.targetPull === 0 && this.gravityStrength === 0) {
+        // The pool is completely invisible, so its new starting point cannot
+        // flash. While any light remains it glides from where it actually is.
         this.gravityX = point[0];
         this.gravityY = point[1];
+        this.gravityVelocityX = 0;
+        this.gravityVelocityY = 0;
       }
       this.targetGravityX = point[0];
       this.targetGravityY = point[1];
@@ -602,8 +767,10 @@ export class ReliefEngine {
     this.schedule();
   };
 
-  private readonly onPointerRelease = (): void => {
-    this.release();
+  private readonly onPointerEnd = (event: PointerEvent): void => {
+    // A mouse click (for example looping a caption) does not end illumination;
+    // leaving the artwork or releasing a touch/pen contact does.
+    if (event.pointerType !== "mouse") this.release();
   };
 
   private release(): void {
@@ -613,16 +780,18 @@ export class ReliefEngine {
     this.canvas.classList.remove("is-awake");
     if (this.depth <= 0) return;
     if (this.reducedMotion.matches) {
-      this.lamp.set(DEFAULT_LAMP);
-      this.returning = false;
-    } else {
-      this.returning = true;
+      this.settleAtRest();
+      this.draw();
+      this.updateAuraLight();
+      this.lastMotionAt = 0;
+      return;
     }
     this.schedule();
   }
 
   private readonly onWindowPointerOut = (event: PointerEvent): void => {
-    if (!event.relatedTarget) this.release();
+    if (event.relatedTarget) return;
+    this.release();
   };
 
   private readonly onWindowBlur = (): void => {
@@ -697,5 +866,7 @@ export class ReliefEngine {
     this.aura.style.setProperty("--relief-aura-x", `${this.auraX.toFixed(1)}px`);
     this.aura.style.setProperty("--relief-aura-y", `${this.auraY.toFixed(1)}px`);
     this.aura.style.setProperty("--relief-aura-r", `${this.auraRadius}px`);
+    const strength = this.gravityStrength * Math.min(1, this.depth / DEFAULT_DEPTH);
+    this.aura.style.setProperty("--relief-aura-strength", strength.toFixed(4));
   }
 }

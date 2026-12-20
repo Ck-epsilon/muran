@@ -56,6 +56,7 @@ export const MaximizeIcon = (props: IconProps) => <Svg {...props}><rect x="6" y=
 export const CloseIcon = (props: IconProps) => <Svg {...props}><path d="m6.5 6.5 11 11m0-11-11 11" /></Svg>;
 export const FolderIcon = (props: IconProps) => <Svg {...props}><path d="M3.5 7.8a1 1 0 0 1 1-1h5l1.8 2h8.2a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1Z" /><path d="M3.5 10h17" /></Svg>;
 export const RefreshIcon = (props: IconProps) => <Svg {...props}><path d="M19.3 8.2A8 8 0 1 0 20 14M19.3 4.6v3.8h-3.8" /></Svg>;
+export const TrashIcon = (props: IconProps) => <Svg {...props}><path d="M4.5 7h15M9.3 7V4.8h5.4V7M6.8 7l.8 12.2h8.8L17.2 7M10 10.5v5.2M14 10.5v5.2" /></Svg>;
 export const UpdateIcon = (props: IconProps) => <Svg {...props}><path d="M12 3.7v9.6m-3.8-3.6L12 13.5l3.8-3.8M5.2 16.6v1.5c0 1.1.9 2 2 2h9.6c1.1 0 2-.9 2-2v-1.5" /></Svg>;
 export const ArrowIcon = (props: IconProps) => <Svg {...props}><path d="M4 12h15m-5.5-5.5L19 12l-5.5 5.5" /></Svg>;
 export const SyncIcon = (props: IconProps) => <Svg {...props}><path d="M4 8h13m-3-3 3 3-3 3M20 16H7m3-3-3 3 3 3" /></Svg>;

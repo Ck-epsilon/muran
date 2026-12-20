@@ -624,6 +624,8 @@ fn build_work(
     })
 }
 
+pub const NO_AUDIO_MESSAGE: &str = "这里还没有可播放的音频";
+
 pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<LibraryView, String> {
     if !root.is_dir() {
         return Err("这个文件夹现在不可用".into());
@@ -678,7 +680,7 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
         works[0].title = file_name(&root);
     }
     if works.is_empty() {
-        return Err("这里还没有可播放的音频".into());
+        return Err(NO_AUDIO_MESSAGE.into());
     }
     Ok(LibraryView {
         root: root_text,

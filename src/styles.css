@@ -168,15 +168,14 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
    centre. */
 .art-poster-wrap:has(> img.art-poster) > canvas.relief-canvas { position: absolute; visibility: hidden; pointer-events: none; }
 .relief-aura {
-  --relief-aura-x: 50%; --relief-aura-y: 50%; --relief-aura-r: 140px;
+  --relief-aura-x: 50%; --relief-aura-y: 50%; --relief-aura-r: 140px; --relief-aura-strength: 0;
   position: absolute; pointer-events: none; overflow: hidden; border-radius: 5px;
-  opacity: 0; transition: opacity 0.32s var(--ease); mix-blend-mode: screen;
+  opacity: var(--relief-aura-strength); transition: none; mix-blend-mode: screen;
   background:
     radial-gradient(circle var(--relief-aura-r) at var(--relief-aura-x) var(--relief-aura-y), rgba(255, 240, 207, 0.22) 0%, rgba(255, 225, 177, 0.115) 16%, rgba(244, 206, 188, 0.042) 40%, transparent 68%),
     radial-gradient(circle calc(var(--relief-aura-r) * 0.62) at var(--relief-aura-x) var(--relief-aura-y), transparent 51%, rgba(255, 234, 199, 0.065) 61%, transparent 74%);
 }
 .relief-aura.is-cover { border-radius: 0; }
-.relief-canvas.is-awake + .relief-aura { opacity: 1; }
 /* A cover canvas is deliberately wider than the frame. Clip it without a
    scrollport so focus/scrollIntoView can never drift the whole room. */
 .room:has(.relief-canvas) { overflow: clip; }
@@ -227,6 +226,9 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
 .playback-error strong { display: block; font-size: 13px; font-weight: 550; color: #ffe9df; margin-bottom: 4px; }
 .playback-error p { margin: 0; color: rgba(249, 217, 204, 0.65); font-size: 11.5px; line-height: 1.6; max-width: 430px; }
 .error-actions { display: flex; align-items: center; gap: 8px; }
+.playback-recovering { position: absolute; z-index: 32; left: 50%; bottom: calc(var(--dock-height) + 44px); transform: translateX(-50%); width: max-content; max-width: calc(100% - 48px); padding: 13px 19px; background: rgba(38, 18, 25, 0.93); border: 1px solid rgba(235, 162, 142, 0.24); border-radius: 15px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.34); backdrop-filter: blur(22px); }
+.playback-recovering strong { display: block; font-size: 12.5px; font-weight: 550; color: #ffe9df; margin-bottom: 3px; }
+.playback-recovering p { margin: 0; color: rgba(249, 217, 204, 0.65); font-size: 11.5px; line-height: 1.6; }
 .solid-small, .quiet-small { height: 32px; padding: 0 12px; border-radius: 9px; font-size: 11.5px; }
 .solid-small { color: #2d171e; background: #ebc8a5; font-weight: 560; }
 .solid-small:hover { background: #ffe0be; }
@@ -383,6 +385,31 @@ input[type="range"]:focus-visible { outline-offset: 4px; border-radius: 7px; }
 .work-row > svg { color: rgba(247, 224, 201, 0.26); flex-shrink: 0; transition: color 0.18s, transform 0.18s; }
 .work-row:hover > svg { color: rgba(240, 201, 165, 0.66); transform: translateX(2px); }
 .work-row.active > svg { color: #dda981; }
+.work-item { display: flex; align-items: center; min-width: 0; border: 1px solid transparent; border-radius: 13px; transition: background 0.18s, border-color 0.18s; }
+.work-item:hover { background: rgba(255, 238, 217, 0.047); }
+.work-item.active { background: linear-gradient(95deg, rgba(204, 148, 114, 0.12), rgba(204, 148, 114, 0.025)); border-color: rgba(222, 176, 141, 0.135); }
+.work-item > .work-row { flex: 1; width: auto; min-width: 0; border-radius: 11px; }
+.work-item > .work-row:hover, .work-item > .work-row.active { background: transparent; border-color: transparent; }
+.work-delete { display: grid; place-items: center; width: 31px; height: 34px; margin-right: 4px; flex-shrink: 0; border-radius: 9px; color: rgba(247, 211, 189, 0.30); transition: color 0.18s, background 0.18s; }
+.work-item:hover .work-delete, .work-delete:focus-visible { color: rgba(247, 190, 165, 0.72); }
+.work-delete:hover:not(:disabled), .work-delete:focus-visible { color: #ffd5c4; background: rgba(156, 63, 58, 0.32); }
+.work-delete:disabled { opacity: 0.22; cursor: not-allowed; }
+.delete-layer { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(7, 4, 6, 0.74); backdrop-filter: blur(8px); animation: scrim-in 0.22s ease both; }
+.delete-dialog { width: min(430px, 100%); max-height: calc(100vh - 48px); overflow-y: auto; padding: 28px 29px 24px; color: var(--paper); background: linear-gradient(155deg, #2c1922 0%, #1b1016 72%); border: 1px solid rgba(244, 188, 161, 0.23); border-radius: 19px; box-shadow: 0 32px 95px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 238, 219, 0.065); animation: close-card-in 0.24s var(--ease) both; }
+.delete-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 16px; border-radius: 13px; color: #ffc7ad; background: rgba(163, 69, 60, 0.22); border: 1px solid rgba(255, 171, 147, 0.16); }
+.delete-kicker { color: #dba285; font-size: 10.5px; line-height: 1.6; letter-spacing: 0.12em; }
+.delete-dialog h3 { margin-top: 5px; color: #fff0e1; font-family: "Songti SC", "STSong", "SimSun", serif; font-size: 24px; font-weight: 600; line-height: 1.42; letter-spacing: 0.025em; }
+.delete-copy { margin-top: 14px; color: rgba(252, 230, 213, 0.70); font-size: 12.5px; line-height: 1.85; }
+.delete-copy p + p { margin-top: 9px; }
+.delete-copy strong { color: #ffe7d0; font-weight: 550; overflow-wrap: anywhere; }
+.delete-copy .delete-kept { padding-top: 11px; border-top: 1px solid rgba(255, 233, 211, 0.09); color: rgba(246, 211, 184, 0.68); font-size: 11.5px; }
+.delete-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 23px; }
+.delete-actions button { height: 37px; padding: 0 18px; border-radius: 10px; font-size: 12px; letter-spacing: 0.04em; transition: background 0.18s, border-color 0.18s, opacity 0.18s; }
+.delete-cancel { color: rgba(255, 237, 220, 0.86); border: 1px solid rgba(255, 227, 204, 0.17); background: rgba(255, 237, 217, 0.055); }
+.delete-cancel:hover:not(:disabled), .delete-cancel:focus-visible { background: rgba(255, 237, 217, 0.11); border-color: rgba(255, 227, 204, 0.29); }
+.delete-confirm { color: #fff0e7; border: 1px solid rgba(255, 184, 156, 0.25); background: rgba(147, 56, 51, 0.78); }
+.delete-confirm:hover:not(:disabled), .delete-confirm:focus-visible { background: rgba(174, 66, 58, 0.92); border-color: rgba(255, 197, 175, 0.36); }
+.delete-actions button:disabled { opacity: 0.55; cursor: wait; }
 .drawer-foot { flex-shrink: 0; padding: 14px 20px 17px; border-top: 1px solid rgba(255, 232, 209, 0.085); background: rgba(10, 6, 9, 0.25); }
 .drawer-actions { display: flex; align-items: center; gap: 7px; }
 .folder-action, .rescan-action { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 11px; border-radius: 9px; font-size: 11.5px; letter-spacing: 0.02em; transition: background 0.18s, border-color 0.18s, color 0.18s; white-space: nowrap; }

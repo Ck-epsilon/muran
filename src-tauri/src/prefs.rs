@@ -26,6 +26,9 @@ fn default_relief_enabled() -> bool {
 fn default_relief_depth() -> f32 {
     65.0
 }
+fn default_auto_organize() -> bool {
+    true
+}
 fn default_before_ms() -> u32 {
     250
 }
@@ -81,6 +84,11 @@ pub struct Persisted {
     pub relief_enabled: bool,
     #[serde(default = "default_relief_depth")]
     pub relief_depth: f32,
+    /// New receipts are filed into role folders unless the listener turns
+    /// this off. Existing works and receipts already in progress keep their
+    /// own layout: this preference only chooses the plan for a new receipt.
+    #[serde(default = "default_auto_organize")]
+    pub auto_organize: bool,
     #[serde(default = "default_before_ms")]
     pub sentence_before_ms: u32,
     #[serde(default = "default_after_ms")]
@@ -116,6 +124,7 @@ impl Default for Persisted {
             glow_intensity: default_glow_intensity(),
             relief_enabled: default_relief_enabled(),
             relief_depth: default_relief_depth(),
+            auto_organize: default_auto_organize(),
             sentence_before_ms: default_before_ms(),
             sentence_after_ms: default_after_ms(),
             sentence_pause_ms: default_pause_ms(),
@@ -401,6 +410,7 @@ mod tests {
         assert_eq!(old.glow_intensity, 0.55);
         assert!(old.relief_enabled);
         assert_eq!(old.relief_depth, 65.0);
+        assert!(old.auto_organize);
         assert_eq!(old.sentence_before_ms, 250);
         assert_eq!(old.sentence_after_ms, 400);
         assert_eq!(old.sentence_pause_ms, 800);
@@ -412,6 +422,7 @@ mod tests {
         assert_eq!(defaults.glow_intensity, 0.55);
         assert!(defaults.relief_enabled);
         assert_eq!(defaults.relief_depth, 65.0);
+        assert!(defaults.auto_organize);
         assert_eq!(defaults.sentence_before_ms, 250);
         assert_eq!(defaults.sentence_after_ms, 400);
         assert_eq!(defaults.sentence_pause_ms, 800);
@@ -446,6 +457,7 @@ mod tests {
         prefs.glow_intensity = 0.8;
         prefs.relief_enabled = false;
         prefs.relief_depth = 42.0;
+        prefs.auto_organize = false;
         prefs.sentence_before_ms = 400;
         prefs.sentence_after_ms = 600;
         prefs.sentence_pause_ms = 900;
@@ -456,6 +468,7 @@ mod tests {
         assert_eq!(restored.glow_intensity, 0.8);
         assert!(!restored.relief_enabled);
         assert_eq!(restored.relief_depth, 42.0);
+        assert!(!restored.auto_organize);
         assert_eq!(restored.sentence_before_ms, 400);
         assert_eq!(restored.sentence_after_ms, 600);
         assert_eq!(restored.sentence_pause_ms, 900);

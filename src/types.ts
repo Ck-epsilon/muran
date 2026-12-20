@@ -62,6 +62,7 @@ export type Playback = {
   breath: number;
   caption: Caption | null;
   error: string | null;
+  audioRecovering: boolean;
   storageWarning: string | null;
   floating: boolean;
   windowMode: "main" | "floating" | "sill" | "tray";
@@ -98,6 +99,7 @@ export type JournalDay = {
 };
 
 export type Preferences = {
+  autoOrganize: boolean;
   glowEnabled: boolean;
   glowIntensity: number;
   reliefEnabled: boolean;
@@ -116,6 +118,11 @@ export type Snapshot = {
   notes: Annotation[];
   journal: JournalDay[];
   preferences: Preferences;
+};
+
+export type DeleteOutcome = {
+  snapshot: Snapshot;
+  cleanupWarning: string | null;
 };
 
 export type TransferOption = {

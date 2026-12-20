@@ -22,6 +22,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const INCOMING_DIR: &str = ".muran-incoming";
+/// Library deletions first rename one work folder into the app-owned incoming
+/// area. These tombstones are never download tasks; a launch retries their
+/// cleanup if the process could not finish removing one last time.
+pub(crate) const PENDING_DELETE_PREFIX: &str = "deleting-";
 const RAW_DIR: &str = "work";
 const READY_DIR: &str = "ready";
 const MAX_CONNECTIONS: usize = 8;
@@ -88,8 +92,10 @@ pub struct TransferPlan {
     pub files: Vec<TransferFilePlan>,
     pub total_bytes: u64,
     /// 2 means each `relative_path` already includes its organized role folder
-    /// (音频 / 封面 / 字幕 / 资料). Missing values are paused v1.2 plans whose
-    /// audio-only paths still need the legacy 音频 prefix.
+    /// (音频 / 封面 / 字幕 / 资料). 3 is the opted-out layout: every selected
+    /// file keeps its sanitized original name directly in one work folder,
+    /// without role folders or a layout marker. Missing values are paused
+    /// v1.2 plans whose audio-only paths still need the legacy 音频 prefix.
     #[serde(default)]
     pub layout_version: u32,
     #[serde(default)]
@@ -408,11 +414,12 @@ impl Transfers {
     /// Tasks left by a previous process are paused, never silently continued
     /// on launch. Their completed byte ranges remain on disk for the user to
     /// resume with one click.
-    pub fn recover(&self, root: &Path) {
+    pub fn recover(&self, root: &Path) -> Vec<String> {
+        let mut cleanup_warnings = Vec::new();
         let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let incoming = root.join(INCOMING_DIR);
         let Ok(entries) = fs::read_dir(&incoming) else {
-            return;
+            return cleanup_warnings;
         };
         for entry in entries.filter_map(Result::ok) {
             if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
@@ -422,6 +429,14 @@ impl Transfers {
             let Some(name) = directory.file_name().and_then(|value| value.to_str()) else {
                 continue;
             };
+            if name.starts_with(PENDING_DELETE_PREFIX) {
+                if let Err(error) = fs::remove_dir_all(&directory) {
+                    cleanup_warnings.push(format!(
+                        "上次已从馆藏删除的作品，原文件仍没能全部清理（{error}）。下次启动还会再试；如果仍然失败，请关闭占用这些文件的程序，或检查聆听文件夹的权限。"
+                    ));
+                }
+                continue;
+            }
             let Ok(text) = fs::read_to_string(directory.join("manifest.json")) else {
                 continue;
             };
@@ -516,6 +531,7 @@ impl Transfers {
                 error: Arc::new(Mutex::new(message)),
             });
         }
+        cleanup_warnings
     }
 
     pub fn start(
@@ -1175,6 +1191,13 @@ fn valid_plan(plan: &TransferPlan) -> bool {
                         && parts.last().is_some_and(|name| !name.is_empty())
                 })
         }
+        3 => {
+            plan.audio_file_count >= 1
+                && plan.audio_file_count as usize <= plan.files.len()
+                && plan.files.iter().all(|file| {
+                    !file.relative_path.is_empty() && !file.relative_path.contains(['/', '\\'])
+                })
+        }
         _ => false,
     };
     task_ok
@@ -1611,12 +1634,17 @@ fn unique_folder(root: &Path, wanted: &str) -> String {
     wanted.to_string()
 }
 
-pub fn plan_work(root: &Path, input: &str, option_id: &str) -> Result<TransferPlan, String> {
+pub fn plan_work(
+    root: &Path,
+    input: &str,
+    option_id: &str,
+    auto_organize: bool,
+) -> Result<TransferPlan, String> {
     if !root.is_dir() {
         return Err("聆听文件夹现在打不开，先把收件台留在这里，重新选择文件夹后再试。".into());
     }
     let catalog = fetch_catalog(input)?;
-    plan_from_catalog(root, &catalog, option_id)
+    plan_from_catalog_with_layout(root, &catalog, option_id, auto_organize)
 }
 
 fn add_planned_file(
@@ -1627,6 +1655,7 @@ fn add_planned_file(
     parents: &[String],
     leaf: &RawLeaf,
     fallback: &str,
+    flat: bool,
 ) -> Result<(), String> {
     let path_parts: Vec<String> = parents
         .iter()
@@ -1636,7 +1665,9 @@ fn add_planned_file(
     let mut name = sanitize_file(&leaf.title, fallback);
     let mut number = 2usize;
     let relative_path = loop {
-        let candidate = if relative.is_empty() {
+        let candidate = if flat {
+            name.clone()
+        } else if relative.is_empty() {
             format!("{role}/{name}")
         } else {
             format!("{role}/{relative}/{name}")
@@ -1667,6 +1698,15 @@ fn plan_from_catalog(
     catalog: &Catalog,
     option_id: &str,
 ) -> Result<TransferPlan, String> {
+    plan_from_catalog_with_layout(root, catalog, option_id, true)
+}
+
+fn plan_from_catalog_with_layout(
+    root: &Path,
+    catalog: &Catalog,
+    option_id: &str,
+    auto_organize: bool,
+) -> Result<TransferPlan, String> {
     let option_index = catalog
         .options
         .iter()
@@ -1695,6 +1735,7 @@ fn plan_from_catalog(
             &audio_parents,
             leaf,
             &format!("音轨-{}", file_index + 1),
+            !auto_organize,
         )?;
     }
     for (file_index, leaf) in supplementary_for(option, &catalog.extras)
@@ -1719,6 +1760,7 @@ fn plan_from_catalog(
             &parents,
             leaf,
             &fallback,
+            !auto_organize,
         )?;
     }
     let label = catalog
@@ -1735,7 +1777,7 @@ fn plan_from_catalog(
         option_label: label,
         files,
         total_bytes,
-        layout_version: 2,
+        layout_version: if auto_organize { 2 } else { 3 },
         audio_file_count: option.leaves.len() as u32,
     };
     if !valid_plan(&plan) {
@@ -2822,6 +2864,39 @@ mod tests {
             .files
             .iter()
             .any(|file| file.relative_path.ends_with("talk.wav")));
+        let flat = plan_from_catalog_with_layout(&scratch.0, &catalog, "group-0", false).unwrap();
+        assert_eq!(flat.layout_version, 3);
+        assert_eq!(flat.audio_file_count, 3);
+        assert_eq!(flat.total_bytes, 46);
+        let flat_paths: HashSet<&str> = flat
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(
+            flat_paths,
+            HashSet::from([
+                "01 a.mp3",
+                "02 b.mp3",
+                "03 c.mp3",
+                "01 a.mp3.vtt",
+                "02 b.mp3.vtt",
+                "03 c.vtt",
+                "notes.txt",
+                "cover.png",
+            ])
+        );
+        assert!(flat.files.iter().all(|file| {
+            !file.relative_path.contains(['/', '\\']) && !file.relative_path.contains("音频")
+        }));
+        let mut nested = flat.clone();
+        nested.files[0].relative_path = "音频/01 a.mp3".into();
+        assert!(!valid_plan(&nested));
+        let mut claim = flat.clone();
+        claim.audio_file_count = 0;
+        assert!(!valid_plan(&claim));
+        claim.audio_file_count = (flat.files.len() + 1) as u32;
+        assert!(!valid_plan(&claim));
     }
 
     #[test]
@@ -3420,6 +3495,83 @@ mod tests {
         assert_eq!(work.artworks.len(), 1);
         assert!(work.artworks[0].ends_with("cover.jpg"));
         assert!(work.selected_art.is_some());
+    }
+
+    #[test]
+    fn opted_out_receive_publishes_flat_files_without_roles_marker_or_moving_existing_works() {
+        let audio = pattern(26_000, 23);
+        let caption = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nflat caption\n".to_vec();
+        let cover = pattern(18_000, 37);
+        let notes = b"public booklet notes\n".to_vec();
+        let cdn = MockCdn::start(HashMap::new(), 4096, 1);
+        {
+            let mut routes = cdn.state.routes.lock().unwrap();
+            routes.insert("/a.mp3".into(), audio.clone());
+            routes.insert("/a.vtt".into(), caption.clone());
+            routes.insert("/cover.jpg".into(), cover.clone());
+            routes.insert("/notes.txt".into(), notes.clone());
+        }
+        let scratch = Scratch::new("flat-receive");
+        let existing = scratch.0.join("Already organized");
+        fs::create_dir_all(existing.join("音频/01")).unwrap();
+        fs::write(existing.join("音频/01/unchanged.mp3"), b"original").unwrap();
+        fs::write(existing.join(".illustration-player-layout"), "keep\n").unwrap();
+        let url_a = cdn.url("/a.mp3");
+        let url_v = cdn.url("/a.vtt");
+        let url_i = cdn.url("/cover.jpg");
+        let url_d = cdn.url("/notes.txt");
+        let mut plan = make_plan(
+            "receive-flat",
+            "RJ00000010 Flat",
+            &[
+                ("01 a.mp3", &url_a, audio.len() as u64),
+                ("01 a.mp3.vtt", &url_v, caption.len() as u64),
+                ("cover.jpg", &url_i, cover.len() as u64),
+                ("notes.txt", &url_d, notes.len() as u64),
+            ],
+        );
+        plan.layout_version = 3;
+        plan.audio_file_count = 1;
+        assert!(valid_plan(&plan));
+        let transfers = Transfers::new();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let view = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        assert_eq!(view.files_total, 4);
+        assert_eq!(view.files_done, 4);
+        assert_eq!(view.done_bytes, plan.total_bytes);
+        assert!(view.error.is_none());
+        let destination = scratch.0.join(&plan.folder_name);
+        assert_eq!(fs::read(destination.join("01 a.mp3")).unwrap(), audio);
+        assert_eq!(fs::read(destination.join("01 a.mp3.vtt")).unwrap(), caption);
+        assert_eq!(fs::read(destination.join("cover.jpg")).unwrap(), cover);
+        assert_eq!(fs::read(destination.join("notes.txt")).unwrap(), notes);
+        assert!(!destination.join(".illustration-player-layout").exists());
+        for role in ["音频", "封面", "字幕", "资料"] {
+            assert!(!destination.join(role).exists());
+        }
+        assert!(!scratch.0.join(INCOMING_DIR).exists());
+        // The preference concerns new receipts only. A work that was already
+        // organized stays byte-for-byte as the listener left it.
+        assert_eq!(
+            fs::read(existing.join("音频/01/unchanged.mp3")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read_to_string(existing.join(".illustration-player-layout")).unwrap(),
+            "keep\n"
+        );
+        let cache = scratch.0.join("bindings");
+        fs::create_dir_all(&cache).unwrap();
+        let library =
+            crate::library::scan(&scratch.0, &crate::prefs::Persisted::default(), &cache).unwrap();
+        let work = library
+            .works
+            .iter()
+            .find(|work| Path::new(&work.directory).ends_with("RJ00000010 Flat"))
+            .expect("flat received files must still be discovered as one playable work");
+        assert_eq!(work.tracks.len(), 1);
+        assert_eq!(work.tracks[0].subtitle_status, "loaded");
+        assert_eq!(work.artworks.len(), 1);
     }
 
     #[test]

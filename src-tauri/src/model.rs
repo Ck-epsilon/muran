@@ -107,6 +107,7 @@ pub struct PreferencesView {
     pub glow_intensity: f32,
     pub relief_enabled: bool,
     pub relief_depth: f32,
+    pub auto_organize: bool,
     pub sentence: SentenceSettings,
 }
 
@@ -151,6 +152,7 @@ pub struct PlaybackView {
     pub breath: f32,
     pub caption: Option<Caption>,
     pub error: Option<String>,
+    pub audio_recovering: bool,
     pub storage_warning: Option<String>,
     pub floating: bool,
     pub window_mode: String,
@@ -165,4 +167,15 @@ pub struct Snapshot {
     pub notes: Vec<Annotation>,
     pub journal: Vec<JournalDay>,
     pub preferences: PreferencesView,
+}
+
+/// A confirmed library deletion is committed once the work is out of the
+/// library. Cleanup of its app-owned tombstone can still fail afterwards;
+/// keeping that outcome separate from the command error lets the UI close
+/// the confirmation without claiming that every byte has left the disk.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOutcome {
+    pub snapshot: Snapshot,
+    pub cleanup_warning: Option<String>,
 }

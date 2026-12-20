@@ -21,12 +21,14 @@ const TONES: { id: Tone; name: string; kicker: string; detail: string }[] = [
 export default function PreferencesPanel({
   preferences,
   tone,
+  onAutoOrganize,
   onSentence,
   onGlow,
   onTone,
 }: {
   preferences: Preferences;
   tone: Tone;
+  onAutoOrganize: (enabled: boolean) => void;
   onSentence: (value: Preferences["sentence"]) => void;
   onGlow: (enabled: boolean, intensity: number) => void;
   onTone: (tone: Tone) => void;
@@ -55,6 +57,31 @@ export default function PreferencesPanel({
 
   return (
     <div className="moment-panel preferences-panel">
+      <section className="pref-section organize-pref" aria-labelledby="pref-organize-title">
+        <div className="pref-heading">
+          <div>
+            <p>收件归档</p>
+            <h3 id="pref-organize-title">自动整理收件文件夹</h3>
+          </div>
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={preferences.autoOrganize}
+              aria-label="自动整理收件文件夹"
+              aria-describedby="pref-organize-state"
+              onChange={(event) => onAutoOrganize(event.currentTarget.checked)}
+            />
+            <span aria-hidden="true"><i /></span>
+          </label>
+        </div>
+        <p className="pref-intro" id="pref-organize-state" role="status">
+          {preferences.autoOrganize
+            ? "已开启。新收好的作品会按「音频 / 封面 / 字幕 / 资料」放入对应文件夹。"
+            : "已关闭。新收好的作品会把所选文件直接平铺在一个作品文件夹里，保留清理后的原文件名；重名时自动加序号。"}
+        </p>
+        <p className="pref-foot">无论开关如何，所选音频、插画、字幕和资料都会完整收齐、校验通过后才入馆。只影响之后新建的收件，已经收好的作品和正在进行的收件都不会移动或改名。</p>
+      </section>
+
       <section className="pref-section" aria-labelledby="pref-between-title">
         <div className="pref-heading">
           <div>

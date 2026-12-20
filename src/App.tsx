@@ -7,7 +7,7 @@ import PostcardStudio from "./PostcardStudio";
 import ReliefPicture from "./ReliefPicture";
 import { reliefCanRelightPath, reliefImageBytesAreAnimated, reliefNeedsStillProbe } from "./reliefMath";
 import TransferLayer from "./Transfer";
-import type { Annotation, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
+import type { Annotation, DeleteOutcome, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
 import { UpdateBanner, updateActionLabel, updateNeedsAttention, useAppUpdater } from "./update";
 import {
   ArrowIcon,
@@ -42,6 +42,7 @@ import {
 
 const TONE_ORDER: Tone[] = ["original", "tuned"];
 const DEFAULT_PREFERENCES: Preferences = {
+  autoOrganize: true,
   glowEnabled: true,
   glowIntensity: 0.55,
   reliefEnabled: true,
@@ -582,6 +583,54 @@ export default function App() {
     }
   };
 
+  const changeAutoOrganize = async (enabled: boolean) => {
+    const request = ++preferenceRequestRef.current;
+    setPreferences((previous) => ({ ...previous, autoOrganize: enabled }));
+    try {
+      const snapshot = await invoke<Snapshot>("set_auto_organize", { enabled });
+      if (request === preferenceRequestRef.current) applySnapshot(snapshot);
+    } catch (error) {
+      if (request !== preferenceRequestRef.current) return;
+      setNotice(errorText(error));
+      try {
+        const snapshot = await invoke<Snapshot>("bootstrap");
+        if (request === preferenceRequestRef.current) applySnapshot(snapshot);
+      } catch {
+        // The notice already explains that this change was not saved.
+      }
+    }
+  };
+
+  const deleteWork = async (id: string): Promise<boolean> => {
+    if (working) {
+      setNotice("正在读取聆听文件夹，请稍候再删除。");
+      return false;
+    }
+    try {
+      const outcome = await invoke<DeleteOutcome>("delete_work", { id });
+      applySnapshot(outcome.snapshot);
+      if (outcome.cleanupWarning) {
+        // The persistent alert in the snapshot reports the incomplete cleanup.
+        // Do not replace it with a transient claim that every file is gone.
+        setNotice(null);
+      } else {
+        setNotice("已删除作品；它的文件夹及其中所有文件已永久移除。");
+      }
+      return true;
+    } catch (error) {
+      setNotice(errorText(error));
+      try {
+        // A failed rename restores playback, and an incomplete physical
+        // cleanup has already removed the work from the library. In both
+        // cases the refreshed snapshot is the authority.
+        applySnapshot(await invoke<Snapshot>("bootstrap"));
+      } catch {
+        // Keep the deletion error visible; the next scan can refresh.
+      }
+      return false;
+    }
+  };
+
   const changeRelief = async (enabled: boolean, depth: number) => {
     if (!Number.isFinite(depth)) return;
     const nextDepth = Math.min(100, Math.max(0, depth));
@@ -1004,6 +1053,12 @@ export default function App() {
           </div>
         </div>
       )}
+      {playback.audioRecovering && !playback.error && (
+        <div className="playback-recovering" role="status" aria-live="polite">
+          <strong>声音暂歇，正在等音频设备回来</strong>
+          <p>接回耳机或扬声器，或切回可用的播放设备后，会从这个位置自动继续。</p>
+        </div>
+      )}
       {playback.storageWarning && <div className="notice storage-warning" role="alert"><span>{playback.storageWarning}</span></div>}
 
       <Transport
@@ -1033,6 +1088,8 @@ export default function App() {
           notes={notes}
           journal={journal}
           preferences={preferences}
+          onAutoOrganize={(enabled) => { void changeAutoOrganize(enabled); }}
+          onDeleteWork={deleteWork}
           onSnapshot={applySnapshot}
           onJumped={(snapshot) => { applySnapshot(snapshot); setDrawer(null); }}
           onSentence={(value) => { void changeSentence(value); }}

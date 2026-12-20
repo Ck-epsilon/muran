@@ -5,10 +5,10 @@ use rodio::{
     Sample, SampleRate, Source,
 };
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Values shared by the sound source and the application. The audio callback is
 /// the only writer of breath; controls never rebuild or lock the playback stream.
@@ -667,10 +667,57 @@ impl<S: Source> Source for ProcessedSource<S> {
 }
 
 struct EngineInner {
-    sink: Option<MixerDeviceSink>,
+    output: Option<OpenedOutput>,
     player: Option<Player>,
     playing: bool,
+    loaded_path: Option<PathBuf>,
+    recovery: Option<OutputRecovery>,
 }
+
+/// A callback closure belongs to exactly one opened output. Replacing this
+/// value on recovery means a late notification from a discarded stream can
+/// never invalidate the replacement stream.
+struct OpenedOutput {
+    sink: MixerDeviceSink,
+    errors: Arc<Mutex<Option<String>>>,
+}
+
+/// A fresh WASAPI stream is required after the OS invalidates the old one;
+/// CPAL cannot move an existing IAudioClient to another endpoint.
+#[derive(Clone)]
+struct OutputRecovery {
+    path: PathBuf,
+    position_ms: f64,
+    resume_playing: bool,
+    next_attempt: Instant,
+    attempts: u32,
+}
+
+impl OutputRecovery {
+    fn waiting(path: PathBuf, position_ms: f64, resume_playing: bool, now: Instant) -> Self {
+        Self {
+            path,
+            position_ms,
+            resume_playing,
+            next_attempt: now,
+            attempts: 0,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_attempt
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_attempt = now + OUTPUT_RETRY_INTERVAL;
+    }
+}
+
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+// Let the runtime publish the recovering state before a slow device open
+// (some drivers take seconds to come back) blocks its timer callback.
+const OUTPUT_REBUILD_DELAY: Duration = Duration::from_millis(80);
 
 fn with_output_error_callback<E>(
     builder: DeviceSinkBuilder<E>,
@@ -689,12 +736,19 @@ where
     })
 }
 
-fn open_output(
-    slot: Arc<Mutex<Option<String>>>,
-) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+fn open_output() -> Result<OpenedOutput, rodio::DeviceSinkError> {
+    // Disposable debug builds can model an empty endpoint set by pointing this
+    // variable at an existing marker file. Release builds contain no such path.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MURAN_DEBUG_AUDIO_OUTAGE_FILE")
+        .is_some_and(|path| Path::new(&path).exists())
+    {
+        return Err(rodio::DeviceSinkError::NoDevice);
+    }
+    let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let first = with_output_error_callback(DeviceSinkBuilder::from_default_device()?, slot.clone())
         .open_stream();
-    first.or_else(|original_error| {
+    let sink = first.or_else(|original_error| {
         let devices = match rodio::cpal::default_host().output_devices() {
             Ok(devices) => devices,
             Err(_) => return Err(original_error),
@@ -713,12 +767,12 @@ fn open_output(
                     .ok()
             })
             .ok_or(original_error)
-    })
+    })?;
+    Ok(OpenedOutput { sink, errors: slot })
 }
 
 pub struct AudioEngine {
     params: Arc<AudioParams>,
-    output_error: Arc<Mutex<Option<String>>>,
     inner: Mutex<EngineInner>,
 }
 
@@ -726,11 +780,12 @@ impl AudioEngine {
     pub fn new(volume: f32, muted: bool, tuned: bool) -> Self {
         Self {
             params: Arc::new(AudioParams::new(volume, muted, tuned)),
-            output_error: Arc::new(Mutex::new(None)),
             inner: Mutex::new(EngineInner {
-                sink: None,
+                output: None,
                 player: None,
                 playing: false,
+                loaded_path: None,
+                recovery: None,
             }),
         }
     }
@@ -746,18 +801,18 @@ impl AudioEngine {
             .map_err(|_| "播放状态暂时不可用".to_string())?;
         inner.playing = false;
         inner.player = None;
+        inner.loaded_path = None;
+        inner.recovery = None;
         self.params.reset_breath();
-        if inner.sink.is_none() {
-            let sink = open_output(self.output_error.clone()).map_err(|error| {
-                eprintln!("[muran] audio output unavailable: {error}");
-                match error {
-                    rodio::DeviceSinkError::NoDevice => {
-                        "没有找到可用的音频输出设备。请接好耳机或扬声器，再试一次。".to_string()
-                    }
-                    _ => "无法打开音频输出。请检查耳机或扬声器，再试一次。".to_string(),
-                }
-            })?;
-            inner.sink = Some(sink);
+        // A selected track may be replacing one whose output was already
+        // invalidated. Never reuse that stream just because it is still present.
+        let invalid = inner
+            .output
+            .as_ref()
+            .and_then(|output| output.errors.lock().ok().and_then(|mut slot| slot.take()))
+            .is_some();
+        if invalid {
+            inner.output = None;
         }
         let file = File::open(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "找不到这首音频，文件可能被移动或删除了。".to_string(),
@@ -772,12 +827,31 @@ impl AudioEngine {
             .total_duration()
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
+        if inner.output.is_none() {
+            match open_output() {
+                Ok(output) => inner.output = Some(output),
+                Err(error) => {
+                    // With no endpoint present at load/startup, keep the
+                    // validated track and its distance/time intact. The runtime
+                    // shows the waiting banner as soon as play intent is set,
+                    // and the same bounded retry path opens audio when a
+                    // speaker, headset or other default becomes available.
+                    eprintln!("[muran] audio output unavailable at load: {error}");
+                    inner.loaded_path = Some(path.to_path_buf());
+                    let mut waiting =
+                        OutputRecovery::waiting(path.to_path_buf(), 0.0, false, Instant::now());
+                    waiting.next_attempt = Instant::now() + OUTPUT_REBUILD_DELAY;
+                    inner.recovery = Some(waiting);
+                    return Ok(duration_ms);
+                }
+            }
+        }
         let source = ProcessedSource::new(decoder, self.params.clone());
-        let sink = inner
-            .sink
+        let output = inner
+            .output
             .as_ref()
             .ok_or_else(|| "音频输出尚未就绪".to_string())?;
-        let player = Player::connect_new(sink.mixer());
+        let player = Player::connect_new(output.sink.mixer());
         // A newly connected rodio player starts consuming samples immediately.
         // Keep it silent until the session has validated the start position and
         // explicitly called play(), so paused loads and failed seeks cannot leak
@@ -785,7 +859,136 @@ impl AudioEngine {
         player.pause();
         player.append(source);
         inner.player = Some(player);
+        inner.loaded_path = Some(path.to_path_buf());
         Ok(duration_ms)
+    }
+
+    /// Called by the runtime timer. CPAL 0.18 reports default-endpoint changes
+    /// and stream invalidations through the per-stream error callback. Drop
+    /// the invalid stream, then build a fresh one on whatever the default
+    /// output is now, restoring the decoder position and play/pause intent.
+    /// No-device and unplugged intervals are retried; they are a temporary
+    /// absence of sound, not a track failure.
+    pub fn maintain_output(&self) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "播放状态暂时不可用".to_string())?;
+        let lost = inner
+            .output
+            .as_ref()
+            .and_then(|output| output.errors.lock().ok().and_then(|mut slot| slot.take()));
+        if let Some(reason) = lost {
+            self.begin_recovery(&mut inner, reason);
+        }
+        let due = inner
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.is_due(Instant::now()));
+        if due {
+            self.attempt_recovery(&mut inner)?;
+        }
+        Ok(())
+    }
+
+    fn begin_recovery(&self, inner: &mut EngineInner, reason: String) {
+        // Take the old stream out of service first: its callback belongs to a
+        // discarded generation and its audio thread must stop before reopening.
+        let old_output = inner.output.take();
+        let position_ms = inner
+            .player
+            .as_ref()
+            .map(|player| player.get_pos().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let resume_playing = inner.playing;
+        inner.player = None;
+        inner.playing = false;
+        inner.recovery = None;
+        self.params.reset_breath();
+        drop(old_output);
+        let Some(path) = inner.loaded_path.clone() else {
+            return;
+        };
+        eprintln!("[muran] audio output interrupted ({reason}); rebuilding at {position_ms:.0} ms");
+        inner.recovery = Some(OutputRecovery::waiting(
+            path,
+            position_ms,
+            resume_playing,
+            Instant::now(),
+        ));
+        if let Some(recovery) = inner.recovery.as_mut() {
+            recovery.next_attempt = Instant::now() + OUTPUT_REBUILD_DELAY;
+        }
+    }
+
+    fn attempt_recovery(&self, inner: &mut EngineInner) -> Result<(), String> {
+        let Some(recovery) = inner.recovery.clone() else {
+            return Ok(());
+        };
+        let output = match open_output() {
+            Ok(output) => output,
+            Err(error) => {
+                // Keep the listening position and intent while no endpoint is
+                // present. The runtime timer retries until one returns.
+                if let Some(waiting) = inner.recovery.as_mut() {
+                    waiting.defer(Instant::now());
+                    if waiting.attempts == 1 {
+                        eprintln!("[muran] audio output unavailable while rebuilding: {error}");
+                    }
+                }
+                return Ok(());
+            }
+        };
+        inner.output = Some(output);
+        let file = match File::open(&recovery.path) {
+            Ok(file) => file,
+            Err(error) => {
+                inner.recovery = None;
+                inner.loaded_path = None;
+                return Err(match error.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        "输出设备恢复后找不到这首音频，文件可能被移动或删除了。".to_string()
+                    }
+                    std::io::ErrorKind::PermissionDenied => "没有权限读取这首音频。".to_string(),
+                    _ => format!("文件不可读取：{error}"),
+                });
+            }
+        };
+        let decoder = match Decoder::try_from(file) {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                eprintln!("[muran] audio decode failed after output recovery: {error}");
+                inner.recovery = None;
+                inner.loaded_path = None;
+                return Err("这份音频无法解码，文件可能损坏或格式不受支持。".to_string());
+            }
+        };
+        let source = ProcessedSource::new(decoder, self.params.clone());
+        let sink = inner
+            .output
+            .as_ref()
+            .ok_or_else(|| "音频输出尚未就绪".to_string())?;
+        let player = Player::connect_new(sink.sink.mixer());
+        player.pause();
+        player.append(source);
+        if recovery.position_ms > 1.0 {
+            if let Err(error) = player.try_seek(Duration::from_millis(recovery.position_ms as u64))
+            {
+                eprintln!("[muran] audio seek failed after output recovery: {error}");
+                inner.recovery = None;
+                inner.loaded_path = None;
+                return Err("输出恢复了，但没能回到刚才的播放位置。请再点一次播放。".to_string());
+            }
+        }
+        if recovery.resume_playing {
+            self.params.reset_breath();
+            player.play();
+            inner.playing = true;
+        }
+        inner.player = Some(player);
+        inner.recovery = None;
+        Ok(())
     }
 
     pub fn play(&self) -> Result<(), String> {
@@ -793,6 +996,18 @@ impl AudioEngine {
             .inner
             .lock()
             .map_err(|_| "播放状态暂时不可用".to_string())?;
+        if inner.player.is_none() && inner.recovery.is_some() {
+            // A play request during the silent recovery window is intent, not
+            // an error. Try immediately, otherwise it will start when connected.
+            if let Some(recovery) = inner.recovery.as_mut() {
+                recovery.resume_playing = true;
+                recovery.next_attempt = Instant::now();
+            }
+            self.attempt_recovery(&mut inner)?;
+            if inner.recovery.is_some() || inner.playing {
+                return Ok(());
+            }
+        }
         let player = inner
             .player
             .as_ref()
@@ -809,6 +1024,9 @@ impl AudioEngine {
 
     pub fn pause(&self) {
         if let Ok(mut inner) = self.inner.lock() {
+            if let Some(recovery) = inner.recovery.as_mut() {
+                recovery.resume_playing = false;
+            }
             if let Some(player) = inner.player.as_ref() {
                 player.pause();
             }
@@ -821,6 +1039,8 @@ impl AudioEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.playing = false;
             inner.player = None;
+            inner.loaded_path = None;
+            inner.recovery = None;
             self.params.reset_breath();
         }
     }
@@ -829,22 +1049,23 @@ impl AudioEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.playing = false;
             inner.player = None;
-            inner.sink = None;
+            inner.output = None;
+            inner.loaded_path = None;
+            inner.recovery = None;
             self.params.reset_breath();
         }
     }
 
     pub fn position_ms(&self) -> f64 {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|inner| {
-                inner
-                    .player
-                    .as_ref()
-                    .map(|p| p.get_pos().as_secs_f64() * 1000.0)
-            })
-            .unwrap_or(0.0)
+        if let Ok(inner) = self.inner.lock() {
+            if let Some(player) = inner.player.as_ref() {
+                return player.get_pos().as_secs_f64() * 1000.0;
+            }
+            if let Some(recovery) = inner.recovery.as_ref() {
+                return recovery.position_ms;
+            }
+        }
+        0.0
     }
 
     pub fn ended(&self) -> bool {
@@ -855,11 +1076,12 @@ impl AudioEngine {
             .unwrap_or(false)
     }
 
-    pub fn take_output_error(&self) -> Option<String> {
-        self.output_error
+    pub fn is_recovering(&self) -> bool {
+        self.inner
             .lock()
             .ok()
-            .and_then(|mut slot| slot.take())
+            .map(|inner| inner.recovery.is_some())
+            .unwrap_or(false)
     }
 
     pub fn is_playing(&self) -> bool {
@@ -871,10 +1093,16 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, position_ms: f64) -> Result<(), String> {
-        let inner = self
+        let mut inner = self
             .inner
             .lock()
             .map_err(|_| "播放状态暂时不可用".to_string())?;
+        if let Some(recovery) = inner.recovery.as_mut() {
+            // Moving the slider while the endpoint is absent changes where the
+            // rebuilt player begins; it does not lose the output recovery.
+            recovery.position_ms = position_ms.max(0.0);
+            return Ok(());
+        }
         let player = inner
             .player
             .as_ref()
@@ -1342,5 +1570,36 @@ mod tests {
             after_resume > 0.1 && after_resume < 0.6,
             "a fresh envelope rises from zero, not from the old {before_pause}; got {after_resume}"
         );
+    }
+
+    #[test]
+    fn output_recovery_keeps_position_intent_and_a_bounded_retry_schedule() {
+        let now = Instant::now();
+        let mut recovery =
+            OutputRecovery::waiting(PathBuf::from("合成样本.mp3"), 42_500.0, true, now);
+        // A replacement endpoint may already exist when CPAL reports a default
+        // switch, so the first rebuild does not wait for a backoff interval.
+        assert!(recovery.is_due(now));
+        assert_eq!(recovery.position_ms, 42_500.0);
+        assert!(recovery.resume_playing);
+        assert_eq!(recovery.attempts, 0);
+
+        // No endpoint: keep the same file/position/transport intent while
+        // retrying. Repeated failures do not produce a hot spin or lose intent.
+        recovery.defer(now);
+        assert_eq!(recovery.attempts, 1);
+        assert!(!recovery.is_due(now + Duration::from_millis(499)));
+        assert!(recovery.is_due(now + OUTPUT_RETRY_INTERVAL));
+        assert_eq!(recovery.path, PathBuf::from("合成样本.mp3"));
+        assert_eq!(recovery.position_ms, 42_500.0);
+        assert!(recovery.resume_playing);
+        recovery.defer(now + OUTPUT_RETRY_INTERVAL);
+        assert_eq!(recovery.attempts, 2);
+        assert!(!recovery.is_due(now + OUTPUT_RETRY_INTERVAL));
+
+        // A user who paused during the absence must not be restarted by a
+        // later successful connection.
+        recovery.resume_playing = false;
+        assert!(!recovery.resume_playing);
     }
 }

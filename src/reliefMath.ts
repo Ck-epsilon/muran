@@ -106,6 +106,46 @@ export function lampFromPointer(x: number, y: number): [number, number, number] 
 }
 
 /**
+ * Advance a critically damped spring by one exact time step. A moving light
+ * needs memory of both where it is and where it is going: following the
+ * pointer's last event directly gives its high-frequency hand motion to every
+ * shaded pixel. This second-order response has no step jump and no ringing.
+ * The closed form stays stable for any positive delta; the engine caps a
+ * delayed frame so a suspended window resumes the motion rather than skipping
+ * across it.
+ */
+export function criticallyDampedStep(
+  current: number,
+  velocity: number,
+  target: number,
+  deltaSeconds: number,
+  smoothTime: number,
+): [number, number] {
+  if (!(deltaSeconds > 0) || !(smoothTime > 0) || !Number.isFinite(current) || !Number.isFinite(target)) {
+    return [current, velocity];
+  }
+  const omega = 2 / smoothTime;
+  const displacement = current - target;
+  const force = velocity + omega * displacement;
+  const decay = Math.exp(-omega * deltaSeconds);
+  return [
+    target + (displacement + force * deltaSeconds) * decay,
+    (velocity - omega * force * deltaSeconds) * decay,
+  ];
+}
+
+/**
+ * Spatial envelope of the pointer's local light. It is exactly zero at the
+ * edge, with a zero slope there, so the surrounding picture only ever sees
+ * its fixed base illumination. Strength includes the requested pointer mix.
+ */
+export function localLightWeight(distanceSquared: number, radiusSquared: number, strength: number): number {
+  if (!(distanceSquared >= 0) || !(radiusSquared > 0) || !(strength > 0) || !(distanceSquared < radiusSquared)) return 0;
+  const falloff = 1 - distanceSquared / radiusSquared;
+  return strength * falloff * falloff;
+}
+
+/**
  * The rectangle actually painted by a replaced element with object-fit.
  * Returned coordinates are in the same viewport space as `box`.
  */

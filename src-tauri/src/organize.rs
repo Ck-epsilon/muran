@@ -1,10 +1,13 @@
-//! 入馆前最后一步：把已经逐份校验的作品文件整理成幕间认得的有序馆藏。
+//! 入馆前最后一步：把已经逐份校验的作品文件整理成幕间认得的馆藏。
 //!
 //! The downloaded bytes stay in `work/` until the new tree is complete. Files
 //! are hard-linked into their role folders, so arranging never rewrites a
 //! payload and an interrupted attempt can be rebuilt without re-downloading.
 //! Only the app-created staging tree is touched; existing library folders are
 //! never renamed or reorganized.
+//! With automatic filing turned off, the exact same verified tree is assembled
+//! flat (original names, no role folders and no layout marker) before the one
+//! rename that publishes the work.
 
 use crate::download::TransferFilePlan;
 use std::fs::{self, File, OpenOptions};
@@ -95,7 +98,7 @@ pub(crate) fn organize_received_work(
     if files.is_empty() {
         return Err("没有可整理的文件".into());
     }
-    if !matches!(layout_version, 0 | 2) {
+    if !matches!(layout_version, 0 | 2 | 3) {
         return Err("这份收件记录使用了不认识的目录布局，没有入馆。".into());
     }
     if interrupted() {
@@ -122,6 +125,11 @@ pub(crate) fn organize_received_work(
         }
         let target = if layout_version == 0 {
             ready.join(AUDIO_DIRECTORY).join(&file.relative_path)
+        } else if layout_version == 3 {
+            if Path::new(&file.relative_path).components().count() != 1 {
+                return Err("关闭自动整理后，所有文件都应直接放在作品目录里".into());
+            }
+            ready.join(&file.relative_path)
         } else {
             let role = file.relative_path.split('/').next().unwrap_or("");
             if !matches!(role, "音频" | "封面" | "字幕" | "资料")
@@ -153,6 +161,12 @@ pub(crate) fn organize_received_work(
     }
     if interrupted() {
         return Err("paused".into());
+    }
+    if layout_version == 3 {
+        // Deliberately no marker: this is an ordinary loose-file work folder,
+        // not one of the role-organized layouts. The worker publishes `ready`
+        // through one rename only after this verification pass has finished.
+        return Ok(());
     }
     // The marker is the commit point of the organized tree. `worker_main`
     // publishes this private directory with one rename only after it succeeds.
@@ -303,6 +317,50 @@ mod tests {
         assert!(!ready.join(LAYOUT_MARKER).exists());
         organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
         assert_eq!(fs::read(ready.join("音频/附/二.wav")).unwrap(), b"two");
+    }
+
+    #[test]
+    fn opted_out_layout_is_flat_keeps_original_names_and_writes_no_layout_marker() {
+        let scratch = Scratch::new("flat");
+        let raw = scratch.0.join("work");
+        let ready = scratch.0.join("ready");
+        let files = vec![
+            ("First take.mp3", b"audio" as &[u8]),
+            ("Cover (original).png", b"picture"),
+            ("Same name.txt", b"one"),
+            ("Same name (2).txt", b"two"),
+        ];
+        for (name, bytes) in &files {
+            fs::create_dir_all(&raw).unwrap();
+            fs::write(raw.join(name), bytes).unwrap();
+        }
+        fs::create_dir_all(&ready).unwrap();
+        fs::write(ready.join("stale.mp3"), b"old").unwrap();
+        let plan: Vec<TransferFilePlan> = files
+            .iter()
+            .map(|(name, bytes)| TransferFilePlan {
+                relative_path: (*name).into(),
+                url: "https://example.invalid/unused".into(),
+                size: bytes.len() as u64,
+            })
+            .collect();
+        organize_received_work(&raw, &ready, &plan, 3, || false).unwrap();
+        for (name, bytes) in &files {
+            assert_eq!(fs::read(ready.join(name)).unwrap(), *bytes);
+        }
+        assert!(!ready.join(LAYOUT_MARKER).exists());
+        assert!(!ready.join("stale.mp3").exists());
+        assert!(!ready.join(AUDIO_DIRECTORY).exists());
+        // A retry rebuilds from the raw downloads in the same flat shape.
+        organize_received_work(&raw, &ready, &plan, 3, || false).unwrap();
+        assert_eq!(fs::read(ready.join("First take.mp3")).unwrap(), b"audio");
+        assert!(!ready.join(LAYOUT_MARKER).exists());
+        let mut nested = plan.clone();
+        nested[0].relative_path = "sub/First take.mp3".into();
+        fs::remove_dir_all(&ready).unwrap();
+        assert!(organize_received_work(&raw, &ready, &nested, 3, || false).is_err());
+        assert!(!ready.join("sub/First take.mp3").exists());
+        assert!(!ready.join(LAYOUT_MARKER).exists());
     }
 
     #[test]

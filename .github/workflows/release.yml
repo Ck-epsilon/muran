@@ -96,34 +96,32 @@ jobs:
           tagName: v__VERSION__
           releaseName: 幕间 v__VERSION__
           releaseBody: |
-            幕间 v1.3.1 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
+            幕间 v1.3.2 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
 
-            ![幕间安静态：窗口最下沿只有一条极细的暖色进度线](https://raw.githubusercontent.com/Ck-epsilon/muran/main/docs/images/edge-progress.png)
+            **中文 · 收件更顺，删除有数，画面更稳，声音能回来**
 
-            *进度线画面来自隔离调试构建；合成插画、字幕与进度仅作演示，已播进度沿窗口底边从左向右延伸。*
+            - **收件自动整理默认开启，也可以关闭。** 开启时，收齐核对后的音频、匹配字幕、公开插画与文字资料进入作品内的 `音频/`、`字幕/`、`封面/`、`资料/`，写好完成标记才入馆。关闭后，仅之后开始的新收件保留清理后的原文件名，直接平铺在一个新作品目录里，重名加序号，不留角色子目录或标记。偏好只影响之后的新收件：已收作品不重排，进行中的收件（包括接着收）沿用开始时的布局。
+            - **永久删除的是整部作品文件夹，不可恢复。** 在馆藏明确确认后，音频、插画、字幕、资料及文件夹内额外的隐藏文件一起永久移除，不进回收站；旁注和手账独立保留，不会让已删作品复活。改名被占用或权限拒绝时，作品留在原处可重试；若正在一句循环的遍间停顿，会继续原来的停顿倒数，不会借重试提前出声。删空后回到正常空馆藏，重启也不会留下幽灵曲目或自动播放。
+            - **提交删除与清干净是两件事。** 若整个文件夹已移出馆藏，但暂存位置还有文件没清掉，界面明确告警而不再说「全部永久移除」。下次启动会再试；仍失败就再次告警，恢复权限后清理成功才清除告警。告警期间别把作品当仍可播放，也别以为磁盘已经没有那些文件。
+            - **立体画片的底光更稳。** 整幅画保留固定底光，指针附近只有一小片轻量暖光与起伏；相比过去全幅重照明，快速移动时的整体亮度跳动明显减小。局部灯池仍会移动，高细节画面仍可见局部漂移，不是绝对静止。Windows「减少动画」时只留静止底光。
+            - **输出中断时保留曲目位置和播放意图。** 真实切换 Windows 默认输出设备使音频流失效后，恢复时从原位置按原声／调音继续，不将它说成音频损坏；暂停取消自动续播，等待中可改恢复位置或选别的曲目。真实设备切换已在隔离调试版实测，无设备与等待中暂停、定位用调试故障注入验证；没有物理拔插或禁用声卡，也未覆盖等待期间所有交错。
+            - **验证与范围。** 16 项前端测试、生产构建、Rust 格式检查与 69 项 Rust 回归通过；真实公开收件、合成馆藏、独占锁与 ACL 权限注入、逐帧像素采样在隔离调试构建中验收。正式安装包由标签上的 CI 构建，其资产与签名另行核验。本版不包含新的开放古典音乐来源或曲库，古典纯音乐开放来源是后续独立工作。
 
-            **中文 · 收件时插画一起回来，进度只留窗沿一线**
+            **English · Tidier receipts, honest deletion, steadier light, sound that comes back**
 
-            - **修复 v1.3.0 收件台只收音频、没有插画的问题。** 新收件会在选定音质时写清音频首数、随附的插画／字幕／文字资料份数与整包大小。确认后收下所选音质的音频，同时收齐整部作品公开的全部插画、所有非字幕文字资料，以及每首音频至多一份匹配的公开字幕；其他音质、重复或配不上的字幕不收。
-            - 全部文件收齐并核对后，才把音频、字幕、插画和资料整理到 `音频/`、`字幕/`、`封面/`、`资料/`，写好完成标记后整目录入馆。插画会作为该作品的候选原画出现在馆藏里。只覆盖公开目录直接提供的文件，不解锁付费内容；已有作品不改名、不搬动，重名时新作品用带序号的文件夹。
-            - **已有的纯音频下载不会自动补图。** 旧版本从未收过附件，升级不会改写旧目录；请在更新后重新收同一作品，让新链路把插画一同带来。重新收也会遵守重名避让，旧目录仍可继续听。
-            - **把安静态的进度收进窗沿。** 播放时停手约 2.6 秒后，只在窗口最下沿留一根 1px 暖色细线：已播部分从左侧圆角起，沿整条底边随比例向右延伸；未播部分只留极淡底轨。原先居中的 96px 短轨、线尾亮点和已播／总时长数字都已移除。细线没有底板和按钮，不挡鼠标。
-            - 移动鼠标或按键唤醒控件后，完整播放栏回到原位，底沿细线淡出；暂停、拖动时间轴或调音量时播放栏常显。声音、字幕、立体画片、随声呼吸、馆藏、旁注与手账保持原样。
-
-            **English · Artwork arrives with the audio; progress stays on the sill**
-
-            - **Fixed the v1.3.0 receiver that downloaded only audio and left the illustrations behind.** Each quality now lists its audio tracks, companion illustrations, subtitles, documents and combined size. Confirming it receives the chosen quality together with all public illustrations, every public non-subtitle document and at most one matching public subtitle per audio track. Other qualities, duplicates and unmatched subtitles are not downloaded.
-            - Only after every file is received and checked does the work enter the library, organized into `音频/` (audio), `字幕/` (subtitles), `封面/` (illustrations) and `资料/` (other public documents). The illustrations become candidate artwork for that work. This covers files listed directly by the public catalogue, not paid unlocks. Existing works are not renamed or moved; a same-named new work receives a numbered folder.
-            - **Audio-only downloads from older versions are not backfilled.** Earlier receivers never downloaded the companion files, and upgrading does not rewrite those folders. Receive the work again after updating to bring its illustrations in; duplicate-name protection still applies and the old audio remains playable.
-            - **Progress now lives on the window edge in the quiet state.** After about 2.6 seconds without input during playback, one 1 px warm hairline sits at the bottom edge. Its played portion starts at the left rounded corner and grows along the full bottom edge with the played fraction; the remainder is an extremely faint sill track. The centered 96 px track, bright tip dot and elapsed/total readout are gone. The line has no panel or buttons and does not block the pointer.
-            - Moving the pointer or pressing a key brings back the full transport while the hairline fades. During pause, scrubbing or volume changes the transport stays visible with full time information. Sound, subtitles, Relief Pictures, sound-reactive glow, library, notes and the journal remain unchanged.
+            - **Organize new receipts automatically is on by default, and can be turned off.** When on, checked audio, matched subtitles, public illustrations and documents go into the work's `音频/` (audio), `字幕/` (subtitles), `封面/` (illustrations) and `资料/` (documents) folders, with a completion marker before entry into the library. When off, only new receipts started afterwards keep cleaned original filenames directly in one new work folder, with numbered duplicate names and no role folders or marker. The preference affects only future receipts: existing works are not reorganized, and in-progress receipts, including resumed ones, finish with their original layout.
+            - **Permanent deletion removes the whole work folder and cannot be undone.** After explicit confirmation in Library, audio, illustrations, subtitles, documents and extra hidden files inside the folder are permanently removed, without using the Recycle Bin. Notes and journal entries are kept independently and do not bring the work back. If a rename is refused because a file is in use or permission is denied, the work stays in place for retry. If a sentence loop was resting between passes, the same rest countdown continues; retrying the delete does not start sound early. Deleting the last work returns to a normal empty library, with no ghost track or automatic playback after restart.
+            - **Committing a deletion is different from finishing cleanup.** If the folder has left the library but some files remain in temporary deletion storage, Muran shows an explicit warning and no longer claims everything was permanently removed. The next launch retries; if cleanup still fails, the warning returns, and it disappears only after permissions are restored and cleanup succeeds. While warned, do not treat the work as playable or assume its files are gone from disk.
+            - **Steadier ambient light in Relief Pictures.** The whole picture keeps a fixed ambient light, with only a small, light pool of warmth and relief near the pointer. Compared with the former whole-picture relighting, rapid movement produces much smaller global brightness swings. The local pool still moves, and high-detail images can still show visible local drift; this is not absolute stillness. With Windows Reduce motion, only the fixed ambient light remains.
+            - **An output interruption keeps the track, position and listening intent.** When switching the real Windows default output invalidates the audio stream, playback resumes from the saved position in the same Original or Tuned mode once output is available; it is not reported as damaged audio. Pausing cancels automatic resumption, and while waiting you can change the resume position or choose another track. Real endpoint switching was tested in an isolated debug build; no-device waits and pausing or seeking while waiting used a debug-only fault injection. There was no physical unplug or sound-card disable test, and not every possible interleaving during an output wait was covered.
+            - **Verification and scope.** All 16 frontend tests, the production build, Rust formatting and 69 Rust regressions passed. Real public receiving, synthetic libraries, exclusive-handle and ACL permission injection, and frame-by-frame pixel measurements were accepted in isolated debug builds. The CI workflow builds the formal installer from the tagged source; its assets and signatures are verified separately. This release adds no new open classical music source or catalogue; open-source classical instrumental music remains separate follow-up work.
 
             **升级与签名 / Updating and signing**
 
             - 已安装 1.0.2 或更新正式版：点顶部更新图标检查，等待签名下载完成，再点「重启更新」。1.0.1 及更早版本请手动安装一次 1.0.2 或更新的正式版。If you have a formal release from 1.0.2 onward, select the update icon, wait for the signed download to finish, then choose 「重启更新」 (Restart to update). Versions 1.0.1 and earlier need one manual install from 1.0.2 onward.
             - 更新由应用内固定的 minisign 公钥验签；只有明确点「重启更新」才退出并安装，下载不会自动安装。The embedded minisign key verifies the update; Muran exits and installs only after you choose Restart to update. The installer has no paid Windows Authenticode certificate, so Windows may still show an unknown publisher or SmartScreen warning.
 
-            完整中英文介绍见 [v1.3.1 发布说明](https://github.com/Ck-epsilon/muran/blob/v1.3.1/docs/releases/v1.3.1.md)；操作、迁移与真实验证边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md) 和 [架构与验证](https://github.com/Ck-epsilon/muran/blob/main/docs/%E6%9E%B6%E6%9E%84%E4%B8%8E%E9%AA%8C%E8%AF%81.md)。
+            完整中英文介绍见 [v1.3.2 发布说明](https://github.com/Ck-epsilon/muran/blob/v1.3.2/docs/releases/v1.3.2.md)；操作、迁移与真实验证边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md) 和 [架构与验证](https://github.com/Ck-epsilon/muran/blob/main/docs/%E6%9E%B6%E6%9E%84%E4%B8%8E%E9%AA%8C%E8%AF%81.md)。
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true

@@ -9,7 +9,7 @@ mod runtime;
 mod subtitles;
 
 use download::{TransferInspection, TransferView};
-use model::{PlaybackView, Snapshot};
+use model::{DeleteOutcome, PlaybackView, Snapshot};
 use runtime::Runtime;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -348,6 +348,19 @@ fn set_glow(
 #[tauri::command]
 fn set_relief(enabled: bool, depth: f32, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
     runtime.set_relief(enabled, depth)
+}
+
+#[tauri::command]
+fn set_auto_organize(enabled: bool, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
+    runtime.set_auto_organize(enabled)
+}
+
+#[tauri::command]
+async fn delete_work(id: String, runtime: State<'_, Runtime>) -> Result<DeleteOutcome, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.delete_work(&id))
+        .await
+        .map_err(|error| format!("删除任务意外中断：{error}"))?
 }
 
 #[tauri::command]
@@ -833,6 +846,8 @@ pub fn run() {
             set_sentence_settings,
             set_glow,
             set_relief,
+            set_auto_organize,
+            delete_work,
             add_note,
             update_note,
             delete_note,

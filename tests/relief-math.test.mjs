@@ -5,6 +5,8 @@ import {
   auraRadiusForPaintedWidth,
   clampReliefDepth,
   clampSourcePoint,
+  criticallyDampedStep,
+  localLightWeight,
   lampFromPointer,
   paintedRectFor,
   reliefImageBytesAreAnimated,
@@ -51,6 +53,58 @@ test("pointer light spans the visible surface and always stays a unit vector", (
     assert.ok(Math.abs(Math.hypot(...lamp) - 1) < 1e-12);
     assert.ok(lamp[2] > 0);
   }
+});
+
+test("light response accelerates continuously and settles without overshoot", () => {
+  let position = 0;
+  let velocity = 0;
+  const positions = [];
+  const velocities = [];
+  for (let frame = 0; frame < 60; frame++) {
+    [position, velocity] = criticallyDampedStep(position, velocity, 1, 1 / 60, 0.15);
+    positions.push(position);
+    velocities.push(velocity);
+  }
+  // A target change, including a pointer teleporting across the picture,
+  // cannot become a one-frame brightness jump.
+  assert.ok(positions[0] > 0 && positions[0] < 0.035);
+  assert.ok(velocities[0] > 0 && velocities[0] < 3);
+  for (let i = 1; i < positions.length; i++) {
+    assert.ok(positions[i] > positions[i - 1], "no overshoot or reversal");
+    assert.ok(positions[i] <= 1, "never exceeds the target");
+    assert.ok(positions[i] - positions[i - 1] < 0.1, "no one-frame jump: even the fastest step moves under 10%");
+  }
+  assert.ok(positions.at(-1) > 0.999);
+  assert.ok(Math.abs(velocity) < 0.001);
+  // Stepping twice at 120 Hz is the same exact curve as once at 60 Hz.
+  let p = 0.23;
+  let v = -0.4;
+  [p, v] = criticallyDampedStep(p, v, 0.8, 1 / 60, 0.099);
+  let p2 = 0.23;
+  let v2 = -0.4;
+  [p2, v2] = criticallyDampedStep(p2, v2, 0.8, 1 / 120, 0.099);
+  [p2, v2] = criticallyDampedStep(p2, v2, 0.8, 1 / 120, 0.099);
+  assert.ok(Math.abs(p - p2) < 1e-14);
+  assert.ok(Math.abs(v - v2) < 1e-14);
+  assert.deepEqual(criticallyDampedStep(p, v, 0.8, 0, 0.1), [p, v]);
+  assert.deepEqual(criticallyDampedStep(p, v, 0.8, -1, 0.1), [p, v]);
+});
+
+test("local pointer light vanishes smoothly at its boundary and never lights the whole picture", () => {
+  assert.equal(localLightWeight(0, 100, 0.6), 0.6);
+  assert.equal(localLightWeight(49, 100, 0.6), 0.6 * 0.51 * 0.51);
+  assert.equal(localLightWeight(100, 100, 0.6), 0);
+  assert.equal(localLightWeight(140, 100, 0.6), 0);
+  assert.equal(localLightWeight(0, 100, 0), 0);
+  assert.equal(localLightWeight(-5, 100, 0.6), 0);
+  assert.equal(localLightWeight(0, 0, 0.6), 0);
+  let previous = 0.6;
+  for (let d2 = 1; d2 <= 100; d2++) {
+    const weight = localLightWeight(d2, 100, 0.6);
+    assert.ok(weight <= previous && weight >= 0);
+    previous = weight;
+  }
+  assert.equal(previous, 0);
 });
 
 test("contain and cover map only visible artwork pixels to the buffer", () => {
