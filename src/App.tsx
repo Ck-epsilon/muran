@@ -2,12 +2,13 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import CloseDialog, { type CloseChoice } from "./CloseDialog";
+import ClassicalShelf, { OpenScoresIcon } from "./ClassicalShelf";
 import Drawer from "./Drawer";
 import PostcardStudio from "./PostcardStudio";
 import ReliefPicture from "./ReliefPicture";
 import { reliefCanRelightPath, reliefImageBytesAreAnimated, reliefNeedsStillProbe } from "./reliefMath";
 import TransferLayer from "./Transfer";
-import type { Annotation, DeleteOutcome, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
+import type { Annotation, ClassicalProgress, DeleteOutcome, DrawerTab, JournalDay, Library, Playback, Preferences, Snapshot, Tone, Track, TransferSummary, Work } from "./types";
 import { UpdateBanner, updateActionLabel, updateNeedsAttention, useAppUpdater } from "./update";
 import {
   ArrowIcon,
@@ -70,7 +71,7 @@ function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-function Welcome({ playback, working, onChoose, onRetry }: { playback: Playback; working: boolean; onChoose: () => void; onRetry: () => void }) {
+function Welcome({ playback, working, onChoose, onRetry, onOpenScores }: { playback: Playback; working: boolean; onChoose: () => void; onRetry: () => void; onOpenScores: () => void }) {
   const failed = Boolean(playback.error);
   const minimize = () => { void invoke("minimize_window").catch(() => {}); };
   const maximize = () => { void invoke("toggle_maximize").catch(() => {}); };
@@ -101,9 +102,14 @@ function Welcome({ playback, working, onChoose, onRetry }: { playback: Playback;
               <span>{working ? "正在打开…" : failed ? "选择另一个文件夹" : "选择聆听文件夹"}</span>
               <ArrowIcon size={18} />
             </button>
+            <button className="open-scores-entry" onClick={onOpenScores}>
+              <OpenScoresIcon size={22} />
+              <span><b>开放古典</b><small>OPEN SCORES · 开放唱片，自由入座。</small></span>
+              <ArrowIcon size={17} />
+            </button>
             {failed && <button className="quiet-button" onClick={onRetry}>重试上次的文件夹</button>}
           </div>
-          <p className="welcome-note">只读取你选择的文件夹。音乐和画面都在本机，无账号，不上传；更新时仅访问 GitHub。</p>
+          <p className="welcome-note">音乐和画面留在本机，无账号，不上传。更新访问 GitHub；开放古典只在你亲手请唱片入馆时访问 archive.org。</p>
           <div className="format-row" aria-label="支持的内容">
             <span>音频</span><b>MP3 · FLAC · WAV · OGG · M4A · AAC</b>
             <span>字幕</span><b>SRT · VTT · ASS · LRC · SBV</b>
@@ -357,6 +363,11 @@ export default function App() {
   const [closePrompt, setClosePrompt] = useState(false);
   const [postcardNote, setPostcardNote] = useState<Annotation | null>(null);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [classicalOpen, setClassicalOpen] = useState(false);
+  const [libraryRoot, setLibraryRoot] = useState<string | null>(null);
+  const [classicalArrival, setClassicalArrival] = useState<string | null>(null);
+  const classicalOpenRef = useRef(false);
+  classicalOpenRef.current = classicalOpen;
   const [transferSummary, setTransferSummary] = useState<TransferSummary>({ active: 0, stopping: 0, waiting: 0, finished: 0, total: 0 });
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
@@ -386,6 +397,7 @@ export default function App() {
         const snapshot = await invoke<Snapshot>("bootstrap");
         if (disposed) return;
         setLibrary(snapshot.library);
+        setLibraryRoot(snapshot.root);
         setPlayback(snapshot.playback);
         setNotes(snapshot.notes ?? []);
         setJournal(snapshot.journal ?? []);
@@ -404,6 +416,30 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  // A newly installed album can move the app from Welcome to the listening
+  // room, replacing the shelf instance that listened for progress. Keep this
+  // delivery in the always-mounted app so a done event is never lost there.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ClassicalProgress>("classical-progress", (event) => {
+      if (!disposed && classicalOpenRef.current && event.payload.phase === "done" && event.payload.workId) {
+        setClassicalArrival(event.payload.workId);
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error) => console.error("open classical arrival listener", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!classicalOpen) setClassicalArrival(null);
+  }, [classicalOpen]);
 
   useEffect(() => {
     let disposed = false;
@@ -446,6 +482,7 @@ export default function App() {
 
   const applySnapshot = (snapshot: Snapshot) => {
     setLibrary(snapshot.library);
+    setLibraryRoot(snapshot.root);
     setPlayback(snapshot.playback);
     setNotes(snapshot.notes ?? []);
     setJournal(snapshot.journal ?? []);
@@ -512,6 +549,37 @@ export default function App() {
     } finally {
       setWorking(false);
     }
+  };
+
+  const chooseRootForClassical = async () => {
+    if (working) throw new Error("文件夹正在打开，稍等片刻。");
+    setWorking(true);
+    try {
+      const snapshot = await invoke<Snapshot>("choose_folder");
+      applySnapshot(snapshot);
+      setDrawer(null);
+    } catch (error) {
+      throw new Error(errorText(error));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const listenToClassical = async (workId: string): Promise<boolean> => {
+    let next = await playbackAction("select_work", { id: workId });
+    if (!next || next.error) return false;
+    if (!next.playing) next = await playbackAction("toggle_play");
+    if (!next || next.error) return false;
+    setClassicalOpen(false);
+    setDrawer(null);
+    return true;
+  };
+
+  const openClassical = () => {
+    setDrawer(null);
+    setTransferOpen(false);
+    setClassicalArrival(null);
+    setClassicalOpen(true);
   };
 
   const rescan = async () => {
@@ -793,7 +861,7 @@ export default function App() {
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
       // Modal studio/dialog owns its keys (including Escape and Tab), and no
       // listening shortcut should fire underneath it.
-      if (closePrompt || postcardNote) return;
+      if (classicalOpen || closePrompt || postcardNote) return;
       if (library && playback) wakeControls();
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -919,6 +987,18 @@ export default function App() {
   const closePromptView = closePrompt ? (
     <CloseDialog onChoose={chooseClose} onCancel={() => setClosePrompt(false)} />
   ) : null;
+  const classicalShelfView = (
+    <ClassicalShelf
+      open={classicalOpen}
+      library={library}
+      hasLibrary={Boolean(libraryRoot)}
+      onClose={() => setClassicalOpen(false)}
+      onListen={listenToClassical}
+      onChooseRoot={chooseRootForClassical}
+      arrival={classicalArrival}
+      onArrivalConsumed={() => setClassicalArrival(null)}
+    />
+  );
 
   if (fatal) {
     return (
@@ -937,11 +1017,12 @@ export default function App() {
   if (!library || !work || !track) {
     return (
       <>
-        <Welcome playback={playback} working={working} onChoose={() => void chooseFolder()} onRetry={() => void rescan()} />
+        <Welcome playback={playback} working={working} onChoose={() => void chooseFolder()} onRetry={() => void rescan()} onOpenScores={openClassical} />
         <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
         {closePromptView}
         {notice && <div className="notice" role="status"><span>{notice}</span><button onClick={() => setNotice(null)} aria-label="关闭提示"><CloseIcon size={15} /></button></div>}
         <TransferLayer library={null} open={transferOpen} onOpenChange={setTransferOpen} onOpenLibrary={() => {}} onNotice={setNotice} onSummaryChange={setTransferSummary} />
+        {classicalShelfView}
       </>
     );
   }
@@ -984,6 +1065,7 @@ export default function App() {
         <div className="room-brand-area" data-tauri-drag-region><Brand /></div>
         <div className="room-header-fill" data-tauri-drag-region />
         <nav className="room-nav" aria-label="聆听室工具">
+          <button className="moment-entry classical-entry" onClick={openClassical} aria-label="开放古典，唱片册" title="开放古典 · 八张自由入座的唱片"><OpenScoresIcon size={19} /></button>
           <button onClick={() => setDrawer("art")} aria-label="插画" title="插画 · 切换这部作品的主画面"><PictureIcon size={18} /></button>
           <button onClick={() => setDrawer("tracks")} aria-label="曲目" title="曲目 · 查看曲目与字幕同步"><HeadphonesIcon size={18} /></button>
           <button onClick={() => setDrawer("library")} aria-label={`馆藏，共 ${library.works.length} 部作品`} title={`馆藏 · ${library.works.length} 部作品 · 点击浏览`}><LibraryIcon size={17} /></button>
@@ -1110,6 +1192,7 @@ export default function App() {
       )}
 
       <TransferLayer library={library} open={transferOpen} onOpenChange={setTransferOpen} onOpenLibrary={() => setDrawer("library")} onNotice={setNotice} onSummaryChange={setTransferSummary} />
+      {classicalShelfView}
       {notice && <div className="notice" role="status"><span>{notice}</span><button onClick={() => setNotice(null)} aria-label="关闭提示"><CloseIcon size={15} /></button></div>}
       <UpdateBanner status={updates.status} onInstall={() => { void updates.installNow(); }} onRetry={updates.retry} onDismiss={updates.dismiss} />
       {postcardNote && <PostcardStudio note={postcardNote} onClose={() => setPostcardNote(null)} />}

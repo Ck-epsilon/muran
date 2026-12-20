@@ -96,32 +96,45 @@ jobs:
           tagName: v__VERSION__
           releaseName: 幕间 v__VERSION__
           releaseBody: |
-            幕间 v1.3.2 · Windows x64 安装包。安装按当前用户进行，不需要管理员权限。
+            幕间 v1.4.0 · 门开了，进来听。
+            **开放古典，第一册** · Windows x64 · 按当前用户安装，不需要管理员权限。
 
-            **中文 · 收件更顺，删除有数，画面更稳，声音能回来**
+            **8 张唱片。50 段开放录音。3 小时 12 分 52 秒。没有会员，没有试听，没有暗门。**
 
-            - **收件自动整理默认开启，也可以关闭。** 开启时，收齐核对后的音频、匹配字幕、公开插画与文字资料进入作品内的 `音频/`、`字幕/`、`封面/`、`资料/`，写好完成标记才入馆。关闭后，仅之后开始的新收件保留清理后的原文件名，直接平铺在一个新作品目录里，重名加序号，不留角色子目录或标记。偏好只影响之后的新收件：已收作品不重排，进行中的收件（包括接着收）沿用开始时的布局。
-            - **永久删除的是整部作品文件夹，不可恢复。** 在馆藏明确确认后，音频、插画、字幕、资料及文件夹内额外的隐藏文件一起永久移除，不进回收站；旁注和手账独立保留，不会让已删作品复活。改名被占用或权限拒绝时，作品留在原处可重试；若正在一句循环的遍间停顿，会继续原来的停顿倒数，不会借重试提前出声。删空后回到正常空馆藏，重启也不会留下幽灵曲目或自动播放。
-            - **提交删除与清干净是两件事。** 若整个文件夹已移出馆藏，但暂存位置还有文件没清掉，界面明确告警而不再说「全部永久移除」。下次启动会再试；仍失败就再次告警，恢复权限后清理成功才清除告警。告警期间别把作品当仍可播放，也别以为磁盘已经没有那些文件。
-            - **立体画片的底光更稳。** 整幅画保留固定底光，指针附近只有一小片轻量暖光与起伏；相比过去全幅重照明，快速移动时的整体亮度跳动明显减小。局部灯池仍会移动，高细节画面仍可见局部漂移，不是绝对静止。Windows「减少动画」时只留静止底光。
-            - **输出中断时保留曲目位置和播放意图。** 真实切换 Windows 默认输出设备使音频流失效后，恢复时从原位置按原声／调音继续，不将它说成音频损坏；暂停取消自动续播，等待中可改恢复位置或选别的曲目。真实设备切换已在隔离调试版实测，无设备与等待中暂停、定位用调试故障注入验证；没有物理拔插或禁用声卡，也未覆盖等待期间所有交错。
-            - **验证与范围。** 16 项前端测试、生产构建、Rust 格式检查与 69 项 Rust 回归通过；真实公开收件、合成馆藏、独占锁与 ACL 权限注入、逐帧像素采样在隔离调试构建中验收。正式安装包由标签上的 CI 构建，其资产与签名另行核验。本版不包含新的开放古典音乐来源或曲库，古典纯音乐开放来源是后续独立工作。
+            有些音乐不该先亮出付款码。它该在夜里响起来，像一扇没上锁的门。
 
-            **English · Tidier receipts, honest deletion, steadier light, sound that comes back**
+            从巴赫的三十二次转身，到不肯低头的科里奥兰、清晨与山妖、草原的一口长气，再到把新大陆写成故乡的《美国》四重奏。八张原创抽象封套，八次不同的夜色。
 
-            - **Organize new receipts automatically is on by default, and can be turned off.** When on, checked audio, matched subtitles, public illustrations and documents go into the work's `音频/` (audio), `字幕/` (subtitles), `封面/` (illustrations) and `资料/` (documents) folders, with a completion marker before entry into the library. When off, only new receipts started afterwards keep cleaned original filenames directly in one new work folder, with numbered duplicate names and no role folders or marker. The preference affects only future receipts: existing works are not reorganized, and in-progress receipts, including resumed ones, finish with their original layout.
-            - **Permanent deletion removes the whole work folder and cannot be undone.** After explicit confirmation in Library, audio, illustrations, subtitles, documents and extra hidden files inside the folder are permanently removed, without using the Recycle Bin. Notes and journal entries are kept independently and do not bring the work back. If a rename is refused because a file is in use or permission is denied, the work stays in place for retry. If a sentence loop was resting between passes, the same rest countdown continues; retrying the delete does not start sound early. Deleting the last work returns to a normal empty library, with no ghost track or automatic playback after restart.
-            - **Committing a deletion is different from finishing cleanup.** If the folder has left the library but some files remain in temporary deletion storage, Muran shows an explicit warning and no longer claims everything was permanently removed. The next launch retries; if cleanup still fails, the warning returns, and it disappears only after permissions are restored and cleanup succeeds. While warned, do not treat the work as playable or assume its files are gone from disk.
-            - **Steadier ambient light in Relief Pictures.** The whole picture keeps a fixed ambient light, with only a small, light pool of warmth and relief near the pointer. Compared with the former whole-picture relighting, rapid movement produces much smaller global brightness swings. The local pool still moves, and high-detail images can still show visible local drift; this is not absolute stillness. With Windows Reduce motion, only the fixed ambient light remains.
-            - **An output interruption keeps the track, position and listening intent.** When switching the real Windows default output invalidates the audio stream, playback resumes from the saved position in the same Original or Tuned mode once output is available; it is not reported as damaged audio. Pausing cancels automatic resumption, and while waiting you can change the resume position or choose another track. Real endpoint switching was tested in an isolated debug build; no-device waits and pausing or seeking while waiting used a debug-only fault injection. There was no physical unplug or sound-card disable test, and not every possible interleaving during an output wait was covered.
-            - **Verification and scope.** All 16 frontend tests, the production build, Rust formatting and 69 Rust regressions passed. Real public receiving, synthetic libraries, exclusive-handle and ACL permission injection, and frame-by-frame pixel measurements were accepted in isolated debug builds. The CI workflow builds the formal installer from the tagged source; its assets and signatures are verified separately. This release adds no new open classical music source or catalogue; open-source classical instrumental music remains separate follow-up work.
+            点未入席卡片的 **请进馆藏 / Take it home**，这一刻才向 Internet Archive 取它列出的 MP3。打开唱片册不联网，不预取。合上册子，它继续把音乐请进来；整张逐轨核对长度与 SHA‑256，原创封套、许可、来源和逐轨印记一同落盘，然后自动响起。入席后是一个普通的离线文件夹。**没有 DRM，没有租期，没有借阅倒计时。**
 
-            **升级与签名 / Updating and signing**
+            失败可以接着来；关掉再开，从已收到的字节续上。点 **停下**，残片清干净才说停在门外；清不干净就实说，不拿好听话盖住留在磁盘上的半张唱片。落座开始后不可取消，已完成的入席不回滚。
 
-            - 已安装 1.0.2 或更新正式版：点顶部更新图标检查，等待签名下载完成，再点「重启更新」。1.0.1 及更早版本请手动安装一次 1.0.2 或更新的正式版。If you have a formal release from 1.0.2 onward, select the update icon, wait for the signed download to finish, then choose 「重启更新」 (Restart to update). Versions 1.0.1 and earlier need one manual install from 1.0.2 onward.
-            - 更新由应用内固定的 minisign 公钥验签；只有明确点「重启更新」才退出并安装，下载不会自动安装。The embedded minisign key verifies the update; Muran exits and installs only after you choose Restart to update. The installer has no paid Windows Authenticode certificate, so Windows may still show an unknown publisher or SmartScreen warning.
+            **来历不化妆。** 哥德堡是 Open Goldberg 以 CC0 1.0 释出的录音，Internet Archive 条目收的是直接上传的 32 轨 MP3。另外七张署名 Musopen Kickstarter Project，条目标注 Public Domain Mark 1.0；条目还列有 FLAC，但实际请进房间的 18 轨是从 FLAC 转制的 VBR MP3 派生件，不冒充无损原件。标注不等于每个法域、每项权利的保证。本版只交付录音、原创封套与来源印记，不附乐谱。
 
-            完整中英文介绍见 [v1.3.2 发布说明](https://github.com/Ck-epsilon/muran/blob/v1.3.2/docs/releases/v1.3.2.md)；操作、迁移与真实验证边界见 [使用与迁移](https://github.com/Ck-epsilon/muran/blob/main/docs/%E4%BD%BF%E7%94%A8%E4%B8%8E%E8%BF%81%E7%A7%BB.md) 和 [架构与验证](https://github.com/Ck-epsilon/muran/blob/main/docs/%E6%9E%B6%E6%9E%84%E4%B8%8E%E9%AA%8C%E8%AF%81.md)。
+            **验到声响，不拿截图凑数。** 最终源码通过 16 项前端测试、生产构建、类型检查、Rust 格式检查与 78 项 Rust 回归。重建后的最终调试候选从真空馆藏真实请进草原，整文件 SHA‑256、封套与新版双语来历逐字节核对；自动合册起播，停掉进程重开，仍从保存的位置发声。最终候选真实点停下后，目标与暂存均无残留。同轮较早调试候选还完整请进哥德堡、科里奥兰与培尔·金特；调试迭代合计实收 4 张、38 轨、175,850,709 字节。另 4 张只做来源冻结核对，未算应用内完整入馆；坏响应与清理失败未做真实故障注入。这是调试候选的实测，不冒充正式包已重跑。细账与边界见 [v1.4.0 完整说明](https://github.com/Ck-epsilon/muran/blob/v1.4.0/docs/releases/v1.4.0.md) 与 [开放古典](https://github.com/Ck-epsilon/muran/blob/main/docs/open-classical.md)。
+
+            ---
+
+            # Muran v1.4.0 · The door is open. Come listen.
+            **Open Scores, Volume I** · Windows x64 · per-user install, no administrator required.
+
+            **8 albums. 50 recordings. 3 hours 12 minutes 52 seconds. No paywall. No trial. No catch.**
+
+            Some music should not ask for your password first. It should arrive at night, like a door left unlocked.
+
+            From Bach's thirty-two turns to a storm that will not kneel, dawn with trolls too near, a steppe held in one breath, and a new world written like home. Eight original abstract sleeves. Eight different nights.
+
+            Choose **请进馆藏 / Take it home** on an album not yet in the room; only then does Muran ask Internet Archive for the MP3s it lists. Open the record book and nothing is fetched. Close it and the album keeps arriving. Every track's length and SHA‑256 are checked before the sleeve, sources, license and per-track imprints settle onto disk together, and the music begins. At home it is an ordinary offline folder. **No DRM. No rental clock.**
+
+            A failed transfer resumes. Close the app and return to the same album; checked bytes carry on. **Stop** says you are at the door only when this attempt's pieces are really gone. If they cannot be cleared, Muran says so — no sweet wording over half an album left on disk. Once settling begins there is no cancel; completed entries do not roll back.
+
+            **Provenance without makeup.** Goldberg is Open Goldberg's CC0 1.0 release; its Internet Archive item holds the 32 MP3 tracks as directly uploaded. The other seven credit the Musopen Kickstarter Project. That item carries Public Domain Mark 1.0 and also lists FLAC, but the 18 tracks Muran actually takes home are VBR MP3 derivatives transcoded from FLAC — not lossless originals wearing a new label. A designation is not a warranty in every jurisdiction or for every right. This release delivers recordings, original sleeves and source imprints only; no sheet music.
+
+            **Evidence you can hear, not screenshots padding a claim.** The final source passed 16 frontend tests, the production build, type-check, Rust formatting and 78 Rust regressions. The rebuilt final debug candidate took Steppes into a truly empty library, with the complete file's SHA‑256, original sleeve and new bilingual provenance verified byte for byte. It settled, played, and after a process restart the same album sounded again from its saved position. A real Stop on the final candidate left neither target nor staging. Earlier debug candidates in this round also fully took in Goldberg, Coriolan and Peer Gynt: four albums, 38 tracks, 175,850,709 bytes across debug iterations. The other four were fetched and fingerprinted during source freeze only, not counted as complete in-app arrivals; malformed responses and failed cleanup were not fault-injected. These are debug-candidate measurements, not a claim that the signed installer was rerun. Figures, scope and limits: [full v1.4.0 notes](https://github.com/Ck-epsilon/muran/blob/v1.4.0/docs/releases/v1.4.0.md) and [Open Scores](https://github.com/Ck-epsilon/muran/blob/main/docs/open-classical.md).
+
+            **更新与签名 / Updating and signing.** 已安装 1.0.2 或更新正式版，点顶部更新图标，等验签下载完成，再明确点「重启更新」。1.0.1 及更早版本需要手动安装一次 1.0.2 或更新正式版。安装包没有购买 Windows Authenticode 证书，Windows 仍可能显示未知发布者或 SmartScreen；应用内 minisign 签名不等于 Authenticode。From 1.0.2 onward, use the header's update icon and choose Restart to update only after the signed download completes. Versions 1.0.1 and earlier need one manual install of 1.0.2 or newer. No paid Windows Authenticode certificate: Windows may still show an unknown publisher or SmartScreen; in-app minisign is not Authenticode.
+
+            安装包由 `v1.4.0` 标签上的 CI 从已审源码构建；正式资产的字节、哈希、版本、签名与更新清单核验另记于完整发布说明。The tagged CI builds the installer from reviewed source; size, hashes, versions, signatures and the updater manifest are recorded in the full notes after publication.
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true

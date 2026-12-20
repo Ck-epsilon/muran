@@ -164,6 +164,7 @@ pub struct PlaybackView {
 pub struct Snapshot {
     pub playback: PlaybackView,
     pub library: Option<LibraryView>,
+    pub root: Option<String>,
     pub notes: Vec<Annotation>,
     pub journal: Vec<JournalDay>,
     pub preferences: PreferencesView,

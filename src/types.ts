@@ -115,6 +115,7 @@ export type Preferences = {
 export type Snapshot = {
   playback: Playback;
   library: Library | null;
+  root: string | null;
   notes: Annotation[];
   journal: JournalDay[];
   preferences: Preferences;
@@ -183,6 +184,69 @@ export type TransferSummary = {
   waiting: number;
   finished: number;
   total: number;
+};
+
+export type ClassicalTrack = {
+  title: string;
+  filename: string;
+  durationMs: number;
+  bytes: number;
+  sha256: string;
+  archivePath: string;
+  url: string;
+};
+
+export type ClassicalEdition = {
+  id: string;
+  folder: string;
+  cover: string;
+  titleZh: string;
+  titleEn: string;
+  composerZh: string;
+  composerEn: string;
+  performer: string;
+  roleZh: string;
+  roleEn: string;
+  year: string;
+  recordingZh: string;
+  recordingEn: string;
+  license: string;
+  licenseUrl: string;
+  source: string;
+  sourceUrl: string;
+  sourcePageUrl: string;
+  rightsNote: string;
+  rightsNoteEn: string;
+  transferNoteZh: string;
+  transferNoteEn: string;
+  taglineZh: string;
+  taglineEn: string;
+  itemId: string;
+  tracks: ClassicalTrack[];
+  trackCount: number;
+  totalBytes: number;
+  totalDurationMs: number;
+  installedWorkId: string | null;
+};
+
+export type ClassicalCatalog = {
+  schema: number;
+  volume: number;
+  titleZh: string;
+  titleEn: string;
+  editions: ClassicalEdition[];
+};
+
+export type ClassicalProgress = {
+  editionId: string;
+  phase: "downloading" | "finishing" | "cancelling" | "failed" | "cancelled" | "done";
+  bytesDone: number;
+  totalBytes: number;
+  tracksDone: number;
+  totalTracks: number;
+  currentTitle: string | null;
+  error: string | null;
+  workId: string | null;
 };
 
 export type DrawerTab =

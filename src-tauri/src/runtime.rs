@@ -702,6 +702,7 @@ impl Runtime {
                     works: data.works.clone(),
                 })
             },
+            root: data.prefs.root.clone(),
             notes: data.prefs.notes.clone(),
             journal: data.prefs.journal.clone(),
             preferences: preferences_view(&data.prefs),
@@ -801,6 +802,26 @@ impl Runtime {
 
     pub fn cancel_transfer(&self, id: &str) -> Result<(), String> {
         self.inner.transfers.cancel(id)
+    }
+
+    /// The one library folder into which a chosen Open Scores album can be
+    /// installed. Choosing a folder is generic; no ASMR transfer is required.
+    pub(crate) fn clone_handle(&self) -> Runtime {
+        self.clone()
+    }
+
+    pub fn classical_root(&self) -> Result<PathBuf, String> {
+        let root = self
+            .lock()
+            .prefs
+            .root
+            .clone()
+            .map(PathBuf::from)
+            .ok_or_else(|| "先选一个地方安放音乐，再把这张唱片请进来。".to_string())?;
+        if !root.is_dir() {
+            return Err("聆听文件夹现在打不开。重新选择一个地方安放音乐，再回来收下唱片。".into());
+        }
+        std::fs::canonicalize(&root).map_err(|error| format!("聆听文件夹现在打不开：{error}"))
     }
 
     pub fn dismiss_transfer(&self, id: &str) -> Result<(), String> {
@@ -1178,6 +1199,7 @@ impl Runtime {
                     works: data.works.clone(),
                 })
             },
+            root: data.prefs.root.clone(),
             notes: data.prefs.notes.clone(),
             journal: data.prefs.journal.clone(),
             preferences: preferences_view(&data.prefs),
@@ -2195,6 +2217,7 @@ mod tests {
         let restored = Runtime::new(Some(app_data));
         let snapshot = restored.snapshot();
         assert!(snapshot.library.is_none());
+        assert_eq!(snapshot.root.as_deref(), Some(saved_root.as_str()));
         assert_eq!(snapshot.playback.phase, "empty");
         assert_eq!(snapshot.playback.error, None);
         {
@@ -2205,6 +2228,7 @@ mod tests {
         drop(restored);
 
         let manual = Runtime::new(Some(base.join("fresh")));
+        assert_eq!(manual.snapshot().root, None);
         assert_eq!(
             manual.open_root(&root, None).unwrap_err(),
             library::NO_AUDIO_MESSAGE

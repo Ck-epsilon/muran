@@ -1,4 +1,5 @@
 mod audio;
+mod classical;
 mod download;
 mod library;
 mod model;
@@ -8,6 +9,7 @@ mod prefs;
 mod runtime;
 mod subtitles;
 
+use classical::{ClassicalCatalog, ClassicalManager, ClassicalProgress};
 use download::{TransferInspection, TransferView};
 use model::{DeleteOutcome, PlaybackView, Snapshot};
 use runtime::Runtime;
@@ -203,12 +205,47 @@ fn ready(app: AppHandle, runtime: State<'_, Runtime>) -> Result<(), String> {
 
 #[tauri::command]
 fn choose_folder(app: AppHandle, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
+    if app.state::<ClassicalManager>().is_active() {
+        return Err(
+            "开放古典正在入馆。等这张唱片落座，或在开放古典唱片册让它停下，再更换聆听文件夹。"
+                .into(),
+        );
+    }
     let snapshot = runtime.choose_folder()?;
     if let Some(root) = snapshot.library.as_ref().map(|l| l.root.clone()) {
         let _ = app.asset_protocol_scope().allow_directory(root, true);
     }
     runtime.emit(&app);
     Ok(snapshot)
+}
+
+#[tauri::command]
+fn classical_catalog(runtime: State<'_, Runtime>) -> ClassicalCatalog {
+    classical::catalog_view(runtime.classical_root().ok().as_deref())
+}
+
+#[tauri::command]
+fn classical_progress(manager: State<'_, ClassicalManager>) -> Option<ClassicalProgress> {
+    manager.progress()
+}
+
+#[tauri::command]
+fn classical_start(
+    app: AppHandle,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, ClassicalManager>,
+    edition_id: String,
+) -> Result<ClassicalProgress, String> {
+    manager.start(app, runtime.clone_handle(), &edition_id)
+}
+
+#[tauri::command]
+fn classical_cancel(
+    app: AppHandle,
+    manager: State<'_, ClassicalManager>,
+    edition_id: String,
+) -> Result<ClassicalProgress, String> {
+    manager.cancel(&app, &edition_id)
 }
 
 #[tauri::command]
@@ -703,6 +740,7 @@ pub fn run() {
             let app_data = app.path().app_data_dir().ok();
             let runtime = Runtime::new(app_data);
             app.manage(runtime.clone());
+            app.manage(ClassicalManager::new());
             if let Some(root) = runtime.snapshot().library.map(|l| l.root) {
                 let _ = app.asset_protocol_scope().allow_directory(root, true);
             }
@@ -829,6 +867,10 @@ pub fn run() {
             ready,
             choose_folder,
             rescan,
+            classical_catalog,
+            classical_progress,
+            classical_start,
+            classical_cancel,
             select_work,
             select_track,
             select_art,

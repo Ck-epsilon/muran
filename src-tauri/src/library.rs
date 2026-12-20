@@ -199,6 +199,7 @@ fn files_under(directory: &Path, max_depth: usize) -> Vec<PathBuf> {
         .filter_entry(|e| {
             !e.file_type().is_symlink()
                 && e.file_name() != std::ffi::OsStr::new(crate::download::INCOMING_DIR)
+                && e.file_name() != std::ffi::OsStr::new(crate::classical::STAGING_DIR)
         })
         .filter_map(Result::ok)
     {
@@ -653,7 +654,11 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
             e.file_type()
                 .map(|t| t.is_dir() && !t.is_symlink())
                 .unwrap_or(false)
+                && std::fs::symlink_metadata(e.path())
+                    .map(|metadata| crate::classical::is_plain_dir(&metadata))
+                    .unwrap_or(false)
                 && e.file_name().to_string_lossy() != crate::download::INCOMING_DIR
+                && e.file_name().to_string_lossy() != crate::classical::STAGING_DIR
         })
         .map(|e| e.path())
         .filter(|child| {
@@ -678,6 +683,13 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
         // The old app labels a single-child collection with the chosen
         // folder's name. This only changes the display title, never its ID.
         works[0].title = file_name(&root);
+    }
+    // A downloaded Open Scores album carries its own human title. Paths and
+    // stable work IDs remain attached to the folder, just like any other work.
+    for work in &mut works {
+        if let Some(title) = crate::classical::installed_display_title(Path::new(&work.directory)) {
+            work.title = title;
+        }
     }
     if works.is_empty() {
         return Err(NO_AUDIO_MESSAGE.into());
