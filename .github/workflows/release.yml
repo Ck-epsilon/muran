@@ -96,45 +96,121 @@ jobs:
           tagName: v__VERSION__
           releaseName: 幕间 v__VERSION__
           releaseBody: |
-            幕间 v1.4.0 · 门开了，进来听。
-            **开放古典，第一册** · Windows x64 · 按当前用户安装，不需要管理员权限。
+            # 幕间 v1.4.0 · 门开了，进来听。
 
-            **8 张唱片。50 段开放录音。3 小时 12 分 52 秒。没有会员，没有试听，没有暗门。**
+            **Open Scores · 开放古典，第一册**
+
+            ## 中文介绍
 
             有些音乐不该先亮出付款码。它该在夜里响起来，像一扇没上锁的门。
 
-            从巴赫的三十二次转身，到不肯低头的科里奥兰、清晨与山妖、草原的一口长气，再到把新大陆写成故乡的《美国》四重奏。八张原创抽象封套，八次不同的夜色。
+            **幕间 v1.4.0 带来开放古典：8 张唱片，50 段开放录音，3 小时 12 分 52 秒。没有会员，没有试听，没有暗门。** 从欢迎页的旋纹唱片，或顶栏的 **开放古典** 推开唱片册。每一张封面都为这一刻重新画过；每一张唱片都等你亲手请进自己的房间。
 
-            点未入席卡片的 **请进馆藏 / Take it home**，这一刻才向 Internet Archive 取它列出的 MP3。打开唱片册不联网，不预取。合上册子，它继续把音乐请进来；整张逐轨核对长度与 SHA‑256，原创封套、许可、来源和逐轨印记一同落盘，然后自动响起。入席后是一个普通的离线文件夹。**没有 DRM，没有租期，没有借阅倒计时。**
+            ### 第一册
 
-            失败可以接着来；关掉再开，从已收到的字节续上。点 **停下**，残片清干净才说停在门外；清不干净就实说，不拿好听话盖住留在磁盘上的半张唱片。落座开始后不可取消，已完成的入席不回滚。
+            - **哥德堡变奏曲 BWV 988** · 巴赫，Kimiko Ishizaka —— 三十二次转身，回到最初那一眼。
+            - **科里奥兰序曲 Op. 62** · 贝多芬，捷克国家交响乐团 —— 不肯低头的人，把风暴写成序曲。
+            - **培尔·金特第一组曲 Op. 46** · 格里格，捷克国家交响乐团 —— 清晨太亮，山妖太近。
+            - **g小调第四十交响曲 K. 550** · 莫扎特，捷克国家交响乐团 —— 连优雅，也在发抖。
+            - **在中亚细亚草原上** · 鲍罗丁，捷克国家交响乐团 —— 把一整片草原，拉成一口长气。
+            - **沃尔塔瓦河** · 斯美塔那，捷克国家交响乐团 —— 水从时间里冲出来。
+            - **A大调钢琴奏鸣曲 D. 664** · 舒伯特，Paul Pitman —— 阳光落在琴键上，像从没受过伤。
+            - **F大调弦乐四重奏《美国》Op. 96** · 德沃夏克，Musopen String Quartet —— 把新大陆，写成故乡。
 
-            **来历不化妆。** 哥德堡是 Open Goldberg 以 CC0 1.0 释出的录音，Internet Archive 条目收的是直接上传的 32 轨 MP3。另外七张署名 Musopen Kickstarter Project，条目标注 Public Domain Mark 1.0；条目还列有 FLAC，但实际请进房间的 18 轨是从 FLAC 转制的 VBR MP3 派生件，不冒充无损原件。标注不等于每个法域、每项权利的保证。本版只交付录音、原创封套与来源印记，不附乐谱。
+            ### 请进馆藏，把音乐留下
 
-            **验到声响，不拿截图凑数。** 最终源码通过 16 项前端测试、生产构建、类型检查、Rust 格式检查与 78 项 Rust 回归。重建后的最终调试候选从真空馆藏真实请进草原，整文件 SHA‑256、封套与新版双语来历逐字节核对；自动合册起播，停掉进程重开，仍从保存的位置发声。最终候选真实点停下后，目标与暂存均无残留。同轮较早调试候选还完整请进哥德堡、科里奥兰与培尔·金特；调试迭代合计实收 4 张、38 轨、175,850,709 字节。另 4 张只做来源冻结核对，未算应用内完整入馆；坏响应与清理失败未做真实故障注入。这是调试候选的实测，不冒充正式包已重跑。细账与边界见 [v1.4.0 完整说明](https://github.com/Ck-epsilon/muran/blob/v1.4.0/docs/releases/v1.4.0.md) 与 [开放古典](https://github.com/Ck-epsilon/muran/blob/main/docs/open-classical.md)。
+            点一张未入席唱片的 **请进馆藏 / Take it home**。只有这一刻，幕间才去 Internet Archive 取它列出的 MP3；打开唱片册不联网，没有预取。进度会告诉你已收好几轨、此刻在收哪一段。可以合上唱片册让它继续，也可以接着听馆里别的歌。整张长度与逐轨 SHA‑256 全部核对后，唱片才连同封套、来源、许可和逐轨印记一起落座，随后自动响起。
+
+            网络失手会留下已核对的内容，点 **接着请进来** 接着取。正常退出或意外结束后，暂存仍在；重开再请同一张，会从已收到的字节续上。点 **停下** 是把它送回门外：幕间收拾这次残片，确实清干净才说已停在门外；收拾不了就实说，留着重试。收齐并开始落座后不再取消，也不回滚已完成的入席。
+
+            入席的唱片是聆听文件夹里一个普通目录：来源提供的 MP3、原创 `cover.png`、归属标记与双语 `OPEN-CLASSICAL.txt`。它进入原有馆藏、曲目与手账，离线可播，不依赖本项目的服务器或账号。**没有 DRM，没有租期，没有借阅倒计时。**
+
+            ### 来历写得清楚，封面另起一笔
+
+            哥德堡变奏曲由 Open Goldberg 以 **CC0 1.0** 释出，钢琴 Kimiko Ishizaka；Internet Archive 条目收的是直接上传的 32 轨 MP3。其余七张署名 Musopen Kickstarter Project，该条目还列有 FLAC，但幕间实际请进房间的 18 轨是从 FLAC 转制的 VBR MP3 派生件，不冒充无损原件。条目对录音标注 **Public Domain Mark 1.0**；那是来源的标注，不是对每个法域、每项作曲或表演者权利的保证。
+
+            八张封套是幕间原创的抽象画，不是历史肖像或原版发行封面。本版只收录音、封套与来源印记，**不附乐谱**，也没有把任何乐谱算作已交付内容。逐张来源链接、许可边界与数据去向见 [开放古典](../open-classical.md)。
+
+            ### 验证与升级
+
+            最终源码通过 **16 项前端测试**、生产构建与类型检查、Rust 格式检查和 **78 项 Rust 回归**。重建后的最终调试候选从真空馆藏请进第一张：草原一轨、10,682,880 字节，整文件 SHA‑256、原创封套和双语来历逐字节对过；自动合册起播，停掉进程重开，同一张仍从保存的位置继续出声。真实点停下后，目标与暂存都没有留下。同轮较早的调试候选还完整请进过哥德堡、科里奥兰与培尔·金特；本轮调试迭代合计实收四张、38 轨、175,850,709 字节。另四张只做了来源冻结的逐轨核对，不算应用内完整入馆；远程坏响应与清理失败没有做真实注入。细账、范围与未测边界见 [开放古典](../open-classical.md#验收证据最终源码隔离调试候选)。
+
+            Windows x64 更新。已安装 1.0.2 或更新正式版的听友，可点顶栏更新图标，等内置 minisign 公钥验签并下载完成后点 **重启更新**。1.0.1 及更早版本请手动安装一次。现有馆藏、偏好、旁注与手账保留。安装包没有购买 Windows Authenticode 证书，Windows 仍可能显示未知发布者或 SmartScreen；应用内 minisign 签名不等于 Authenticode。
 
             ---
 
             # Muran v1.4.0 · The door is open. Come listen.
-            **Open Scores, Volume I** · Windows x64 · per-user install, no administrator required.
 
-            **8 albums. 50 recordings. 3 hours 12 minutes 52 seconds. No paywall. No trial. No catch.**
+            **Open Scores · Volume I**
+
+            ## English introduction
 
             Some music should not ask for your password first. It should arrive at night, like a door left unlocked.
 
-            From Bach's thirty-two turns to a storm that will not kneel, dawn with trolls too near, a steppe held in one breath, and a new world written like home. Eight original abstract sleeves. Eight different nights.
+            **Muran v1.4.0 opens Open Scores: 8 albums, 50 recordings, 3 hours 12 minutes 52 seconds. No paywall. No trial. No catch.** Open the first volume from the record emblem on the welcome screen or **Open Scores** in the header. Every sleeve is drawn anew. Every album waits for you to take it into your own room.
 
-            Choose **请进馆藏 / Take it home** on an album not yet in the room; only then does Muran ask Internet Archive for the MP3s it lists. Open the record book and nothing is fetched. Close it and the album keeps arriving. Every track's length and SHA‑256 are checked before the sleeve, sources, license and per-track imprints settle onto disk together, and the music begins. At home it is an ordinary offline folder. **No DRM. No rental clock.**
+            ### Volume I
 
-            A failed transfer resumes. Close the app and return to the same album; checked bytes carry on. **Stop** says you are at the door only when this attempt's pieces are really gone. If they cannot be cleared, Muran says so — no sweet wording over half an album left on disk. Once settling begins there is no cancel; completed entries do not roll back.
+            - **Goldberg Variations, BWV 988** · Johann Sebastian Bach, Kimiko Ishizaka — Thirty-two turns. One glance, unchanged.
+            - **Coriolan Overture, Op. 62** · Ludwig van Beethoven, Czech National Symphony Orchestra — A storm that refuses to kneel.
+            - **Peer Gynt Suite No. 1, Op. 46** · Edvard Grieg, Czech National Symphony Orchestra — The dawn is bright. The trolls are near.
+            - **Symphony No. 40 in G minor, K. 550** · Wolfgang Amadeus Mozart, Czech National Symphony Orchestra — Even grace trembles.
+            - **In the Steppes of Central Asia** · Alexander Borodin, Czech National Symphony Orchestra — A whole steppe, held in one breath.
+            - **Vltava** · Bedřich Smetana, Czech National Symphony Orchestra — Water breaking out of time.
+            - **Piano Sonata in A major, D. 664** · Franz Schubert, Paul Pitman — Sunlight on the keys, as if nothing ever broke.
+            - **String Quartet No. 12 in F major, Op. 96, “American”** · Antonín Dvořák, Musopen String Quartet — A new world, written like home.
 
-            **Provenance without makeup.** Goldberg is Open Goldberg's CC0 1.0 release; its Internet Archive item holds the 32 MP3 tracks as directly uploaded. The other seven credit the Musopen Kickstarter Project. That item carries Public Domain Mark 1.0 and also lists FLAC, but the 18 tracks Muran actually takes home are VBR MP3 derivatives transcoded from FLAC — not lossless originals wearing a new label. A designation is not a warranty in every jurisdiction or for every right. This release delivers recordings, original sleeves and source imprints only; no sheet music.
+            ### Take it home. Keep the music.
 
-            **Evidence you can hear, not screenshots padding a claim.** The final source passed 16 frontend tests, the production build, type-check, Rust formatting and 78 Rust regressions. The rebuilt final debug candidate took Steppes into a truly empty library, with the complete file's SHA‑256, original sleeve and new bilingual provenance verified byte for byte. It settled, played, and after a process restart the same album sounded again from its saved position. A real Stop on the final candidate left neither target nor staging. Earlier debug candidates in this round also fully took in Goldberg, Coriolan and Peer Gynt: four albums, 38 tracks, 175,850,709 bytes across debug iterations. The other four were fetched and fingerprinted during source freeze only, not counted as complete in-app arrivals; malformed responses and failed cleanup were not fault-injected. These are debug-candidate measurements, not a claim that the signed installer was rerun. Figures, scope and limits: [full v1.4.0 notes](https://github.com/Ck-epsilon/muran/blob/v1.4.0/docs/releases/v1.4.0.md) and [Open Scores](https://github.com/Ck-epsilon/muran/blob/main/docs/open-classical.md).
+            Choose **请进馆藏 / Take it home** on an album that is not yet in the room. Only then does Muran ask Internet Archive for the MP3s it lists. Opening the record book fetches nothing; there is no prefetch. The progress line names the tracks already checked and the one being received. Close the book and it keeps going; keep listening to something else while it does. When every track's length and SHA‑256 have been checked, the whole album settles into the library with its sleeve, sources, license and per-track imprints — then the music begins.
 
-            **更新与签名 / Updating and signing.** 已安装 1.0.2 或更新正式版，点顶部更新图标，等验签下载完成，再明确点「重启更新」。1.0.1 及更早版本需要手动安装一次 1.0.2 或更新正式版。安装包没有购买 Windows Authenticode 证书，Windows 仍可能显示未知发布者或 SmartScreen；应用内 minisign 签名不等于 Authenticode。From 1.0.2 onward, use the header's update icon and choose Restart to update only after the signed download completes. Versions 1.0.1 and earlier need one manual install of 1.0.2 or newer. No paid Windows Authenticode certificate: Windows may still show an unknown publisher or SmartScreen; in-app minisign is not Authenticode.
+            A failed transfer keeps what was already checked. **接着请进来 / Keep going** resumes from those bytes. After a normal exit or an unexpected one, the hidden staging remains; reopen, ask for the same album again, and it carries on. **停下 / Stop** is walking back out: Muran clears this attempt's pieces and says you are at the door only when they are really gone. If they cannot be cleared, it tells you so and lets you try again. Once every track is in and settling begins, there is no cancel and no rollback of a completed entry.
 
-            安装包由 `v1.4.0` 标签上的 CI 从已审源码构建；正式资产的字节、哈希、版本、签名与更新清单核验另记于完整发布说明。The tagged CI builds the installer from reviewed source; size, hashes, versions, signatures and the updater manifest are recorded in the full notes after publication.
+            An album at home is an ordinary folder: the MP3s from the source, an original `cover.png`, a small ownership marker and bilingual `OPEN-CLASSICAL.txt`. It joins the existing library, tracks and journal, plays offline, and needs neither a Muran server nor an account. **No DRM. No rental clock.**
+
+            ### The provenance is explicit. The artwork is new.
+
+            Open Goldberg released the Goldberg recording under **CC0 1.0**, with Kimiko Ishizaka at the piano; the Internet Archive item holds the 32 MP3 tracks as directly uploaded. The other seven credit the Musopen Kickstarter Project. That item also lists FLAC, but the 18 tracks Muran actually takes home are VBR MP3 derivatives transcoded from FLAC — never passed off as lossless originals. The item's recordings carry **Public Domain Mark 1.0**: that is the source's designation, not a warranty about composers' or performers' rights in every jurisdiction.
+
+            All eight sleeves are original abstract artwork drawn for Muran, not historical portraits or original release covers. This release delivers recordings, artwork and source imprints only: **no sheet music is included**. Source links, license boundaries and network details are in [Open Scores](../open-classical.md).
+
+            ### Verification and updating
+
+            The final source passed **16 frontend tests**, the production build and type-check, Rust formatting, and **78 Rust regressions**. The rebuilt final debug candidate took its first album into a truly empty library: one Steppes track, 10,682,880 bytes, with the complete file's SHA‑256, original sleeve and bilingual provenance checked byte for byte. It arrived, began playing, and after a process restart that same album carried on from the saved position. A real **Stop** left neither the target nor staging behind. Earlier debug candidates in this round fully received Goldberg, Coriolan and Peer Gynt; across the round's debug iterations, four albums — 38 tracks, 175,850,709 bytes — were really received. The other four were only fetched and fingerprinted during source freeze, not taken end-to-end through the app; remote malformed responses and failed cleanup were not fault-injected. Figures, scope and untested limits: [Open Scores](../open-classical.md) (Chinese).
+
+            Windows x64 update. From 1.0.2 onward, choose the update icon in the header, wait for the signed download to complete, then choose **重启更新 / Restart to update**. Versions 1.0.1 and earlier need one manual install. Existing libraries, preferences, notes and journal remain. The installer has no paid Windows Authenticode certificate; Windows may still show an unknown publisher or SmartScreen warning. The in-app minisign signature is not Authenticode.
+
+            ## 安装包与独立核验记录 / Release assets and independent checks
+
+            正式安装包由 `v1.4.0` 标签上的发布工作流从已审源码构建。注释标签对象 `5eacf43e5f0c800643eee1ddcc44f9e1a153c247` 解引用到提交 `808b4944a908e4474e0b5fe2de4825504e8440a7`。公开的 Release `490222287` 于 **2026-12-20 17:03:03 UTC** 发布，非草稿、非预发布，`releases/latest` 指向它。Release 工作流 `50652778427`（push，第 1 次尝试）于 16:50:38–17:03:41 UTC 成功，job 的 17 个上报步骤全部通过；同提交的 Check 工作流 `50652778455` 于 16:50:38–16:53:43 UTC 成功，13 个步骤全部通过。
+
+            | 公开资产 | 资产 ID | 字节 | SHA‑256 |
+            | --- | ---: | ---: | --- |
+            | `latest.json` | 911660364 | 8,106 | `e5a3e4dfc1643865d6072ad47646f662e4151c083959c8a247f6a779944df787` |
+            | `_1.4.0_x64-setup.exe` | 911659569 | 306,440,787 | `5c48ed8b9e54b4a02162585879afbaa41714799938c6bc73c5a9edef92845f72` |
+            | `_1.4.0_x64-setup.exe.sig` | 911660324 | 436 | `b59ad26ca1f6f81b6b00713ef903db1a037c0b6e564dfc87d8bf187853fb20c1` |
+
+            三份公开附件均重新下载并逐份复算，大小、SHA‑256 与 GitHub Release API 的资产摘要完全一致。匿名从滚动地址 `releases/latest/download/latest.json` 取回的 8,106 字节也与标签附件完全相同。清单的 `version=1.4.0`、`pub_date=2026-12-20T17:02:56.936Z`；`windows-x86_64` 与 `windows-x86_64-nsis` 都指向安装包资产 `911659569`，两处 `signature` 均逐字等于 `.sig` 附件。
+
+            外层 base64 为 436 字符，解码为 325 字节的 minisign 文本。由标签提交的 `tauri.conf.json` 嵌入公钥解出 key id `627893B4C1AF4C8E` 与原始公钥行 `RWSOTK/BtJN4Yqf6OJqqoUgTSv61Wef8lFp+HyKAjaX0GnfwoZGSFxIm`；独立工具 `signature-check.exe`（minisign-verify 0.3.2）流式核验安装包完整 **306,440,787 字节**成功，输出 `VERIFIED bytes=306440787 verifier=minisign-verify 0.3.2`。受信注释为时间戳 `1797786162`（2026-12-20 17:02:42 UTC）、原文件名 `幕间_1.4.0_x64-setup.exe`、`version:1.4.0`。这是对安装包的更新器签名；清单携带的是同一签名，不是 `latest.json` 的自签名。
+
+            正式安装包的 PE `ProductName`、`FileDescription` 均为「幕间」，`ProductVersion`、`FileVersion` 均为 `1.4.0`，Windows Authenticode 状态为 `NotSigned`。这是 updater minisign，不是 Microsoft 代码签名。发布后的 25 项独立核对全部通过，原始 API 响应、下载件、解码签名、验签输出与报告保留在仓库外 `E:\muran-classical-fixture\release-v1.4.0\`。
+
+            **边界：** 正式包由标签上的 CI 从已审源码与锁定依赖构建；这里只做公开字节的静态核验。没有执行正式安装包，没有操作本机正式安装或数据，也没有用正式包重跑界面验收。动态证据仍属于前面所述最终隔离调试候选 r2。公开的旧 v1.3.2（Release `490152083`）在发布前后的标识、正文、标签指向及三个资产的 ID、名称、大小与摘要保持一致。
+
+            发布时的 5,034 字符正文与清单 `notes`、标签工作流模板逐字一致（GitHub 去掉末尾换行）。随后发布页正文扩展为这份完整说明及核验记录；`latest.json` 附件保持 CI 原字节，其 `notes` 保留发布时的公告，因此最终正文不再等于清单 `notes`。这是发布后的说明更新，不是更新签名或安装包发生变化。
+
+            The tagged workflow built the official installer from reviewed source. Annotated tag object `5eacf43e5f0c800643eee1ddcc44f9e1a153c247` dereferences to commit `808b4944a908e4474e0b5fe2de4825504e8440a7`. Release `490222287` was published at **17:03:03 UTC on 20 December 2026**, neither draft nor prerelease, and `releases/latest` selects it. Release run `50652778427` (push, attempt 1) succeeded from 16:50:38 to 17:03:41 UTC with all 17 reported job steps passing; Check run `50652778455` for the same commit succeeded from 16:50:38 to 16:53:43 UTC with all 13 steps passing.
+
+            All three public assets were downloaded again and recomputed: their sizes and SHA‑256 values match GitHub's asset digests exactly, as listed above. An anonymous fetch of the rolling `releases/latest/download/latest.json` returned the same 8,106 bytes as the tagged attachment. The manifest says version `1.4.0`, `pub_date` `2026-12-20T17:02:56.936Z`, and both Windows platform entries select installer asset `911659569` with the same 436-character signature as the `.sig` attachment.
+
+            Decoded to 325 bytes of minisign text, that signature was verified independently with `minisign-verify 0.3.2` against the updater key embedded at the tagged commit (key id `627893B4C1AF4C8E`). The streaming check covered all **306,440,787 bytes** and returned `VERIFIED bytes=306440787 verifier=minisign-verify 0.3.2`. Its trusted comment gives timestamp `1797786162` (17:02:42 UTC), original filename `幕间_1.4.0_x64-setup.exe` and `version:1.4.0`. This authenticates the installer payload; the manifest carries that same signature and is not itself signed.
+
+            The installer's PE `ProductName` and `FileDescription` are «幕间», its `ProductVersion` and `FileVersion` are both `1.4.0`, and Windows Authenticode reports `NotSigned`. This is the updater's minisign signature, not Microsoft code signing. All 25 independent post-publication checks passed. Raw API replies, downloaded assets, decoded signatures, verifier output and the report are retained outside the repository in `E:\muran-classical-fixture\release-v1.4.0\`.
+
+            **Limits.** The tagged CI built the official package from reviewed source and locked dependencies. These checks are static checks of public bytes. The official installer was not executed, the machine's installed release and data were not operated on, and no UI acceptance was rerun on the official package; that evidence remains the final isolated debug candidate r2 described above. The earlier public v1.3.2 release (`490152083`) kept the same identity, announcement, tag target and asset IDs, names, sizes and digests before and after this publication.
+
+            At publication the 5,034-character announcement matched the manifest's `notes` and the tagged workflow template exactly, after GitHub removed the trailing newline. The release page was later expanded to these full notes and verification records. The immutable `latest.json` asset remains the CI output and its `notes` remain the publication announcement, so the final page no longer equals that field. This is a post-publication documentation update; neither the update signature nor the installer changed.
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: true
