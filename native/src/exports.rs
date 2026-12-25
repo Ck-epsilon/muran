@@ -569,8 +569,9 @@ mod tests {
 
     #[test]
     fn selected_file_is_replaced_exactly_and_oversize_is_rejected_without_touching_it() {
-        let dir = Path::new(r"E:\muran-native-fixtures\native-export-tests");
-        std::fs::create_dir_all(dir).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("muran-native-export-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("journal-regression.md");
         write_export(&target, "旧的导出\n").unwrap();
         write_export(&target, "新的导出\n第二行\n").unwrap();
@@ -589,6 +590,7 @@ mod tests {
         );
         assert!(write_export(&dir.join("missing-folder").join("no.md"), "x").is_err());
         std::fs::remove_file(&target).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

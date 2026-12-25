@@ -917,6 +917,14 @@ pub(crate) fn output_open_attempts_for_test() -> u32 {
     TEST_OUTPUT_OPEN_ATTEMPTS.with(std::cell::Cell::get)
 }
 
+/// Some hosted Windows runners have no render endpoint at all. Hardware-backed
+/// playback tests use this to report an explicit environment skip instead of
+/// mistaking the `NoDevice` recovery state for a product failure.
+#[cfg(test)]
+pub(crate) fn audio_output_is_available_for_test() -> bool {
+    open_output().is_ok()
+}
+
 fn with_output_error_callback<E>(
     builder: DeviceSinkBuilder<E>,
     slot: Arc<Mutex<Option<String>>>,

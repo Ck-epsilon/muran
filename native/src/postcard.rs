@@ -1073,14 +1073,18 @@ mod tests {
 
     #[test]
     fn bad_png_cannot_touch_the_destination() {
-        let dir = Path::new(r"E:\muran-native-fixtures\native-postcard-tests");
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "muran-native-postcard-bad-png-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("regression.png");
         std::fs::write(&target, b"old bytes").unwrap();
         assert!(write_postcard(&target, b"not a png").is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"old bytes");
         assert!(write_postcard(&dir.join("missing").join("x.png"), b"not a png").is_err());
         std::fs::remove_file(&target).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sample(line: &str, note: &str) -> Annotation {
@@ -1157,8 +1161,11 @@ mod tests {
 
     #[test]
     fn valid_png_replaces_the_destination_without_touching_foreign_staging_files() {
-        let dir = Path::new(r"E:\muran-native-fixtures\native-postcard-tests");
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "muran-native-postcard-valid-png-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("positive.png");
         std::fs::write(&target, b"old bytes").unwrap();
         let foreign_name = format!(".muran-postcard-{}.tmp", std::process::id());
@@ -1171,7 +1178,7 @@ mod tests {
         let rendered = render_postcard(&sample("第一行。", "")).unwrap();
         write_postcard(&target, &rendered.png).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), rendered.png);
-        let staging: Vec<_> = std::fs::read_dir(dir)
+        let staging: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .filter(|entry| {
@@ -1193,6 +1200,7 @@ mod tests {
         );
         std::fs::remove_file(&foreign).unwrap();
         std::fs::remove_file(&target).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1220,9 +1228,13 @@ mod tests {
         validate_png(&decorated.png).unwrap();
         let decoded = image::load_from_memory(&decorated.png).unwrap().to_rgba8();
         assert_eq!(decoded.as_raw(), &decorated.rgba);
-        let dir = Path::new(r"E:\muran-native-fixtures\native-postcard-tests");
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "muran-native-postcard-fallback-fonts-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("fallback-symbols.png"), &decorated.png).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
 
         let refused = match render_postcard(&sample("", "无法显示的字符：\u{10FFFF}")) {
             Err(error) => error,
