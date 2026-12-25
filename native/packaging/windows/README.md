@@ -11,9 +11,9 @@
 
 ```powershell
 $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.1 `
+& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.2 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
-  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.1_x64-setup.exe" `
+  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.2_x64-setup.exe" `
   packaging\windows\installer.nsi
 ```
 

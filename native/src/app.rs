@@ -123,6 +123,17 @@ const CHROME_NAV_BUTTON_SIZE: Vec2 = Vec2::new(40.0, 36.0);
 const CHROME_NAV_BUTTON_COUNT: usize = 9;
 const CHROME_TITLEBAR_PADDING: f32 = 2.0;
 
+/// Keep a stationary press eligible for release as a click regardless of how
+/// long it is held. egui's 0.8 s default otherwise turns a slow press into a
+/// drag before release, so a click-only button never fires even when no drag
+/// zone overlaps it. Pointer travel beyond `max_click_dist` still cancels the
+/// click and lets sliders and empty title-bar zones begin their drag.
+fn configure_pointer_interaction(ctx: &egui::Context) {
+    ctx.options_mut(|options| {
+        options.input_options.max_click_duration = f64::INFINITY;
+    });
+}
+
 fn chrome_nav_stride(width: f32) -> f32 {
     if width < 860.0 {
         32.0
@@ -1176,6 +1187,7 @@ pub struct MuranApp {
 impl MuranApp {
     pub fn new(cc: &eframe::CreationContext<'_>, activation: ActivationWatch) -> Self {
         theme::install(&cc.egui_ctx);
+        configure_pointer_interaction(&cc.egui_ctx);
         let events = NativeEvents::new(cc.egui_ctx.clone());
         let runtime = Runtime::new(Some(app_data_directory()));
         let overlay_runtime = runtime.clone();
@@ -3708,6 +3720,98 @@ mod room_stage_tests {
             "overflow must leave an explicit visible marker"
         );
         assert!(layout.galleys.len() <= lines.len());
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn pointer_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        rect: Rect,
+        sense: egui::Sense,
+    ) -> (bool, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut clicked = false;
+        let mut drag_started = false;
+        let output = ctx.run_ui(input, |ui| {
+            let response = ui.interact(rect, egui::Id::new("pointer-gesture-probe"), sense);
+            clicked = response.clicked();
+            drag_started = response.drag_started_by(egui::PointerButton::Primary);
+        });
+        output.drop_without_applying_deltas();
+        (clicked, drag_started)
+    }
+
+    #[test]
+    fn a_stationary_slow_press_still_clicks_without_changing_drag_distance() {
+        fn clicks_after_hold(configure: bool) -> bool {
+            let ctx = egui::Context::default();
+            if configure {
+                configure_pointer_interaction(&ctx);
+            }
+            let rect = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(100.0, 40.0));
+            let pos = rect.center();
+            let click = egui::Sense::click();
+            pointer_frame(&ctx, 0.0, vec![egui::Event::PointerMoved(pos)], rect, click);
+            pointer_frame(&ctx, 0.05, vec![pointer_button(pos, true)], rect, click);
+            pointer_frame(&ctx, 1.1, Vec::new(), rect, click);
+            pointer_frame(&ctx, 1.15, vec![pointer_button(pos, false)], rect, click).0
+        }
+
+        assert!(
+            !clicks_after_hold(false),
+            "control: egui's 0.8 s timeout rejects the slow click before the fix"
+        );
+        assert!(clicks_after_hold(true));
+    }
+
+    #[test]
+    fn a_slow_press_can_still_start_a_drag_after_pointer_travel() {
+        let ctx = egui::Context::default();
+        configure_pointer_interaction(&ctx);
+        assert_eq!(
+            ctx.options(|options| options.input_options.max_click_dist),
+            6.0,
+            "the movement threshold separating clicks from drags must stay unchanged"
+        );
+        let rect = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(100.0, 40.0));
+        let pos = rect.center();
+        let moved = pos + Vec2::new(40.0, 0.0);
+        let both = egui::Sense::click_and_drag();
+        pointer_frame(&ctx, 0.0, vec![egui::Event::PointerMoved(pos)], rect, both);
+        pointer_frame(&ctx, 0.05, vec![pointer_button(pos, true)], rect, both);
+        let (_, early_drag) = pointer_frame(&ctx, 1.1, Vec::new(), rect, both);
+        assert!(
+            !early_drag,
+            "a stationary hold must not turn into a drag by time alone"
+        );
+        let (_, drag_started) = pointer_frame(
+            &ctx,
+            1.12,
+            vec![egui::Event::PointerMoved(moved)],
+            rect,
+            both,
+        );
+        assert!(
+            drag_started,
+            "travel past the unchanged distance threshold starts a drag"
+        );
+        let (clicked_on_release, _) =
+            pointer_frame(&ctx, 1.14, vec![pointer_button(moved, false)], rect, both);
+        assert!(!clicked_on_release);
     }
 }
 
