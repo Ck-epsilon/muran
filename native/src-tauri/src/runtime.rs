@@ -3380,8 +3380,16 @@ mod tests {
     fn skip_without_audio_endpoint() -> bool {
         let available = crate::audio::audio_output_is_available_for_test();
         if !available {
-            eprintln!(
-                "SKIPPED (test environment): no usable Windows audio output endpoint; playback is in output-recovery state"
+            use std::io::Write as _;
+            let test_name = std::thread::current()
+                .name()
+                .unwrap_or("audio playback test")
+                .to_owned();
+            // libtest hides print output from passing tests. Write directly to
+            // the console so the hosted runner's log names every skipped test.
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED (test environment; no usable Windows audio output endpoint): {test_name}"
             );
         }
         !available
