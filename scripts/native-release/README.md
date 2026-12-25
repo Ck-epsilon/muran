@@ -1,0 +1,137 @@
+# Native release channel (`native-v*`)
+
+This directory is the release-only tooling for the native Windows updater. It
+is deliberately separate from the Tauri app at the repository root: the native
+job never runs the root `package.json`, root Cargo code, or the old Tauri
+bundler.
+
+## What a tag carries
+
+`.github/workflows/native-release.yml` is triggered only by pushed
+`native-v*.*.*` tags. That tag must point at a commit containing:
+
+- the complete native source snapshot under `native/`;
+- the native workflow and the pinned release tooling in this directory.
+
+The snapshot in this candidate is the exact tracked export of upstream native
+commit `8a60694ffd4b86393adc082ef316219f6f675a7b` (the source reviewed for
+R26). It includes `src-tauri/`, because the native Rust binary source-includes
+modules from there. Exported build trees, logs and other untracked files are
+not part of the snapshot. The native workflow only addresses `native/`; it
+does not read the legacy Tauri manifest at the repository root.
+
+When advancing the native snapshot, export the reviewed native commit's
+tracked files into `native/`, keep the packaging README and installer version
+in step with `Cargo.toml`/`Cargo.lock`, review the diff, and put the release
+tag on the resulting commit. Do not copy a `target/` directory or other
+uncommitted files into the snapshot.
+
+## Tag and version contract
+
+The only accepted tag spelling is stable `native-vMAJOR.MINOR.PATCH` with no
+leading zeroes, suffix, prerelease or build metadata. Before any build signs
+anything, `Get-NativeReleaseMetadata.ps1` checks that this version matches:
+
+- the single `muran-native` package from
+  `cargo metadata --locked --no-deps`;
+- the `muran-native` entry in `native/Cargo.lock`;
+- `APP_VERSION` in `native/packaging/windows/installer.nsi`;
+- the installer examples in `native/packaging/windows/README.md`.
+
+It also checks that the vendored updater public key is the exact text embedded
+by `native/src/update/verify.rs`, is an Ed25519 minisign key, and has the
+expected old-Tauri key id `627893B4C1AF4C8E`.
+
+## Signing without the legacy root tooling
+
+`signer/package.json` and `signer/package-lock.json` pin only
+`@tauri-apps/cli` 2.13.1. The workflow installs that isolated tree with
+`npm ci --prefix scripts/native-release/signer --ignore-scripts`; it never
+runs root `npm ci` or `npx`.
+
+The only secret inputs are the existing repository secrets
+`TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. They are
+scoped to the probe-signing and installer-signing steps. No key is created,
+written to a file, printed or checked into this branch. If the secret is not
+configured, signing fails.
+
+Before the tests and release build, a small probe is signed with
+`--app-version` and checked by the standalone verifier. That proves the
+protected secret controls the same key and version that the native updater
+trusts. The installer is signed the same way afterward.
+
+`verify-signature/` is a small locked Rust tool using the same pinned
+`minisign-verify` 0.3.2 and `base64` 0.23.1 crates as the native updater. It
+streams the installer, authenticates the Tauri `.sig` asset (standard base64
+whose decoded text is a complete minisign signature), requires the signed
+trusted-comment version to be canonical stable semver equal to the manifest
+version, and pins the public key id. It is built with `--locked` and reused
+for the probe, the staged installer and the uploaded installer.
+
+## Bundle and feed preservation
+
+`New-NativeReleaseBundle.ps1` writes the five release assets into the isolated
+stage directory: the signed installer, its normalized `.sig`, its lowercase
+SHA-256 file, `latest-native.json`, and `latest.json`.
+The workflow keeps the NSIS payload in a sibling `input/` directory; only the
+`bundle/` directory is passed to the validator and contains those five files.
+
+`latest-native.json` contains exactly the native updater's fields. Its one
+target key is `windows-x86_64-nsis`; its URL is exactly
+`https://github.com/<owner>/<repo>/releases/download/native-v<version>/Muran-Native_<version>_x64-setup.exe`.
+The manifest `signature` is text-identical to the `.sig` asset and remains the
+base64 minisign encoding the updater expects.
+
+`latest.json` is copied byte-for-byte from the vendored public v1.4.0 Tauri
+manifest. Its published SHA-256, hard-checked by both scripts, is
+`e5a3e4dfc1643865d6072ad47646f662e4151c083959c8a247f6a779944df787`
+(8106 bytes). The workflow does not fetch or change the old release. It
+attaches that identical file to the new release because publishing a new
+repository-wide latest release moves the rolling `/releases/latest/download/`
+shortcut; old Tauri clients must still find their original v1.4.0 feed at
+`/releases/latest/download/latest.json`. The separate
+`/releases/latest/download/latest-native.json` is the native channel.
+
+`Test-NativeReleaseBundle.ps1` requires exactly those five assets. It verifies
+the installer hash against the checksum asset, the signature text against the
+manifest, strict manifest fields/version/URL, the normalized minisign
+structure, and the exact legacy manifest hash and size. It is run on the local
+stage and again on the files actually downloaded back from the draft.
+
+## Publish sequence and gates
+
+The job uses the job-scoped GitHub token only for the three `gh` steps. It
+checks formatting (`cargo fmt --all -- --check`) and runs locked tests serially
+in both default and `--features native-updater` configurations, then builds
+`--release --locked --features native-updater`. The NSIS installer is
+compiled only from a staged copy of that executable under `input/`, writing
+the installer into the otherwise empty five-asset `bundle/` directory.
+
+Publishing is fail-closed and ordered:
+
+1. build the bundle and verify its structure and signature locally;
+2. `gh release create ... --draft --verify-tag` (never creates a tag and never
+   publishes, deletes or edits the old release);
+3. read the release back, require `isDraft == true`, the exact five asset
+   names and non-empty sizes;
+4. download all assets from the draft and rerun bundle validation plus the
+   Rust signature verifier on those downloaded bytes;
+5. only then `gh release edit ... --draft=false --latest` and read the API
+   state back for `isDraft == false` and `isPrerelease == false`, then require
+   the repository's `GET /releases/latest` endpoint to name this exact tag
+   (`gh release view` does not expose an `isLatest` JSON field).
+
+If validation fails after draft creation, the workflow stops and the assets
+remain an unpublished draft. It never edits an already published release.
+Investigate the failed draft before deleting only that native draft by hand
+and retrying; do not touch the v1.4.0 tag or release.
+
+This candidate was prepared and exercised locally without a tag push, GitHub
+API call or real signing secret. A real tagged run still requires the
+protected secrets above, GitHub-hosted Windows network access for the locked
+Node/Rust dependencies and GitHub release permissions, an available NSIS
+compiler (the workflow uses an installed one or provisions Chocolatey's
+`nsis` package and logs `makensis /VERSION`), and a successful anonymous
+check of both rolling feed URLs after publication. Repository tag protection
+and a protected release environment are operational controls outside this
+workflow.

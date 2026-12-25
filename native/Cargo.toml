@@ -1,0 +1,56 @@
+[package]
+name = "muran-native"
+version = "1.21.0"
+edition = "2021"
+description = "幕间 · 原生 Rust 聆听室"
+
+[[bin]]
+name = "muran-native"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enables the signed, automatic updater in an official Release build.
+# Debug builds and isolated preview copies ignore this feature at runtime.
+native-updater = []
+
+[dependencies]
+# Interface text is drawn with Windows system fonts. Keep egui's bundled Latin
+# fallback fonts out of the executable; the UI never selects them.
+eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
+egui = "0.38.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+# image normalises GIF's omitted loop extension to Infinite. Read the raw
+# repeat value so a GIF without NETSCAPE2.0 still plays its one pass.
+gif = "0.14.2"
+base64 = "0.23.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-mp3", "symphonia-flac", "symphonia-wav", "symphonia-pcm", "symphonia-vorbis", "symphonia-ogg", "symphonia-isomp4", "symphonia-aac"] }
+rfd = "0.15.4"
+reqwest = { version = "0.13.5", features = ["blocking", "json"] }
+# The blocking reqwest client has no read timeout. The download runs on the
+# existing updater worker thread and uses reqwest's async client only so its
+# stalled-body timeout is available; tokio is already reqwest's runtime.
+tokio = { version = "1", features = ["rt", "time", "net"] }
+walkdir = "2.5"
+encoding_rs = "0.8"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+fontdue = "0.9.3"
+tiny-skia = "0.11.4"
+minisign-verify = "0.3.2"
+semver = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_Storage_FileSystem"] }
+tray-icon = "=0.25.1"
+global-hotkey = "=0.8.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

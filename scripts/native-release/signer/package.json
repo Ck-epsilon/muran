@@ -1,0 +1,8 @@
+{
+  "name": "muran-native-release-signer-tools",
+  "private": true,
+  "description": "Pinned Tauri updater signer CLI for the native release workflow only",
+  "dependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

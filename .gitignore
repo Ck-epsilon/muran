@@ -11,3 +11,6 @@ release/
 *.pem
 .DS_Store
 Thumbs.db
+# Native release build trees; the tracked native snapshot lives under native/.
+native/target
+scripts/native-release/verify-signature/target

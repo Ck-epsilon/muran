@@ -1,0 +1,4290 @@
+use crate::art::ArtStore;
+use crate::backend::classical::ClassicalManager;
+use crate::backend::model::{Caption, PlaybackView, SentenceLoopView, Snapshot, WorkView};
+use crate::backend::runtime::Runtime;
+use crate::backend::{app_data_directory, NativeEvents};
+use crate::close_dialog::{self, DialogDecision};
+use crate::floating::FloatingOverlay;
+use crate::gravity::Gravity;
+use crate::keymap::{self, InputMode, Shortcut, UiCommand};
+use crate::motion::MotionWatcher;
+use crate::music_shape::MusicShape;
+use crate::pages::PagesState;
+use crate::ripple_ui::RippleUi;
+use crate::shortcuts_help::ShortcutsHelp;
+use crate::sill::SillOverlay;
+use crate::theme::{self, alpha};
+use crate::update::{self, BannerAction, UpdateController};
+use crate::widgets::{self, ButtonKind};
+use crate::window_shell::{
+    shutdown_problem_description, CloseChoice, CloseDialog, WindowMode, WindowShell,
+};
+use eframe::egui::{
+    self, Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
+    ViewportId,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Every source that can ask MuranApp to leave. Only the successful updater
+/// handoff may leave while `Phase::Installing` is active: NSIS is already
+/// waiting for this PID. A tray Quit, the exit dialog, a capture-exit request
+/// or an OS close request must not discard that handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitTrigger {
+    TrayQuit,
+    CloseDialogExit,
+    CaptureExit,
+    RootWindowClose,
+    InstallerHandoff,
+}
+
+impl ExitTrigger {
+    fn is_user_initiated(self) -> bool {
+        !matches!(self, Self::InstallerHandoff)
+    }
+}
+
+fn exit_permitted(
+    trigger: ExitTrigger,
+    installing: bool,
+    exiting: bool,
+    shutdown_called: bool,
+) -> bool {
+    !exiting && !shutdown_called && (!installing || !trigger.is_user_initiated())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitSaveOutcome {
+    Saved,
+    LoggedForHandoff,
+    ReportedToUser,
+}
+
+/// Handles the preference-save result of an exit that is already underway.
+/// All outcomes continue closing the app. Only an ordinary user exit announces
+/// a save error; the installer handoff only logs it so no blocking dialog can
+/// delay exiting while NSIS is waiting for `/WAITPID`.
+fn handle_exit_save(
+    save_result: Result<(), String>,
+    trigger: ExitTrigger,
+    report_error: &mut dyn FnMut(&str),
+) -> ExitSaveOutcome {
+    match save_result {
+        Ok(()) => ExitSaveOutcome::Saved,
+        Err(error) => {
+            eprintln!(
+                "[window-shell] preference save on quit: {}",
+                crate::pages::scrub_internal_references(&error)
+            );
+            if trigger.is_user_initiated() {
+                report_error(&error);
+                ExitSaveOutcome::ReportedToUser
+            } else {
+                ExitSaveOutcome::LoggedForHandoff
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Room,
+    Ripples,
+    Scores,
+    Inbox,
+    Library,
+    Journal,
+    Preferences,
+}
+
+struct Toast {
+    text: String,
+    until: Instant,
+    warm: bool,
+}
+
+const ROOM_ART_TOP: f32 = 76.0;
+const ROOM_ART_MAX_HEIGHT: f32 = 532.0;
+const ROOM_ART_BOTTOM_CLEARANCE: f32 = 156.0;
+const ROOM_ART_SHIFT: f32 = 12.0;
+const ROOM_INFO_GAP: f32 = 28.0;
+const ROOM_INFO_MARGIN: f32 = 24.0;
+const ROOM_INFO_MIN_WIDTH: f32 = 196.0;
+const CHROME_HEIGHT: f32 = 64.0;
+const CHROME_NAV_START_BIAS: f32 = 188.0;
+const CHROME_NAV_MINIMUM_START: f32 = 190.0;
+const CHROME_NAV_STRIDE: f32 = 42.0;
+const CHROME_NAV_BUTTON_INSET: f32 = 3.0;
+const CHROME_NAV_BUTTON_SIZE: Vec2 = Vec2::new(40.0, 36.0);
+const CHROME_NAV_BUTTON_COUNT: usize = 9;
+const CHROME_TITLEBAR_PADDING: f32 = 2.0;
+
+fn chrome_nav_start(width: f32) -> f32 {
+    (width * 0.5 - CHROME_NAV_START_BIAS).max(CHROME_NAV_MINIMUM_START)
+}
+
+fn chrome_pin_rect(width: f32) -> Rect {
+    Rect::from_center_size(Pos2::new(width - 212.0, 31.0), Vec2::new(38.0, 34.0))
+}
+
+fn chrome_update_rect(width: f32) -> Rect {
+    Rect::from_center_size(Pos2::new(width - 170.0, 31.0), Vec2::new(36.0, 34.0))
+}
+
+/// Dragging belongs to empty title-bar space only. The title-bar widget is
+/// registered before the navigation buttons, so an overlapping drag rectangle
+/// wins their slow press and turns the whole window instead of changing page.
+fn chrome_drag_zones(width: f32) -> Vec<Rect> {
+    let nav_start = chrome_nav_start(width);
+    let toolbar_right = nav_start
+        + CHROME_NAV_BUTTON_INSET
+        + (CHROME_NAV_BUTTON_COUNT - 1) as f32 * CHROME_NAV_STRIDE
+        + CHROME_NAV_BUTTON_SIZE.x;
+    let pin_left = chrome_pin_rect(width).left();
+    let left = Rect::from_min_max(
+        Pos2::ZERO,
+        Pos2::new(
+            (nav_start - CHROME_TITLEBAR_PADDING).max(0.0),
+            CHROME_HEIGHT,
+        ),
+    );
+    let right_start = toolbar_right + CHROME_TITLEBAR_PADDING;
+    let right_end = pin_left - CHROME_TITLEBAR_PADDING;
+    let right = (right_end > right_start).then(|| {
+        Rect::from_min_max(
+            Pos2::new(right_start, 0.0),
+            Pos2::new(right_end, CHROME_HEIGHT),
+        )
+    });
+    let mut zones = vec![left];
+    zones.extend(right);
+    zones
+}
+
+#[derive(Clone, Copy)]
+struct RoomStage {
+    art: Rect,
+    info_left: f32,
+    info_right: f32,
+}
+
+/// The artwork is the room's main object, so give it the space below the
+/// chrome and above the transport. It keeps the source aspect ratio inside
+/// that band; the track caption sits beside its foot. Caption actions live
+/// in the window chrome rather than covering any illustration.
+fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
+    let warning_shift = if warning_height > 0.0 {
+        warning_height + 8.0
+    } else {
+        0.0
+    };
+    let band_top = ROOM_ART_TOP + warning_shift;
+    let band_height = (rect.height() - ROOM_ART_BOTTOM_CLEARANCE - band_top).max(1.0);
+    let height_limit = band_height.min(ROOM_ART_MAX_HEIGHT);
+    // On a narrow, tall window height alone would crowd the caption column.
+    // Keep at least 196 pt beside the sleeve; if width limits the sleeve,
+    // centre it in the otherwise unused vertical band.
+    let width_limit = (rect.width()
+        - 2.0 * (ROOM_INFO_MARGIN - ROOM_ART_SHIFT + ROOM_INFO_GAP + ROOM_INFO_MIN_WIDTH))
+        .max(1.0);
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        1.0
+    };
+    // Fit the original proportions inside the same available band instead of
+    // cropping to a square. A wide illustration may use the reserved width,
+    // while the caption column keeps at least ROOM_INFO_MIN_WIDTH.
+    // Use the source aspect itself even at extreme ratios. Clamping here would
+    // turn a sub-pixel-thin source into a less extreme rectangle and distort
+    // it. The renderer can lay out the fractional size inside the same band.
+    let (width, height) = if aspect >= width_limit / height_limit {
+        (width_limit, width_limit / aspect)
+    } else {
+        (height_limit * aspect, height_limit)
+    };
+    // A small optical shift makes room for the artwork's caption column; the
+    // cover and its text stay one centred composition rather than two rails.
+    let art = Rect::from_center_size(
+        Pos2::new(
+            rect.width() * 0.5 - ROOM_ART_SHIFT,
+            band_top + band_height * 0.5,
+        ),
+        Vec2::new(width, height),
+    );
+    let info_right = rect.width() - ROOM_INFO_MARGIN;
+    let info_left = (art.right() + ROOM_INFO_GAP).min(info_right);
+    RoomStage {
+        art,
+        info_left,
+        info_right,
+    }
+}
+
+const ROOM_CAPTION_SIZES: [f32; 8] = [19.0, 18.0, 17.0, 16.0, 15.0, 14.0, 13.0, 12.0];
+const ROOM_CAPTION_GAP: f32 = 5.0;
+const ROOM_CAPTION_PADDING: f32 = 58.0;
+
+struct RoomCaptionLayout {
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
+    height: f32,
+}
+
+fn layout_room_caption(
+    painter: &egui::Painter,
+    line: &str,
+    font_size: f32,
+    width: f32,
+    max_rows: Option<usize>,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job =
+        egui::text::LayoutJob::simple(line.to_owned(), theme::ui(font_size), theme::PAPER, width);
+    if let Some(rows) = max_rows {
+        job.wrap.max_rows = rows;
+    }
+    painter.layout_job(job)
+}
+
+/// Keep the main-room caption inside the sleeve and shrink the whole stack
+/// proportionally before resorting to an explicit omission marker. The old
+/// code grew its translucent box upward without any bound and could cover the
+/// whole artwork and reach the top chrome.
+fn fitted_room_caption(
+    painter: &egui::Painter,
+    lines: &[String],
+    width: f32,
+    available: f32,
+) -> RoomCaptionLayout {
+    if lines.is_empty() {
+        return RoomCaptionLayout {
+            galleys: Vec::new(),
+            height: 0.0,
+        };
+    }
+    let available = available.max(1.0);
+    let height_of = |galleys: &[std::sync::Arc<egui::Galley>]| {
+        galleys.iter().map(|galley| galley.size().y).sum::<f32>()
+            + ROOM_CAPTION_GAP * galleys.len().saturating_sub(1) as f32
+    };
+    for font_size in ROOM_CAPTION_SIZES {
+        let galleys: Vec<_> = lines
+            .iter()
+            .map(|line| layout_room_caption(painter, line, font_size, width, None))
+            .collect();
+        let height = height_of(&galleys);
+        if height <= available {
+            return RoomCaptionLayout { galleys, height };
+        }
+    }
+
+    let font_size = *ROOM_CAPTION_SIZES
+        .last()
+        .expect("room caption sizes are nonempty");
+    let all: Vec<_> = lines
+        .iter()
+        .map(|line| layout_room_caption(painter, line, font_size, width, None))
+        .collect();
+    let marker_template =
+        layout_room_caption(painter, "… 还有未显示的字幕", font_size, width, None);
+    let marker_room = ROOM_CAPTION_GAP + marker_template.size().y;
+    let mut galleys = Vec::new();
+    let mut height = 0.0;
+    for galley in all {
+        let next = height
+            + if galleys.is_empty() {
+                0.0
+            } else {
+                ROOM_CAPTION_GAP
+            }
+            + galley.size().y;
+        if next + marker_room <= available {
+            height = next;
+            galleys.push(galley);
+        } else {
+            break;
+        }
+    }
+    let mut partial_paragraph = false;
+    if galleys.is_empty() {
+        let room = (available - marker_room).max(1.0);
+        let rows = (room / (font_size * 1.6)).floor().max(1.0) as usize;
+        let first = layout_room_caption(painter, &lines[0], font_size, width, Some(rows));
+        if first.size().y + marker_room <= available {
+            height = first.size().y;
+            galleys.push(first);
+            partial_paragraph = true;
+        }
+    }
+    let omitted = lines.len().saturating_sub(galleys.len());
+    let marker_text = if partial_paragraph {
+        "… 后续字幕未显示完".to_owned()
+    } else if omitted == 1 {
+        "… 还有 1 段未显示".to_owned()
+    } else {
+        format!("… 还有 {omitted} 段未显示")
+    };
+    let marker = layout_room_caption(painter, &marker_text, font_size, width, None);
+    height += if galleys.is_empty() {
+        0.0
+    } else {
+        ROOM_CAPTION_GAP
+    } + marker.size().y;
+    galleys.push(marker);
+    RoomCaptionLayout { galleys, height }
+}
+
+const ROOM_CAPTION_LOOP_FONT_SIZE: f32 = 11.0;
+const ROOM_CAPTION_LOOP_GAP: f32 = 8.0;
+const ROOM_CAPTION_LOOP_HINT_START: &str = "点击循环这一句";
+const ROOM_CAPTION_LOOP_HINT_STOP: &str = "这一句正在循环，点击取消循环";
+
+const ROOM_FEEDBACK_EDGE_GAP: f32 = 24.0;
+const ROOM_FEEDBACK_ART_GAP: f32 = 14.0;
+const ROOM_FEEDBACK_CAPTION_GAP: f32 = 12.0;
+const ROOM_FEEDBACK_INFO_GAP: f32 = 12.0;
+const ROOM_FEEDBACK_TEXT_PADDING_X: f32 = 18.0;
+const ROOM_FEEDBACK_TEXT_PADDING_Y: f32 = 14.0;
+const ROOM_FEEDBACK_HEADING_GAP: f32 = 4.0;
+const ROOM_FEEDBACK_ACTIONS_GAP: f32 = 12.0;
+const ROOM_FEEDBACK_BUTTON_SIZE: Vec2 = Vec2::new(94.0, 34.0);
+// egui expands pointer hit-tests by its 5 pt interaction radius. A 12 pt gap
+// keeps the two real hit regions disjoint even after that expansion.
+const ROOM_FEEDBACK_BUTTON_GAP: f32 = 12.0;
+// Keep the floating feedback clear of the timeline (top edge at h - 130).
+const ROOM_FEEDBACK_TRANSPORT_GAP: f32 = 16.0;
+const ROOM_FEEDBACK_ERROR_HEADING: &str = "这一首没有播放出来";
+const ROOM_FEEDBACK_RECOVERING_HEADING: &str = "声音暂歇，正在等音频设备回来";
+const ROOM_FEEDBACK_RECOVERING_MESSAGE: &str =
+    "接回耳机或扬声器，或切回可用的播放设备后，会从这个位置自动继续。";
+const ROOM_FEEDBACK_RETRY_LABEL: &str = "再试一次";
+const ROOM_FEEDBACK_CHOOSE_LABEL: &str = "换一首";
+
+/// The old playback surface showed at most one of these two states. An error
+/// wins over recovery; recovery only appears for a playing track with a real
+/// destination. `audio_recovering` is already gated by play intent in the
+/// backend, and checking the public view too keeps paused, empty and future
+/// loading states from showing a stale promise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RoomPlaybackFeedback {
+    Error(String),
+    Recovering,
+}
+
+impl RoomPlaybackFeedback {
+    fn heading(&self) -> &'static str {
+        match self {
+            Self::Error(_) => ROOM_FEEDBACK_ERROR_HEADING,
+            Self::Recovering => ROOM_FEEDBACK_RECOVERING_HEADING,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Error(message) => message,
+            Self::Recovering => ROOM_FEEDBACK_RECOVERING_MESSAGE,
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
+fn room_playback_feedback(playback: &PlaybackView) -> Option<RoomPlaybackFeedback> {
+    if let Some(error) = playback.error.as_deref() {
+        return Some(RoomPlaybackFeedback::Error(
+            crate::pages::scrub_internal_references(error),
+        ));
+    }
+    if playback.audio_recovering
+        && playback.phase == "playing"
+        && playback.playing
+        && playback.track_id.is_some()
+    {
+        return Some(RoomPlaybackFeedback::Recovering);
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomPlaybackAction {
+    Retry,
+    ChooseAnother,
+}
+
+struct RoomFeedbackLayout {
+    error: bool,
+    panel: Rect,
+    heading: Arc<egui::Galley>,
+    message: Arc<egui::Galley>,
+    retry: Option<Rect>,
+    choose: Option<Rect>,
+}
+
+fn room_feedback_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    max_rows: Option<usize>,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.break_anywhere = true;
+    if let Some(rows) = max_rows {
+        job.wrap.max_rows = rows;
+    }
+    painter.layout_job(job)
+}
+
+/// Lay out the error card / recovery notice at the foot of the sleeve. Its
+/// width follows the sleeve but never reaches the caption column, and it
+/// stays above the timeline. Error copy that cannot fit in the supported
+/// window is capped with egui's ellipsis instead of covering the controls.
+fn room_feedback_layout(
+    painter: &egui::Painter,
+    room: Rect,
+    art: Rect,
+    playback: &PlaybackView,
+    top_limit: f32,
+) -> Option<RoomFeedbackLayout> {
+    let feedback = room_playback_feedback(playback)?;
+    let error = feedback.is_error();
+    let heading_size = if error { 13.0 } else { 12.5 };
+    let left_limit = room.left() + ROOM_FEEDBACK_EDGE_GAP;
+    let right_limit = (art.right() + ROOM_INFO_GAP - ROOM_FEEDBACK_INFO_GAP)
+        .min(room.right() - ROOM_FEEDBACK_EDGE_GAP);
+    let width = (art.width() - 2.0 * ROOM_FEEDBACK_CAPTION_GAP)
+        .max(360.0)
+        .min((right_limit - left_limit).max(1.0));
+    let left =
+        (art.center().x - width * 0.5).clamp(left_limit, (right_limit - width).max(left_limit));
+    let text_width = (width - 2.0 * ROOM_FEEDBACK_TEXT_PADDING_X).max(1.0);
+    let heading = room_feedback_text(
+        painter,
+        feedback.heading(),
+        theme::ui(heading_size),
+        Color32::from_rgb(255, 233, 223),
+        text_width,
+        None,
+    );
+    let action_height = if error {
+        ROOM_FEEDBACK_ACTIONS_GAP + ROOM_FEEDBACK_BUTTON_SIZE.y
+    } else {
+        0.0
+    };
+    let fixed_height = 2.0 * ROOM_FEEDBACK_TEXT_PADDING_Y
+        + heading.size().y
+        + ROOM_FEEDBACK_HEADING_GAP
+        + action_height;
+    let bottom = (art.bottom() - ROOM_FEEDBACK_ART_GAP)
+        .min(room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP);
+    let available_message = (bottom - top_limit - fixed_height).max(1.0);
+    let mut message = room_feedback_text(
+        painter,
+        feedback.message(),
+        theme::ui(11.5),
+        Color32::from_rgba_unmultiplied(249, 217, 204, 166),
+        text_width,
+        None,
+    );
+    if message.size().y > available_message + 0.01 {
+        let mut rows = (available_message / (11.5 * 1.45)).floor().max(1.0) as usize;
+        loop {
+            let capped = room_feedback_text(
+                painter,
+                feedback.message(),
+                theme::ui(11.5),
+                Color32::from_rgba_unmultiplied(249, 217, 204, 166),
+                text_width,
+                Some(rows),
+            );
+            if capped.size().y <= available_message + 0.01 || rows == 1 {
+                message = capped;
+                break;
+            }
+            rows -= 1;
+        }
+    }
+    let panel_height = fixed_height + message.size().y;
+    let panel = Rect::from_min_max(
+        Pos2::new(left, bottom - panel_height),
+        Pos2::new(left + width, bottom),
+    );
+    let (retry, choose) = if error {
+        let actions_y = panel.bottom() - ROOM_FEEDBACK_TEXT_PADDING_Y - ROOM_FEEDBACK_BUTTON_SIZE.y;
+        let choose = Rect::from_min_size(
+            Pos2::new(
+                panel.right() - ROOM_FEEDBACK_TEXT_PADDING_X - ROOM_FEEDBACK_BUTTON_SIZE.x,
+                actions_y,
+            ),
+            ROOM_FEEDBACK_BUTTON_SIZE,
+        );
+        let retry = Rect::from_min_size(
+            Pos2::new(
+                choose.left() - ROOM_FEEDBACK_BUTTON_GAP - ROOM_FEEDBACK_BUTTON_SIZE.x,
+                actions_y,
+            ),
+            ROOM_FEEDBACK_BUTTON_SIZE,
+        );
+        (Some(retry), Some(choose))
+    } else {
+        (None, None)
+    };
+    Some(RoomFeedbackLayout {
+        error,
+        panel,
+        heading,
+        message,
+        retry,
+        choose,
+    })
+}
+
+/// Draw the playback feedback and return a user action without touching the
+/// app or the runtime. The caller routes the action through the existing
+/// runtime entry points; a painted/disabled-looking button is never enough.
+fn draw_room_feedback(ui: &mut Ui, layout: &RoomFeedbackLayout) -> Option<RoomPlaybackAction> {
+    let painter = ui.painter().clone();
+    let (background, border) = if layout.error {
+        (
+            Color32::from_rgba_unmultiplied(38, 18, 25, 242),
+            Color32::from_rgba_unmultiplied(235, 162, 142, 77),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(38, 18, 25, 237),
+            Color32::from_rgba_unmultiplied(235, 162, 142, 61),
+        )
+    };
+    theme::shadow(&painter, layout.panel, 15.0, 22.0, 0.38);
+    painter.rect_filled(layout.panel, 15.0, background);
+    painter.rect_stroke(
+        layout.panel,
+        15.0,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let text_left = layout.panel.left() + ROOM_FEEDBACK_TEXT_PADDING_X;
+    let mut y = layout.panel.top() + ROOM_FEEDBACK_TEXT_PADDING_Y;
+    painter.galley(
+        Pos2::new(text_left, y),
+        layout.heading.clone(),
+        Color32::from_rgb(255, 233, 223),
+    );
+    y += layout.heading.size().y + ROOM_FEEDBACK_HEADING_GAP;
+    painter.galley(
+        Pos2::new(text_left, y),
+        layout.message.clone(),
+        Color32::from_rgba_unmultiplied(249, 217, 204, 166),
+    );
+    let mut action = None;
+    if let Some(retry) = layout.retry {
+        if widgets::button(
+            ui,
+            retry,
+            "playback-error-retry",
+            ROOM_FEEDBACK_RETRY_LABEL,
+            ButtonKind::Primary,
+            true,
+        )
+        .clicked()
+        {
+            action = Some(RoomPlaybackAction::Retry);
+        }
+    }
+    if let Some(choose) = layout.choose {
+        if widgets::button(
+            ui,
+            choose,
+            "playback-error-another",
+            ROOM_FEEDBACK_CHOOSE_LABEL,
+            ButtonKind::Ghost,
+            true,
+        )
+        .clicked()
+        {
+            action = Some(RoomPlaybackAction::ChooseAnother);
+        }
+    }
+    action
+}
+
+fn room_caption_loop_text(loop_state: &SentenceLoopView) -> Option<String> {
+    if !loop_state.active {
+        return None;
+    }
+    if loop_state.waiting {
+        Some(format!(
+            "第 {} / {} 遍 · 停顿 {:.1} 秒",
+            loop_state.pass,
+            loop_state.repeats,
+            loop_state.waiting_ms as f64 / 1000.0
+        ))
+    } else {
+        Some(format!(
+            "一句之间 · 第 {} / {} 遍",
+            loop_state.pass, loop_state.repeats
+        ))
+    }
+}
+
+struct RoomCaptionBlock {
+    box_rect: Rect,
+    text: RoomCaptionLayout,
+    loop_galley: Option<Arc<egui::Galley>>,
+    loop_pill: Option<Rect>,
+}
+
+fn room_caption_block(
+    painter: &egui::Painter,
+    art: Rect,
+    caption: &Caption,
+    loop_state: &SentenceLoopView,
+    box_bottom: f32,
+) -> Option<RoomCaptionBlock> {
+    if caption.lines.is_empty() {
+        return None;
+    }
+    let box_left = art.left() + 18.0;
+    let box_right = art.right() - 18.0;
+    if box_right - box_left < 24.0 {
+        return None;
+    }
+    let max_width = (box_right - box_left - 24.0).max(1.0);
+    let loop_galley = room_caption_loop_text(loop_state).map(|text| {
+        layout_room_caption(painter, &text, ROOM_CAPTION_LOOP_FONT_SIZE, max_width, None)
+    });
+    let loop_extra = loop_galley
+        .as_ref()
+        .map_or(0.0, |galley| ROOM_CAPTION_LOOP_GAP + galley.size().y);
+    let bottom = box_bottom.min(art.bottom() - 18.0);
+    let available = bottom - art.top() - 40.0 - loop_extra;
+    if available < 24.0 {
+        return None;
+    }
+    let text = fitted_room_caption(painter, &caption.lines, max_width, available);
+    let content_h = text.height + loop_extra;
+    let top = bottom - 30.0 - content_h;
+    let box_rect = Rect::from_min_max(Pos2::new(box_left, top), Pos2::new(box_right, bottom));
+    let loop_pill = loop_galley.as_ref().map(|galley| {
+        let text_top = box_rect.top() + 14.0 + text.height + ROOM_CAPTION_LOOP_GAP;
+        Rect::from_center_size(
+            Pos2::new(box_rect.center().x, text_top + galley.size().y * 0.5),
+            Vec2::new(
+                (galley.size().x + 24.0).min(box_rect.width()),
+                galley.size().y + 8.0,
+            ),
+        )
+    });
+    Some(RoomCaptionBlock {
+        box_rect,
+        text,
+        loop_galley,
+        loop_pill,
+    })
+}
+
+fn draw_room_caption(
+    ui: &mut Ui,
+    art: Rect,
+    block: &RoomCaptionBlock,
+    loop_active: bool,
+) -> egui::Response {
+    let response = ui.interact(
+        block.box_rect,
+        ui.scope_id().with("room-caption-loop"),
+        Sense::click(),
+    );
+    let hovered = response.hovered();
+    let painter = ui.painter().with_clip_rect(art);
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(21, 12, 17, 225)
+    } else {
+        Color32::from_rgba_unmultiplied(12, 7, 10, 205)
+    };
+    painter.rect_filled(block.box_rect, 10.0, fill);
+    if loop_active || hovered {
+        painter.rect_stroke(
+            block.box_rect,
+            10.0,
+            Stroke::new(
+                1.0,
+                alpha(theme::COPPER_BRIGHT, if hovered { 0.48 } else { 0.24 }),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let mut y = block.box_rect.top() + 14.0;
+    for galley in &block.text.galleys {
+        let x = block.box_rect.center().x - galley.size().x * 0.5;
+        painter.galley(Pos2::new(x, y), galley.clone(), theme::PAPER);
+        y += galley.size().y + ROOM_CAPTION_GAP;
+    }
+    if let (Some(galley), Some(pill)) = (&block.loop_galley, block.loop_pill) {
+        painter.rect_filled(
+            pill,
+            pill.height() * 0.5,
+            Color32::from_rgba_unmultiplied(59, 35, 42, 173),
+        );
+        painter.rect_stroke(
+            pill,
+            pill.height() * 0.5,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(238, 192, 149, 51)),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                pill.center().x - galley.size().x * 0.5,
+                pill.center().y - galley.size().y * 0.5,
+            ),
+            galley.clone(),
+            Color32::from_rgb(255, 225, 195),
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            block.box_rect.expand(2.0),
+            12.0,
+            Stroke::new(1.5, theme::COPPER_BRIGHT),
+            StrokeKind::Outside,
+        );
+    }
+    response.on_hover_text(if loop_active {
+        ROOM_CAPTION_LOOP_HINT_STOP
+    } else {
+        ROOM_CAPTION_LOOP_HINT_START
+    })
+}
+
+pub struct MuranApp {
+    pub runtime: Runtime,
+    pub classical: ClassicalManager,
+    pub snapshot: Snapshot,
+    pub screen: Screen,
+    pub art: ArtStore,
+    pub pages: PagesState,
+    pub toast: Option<Toast>,
+    update: UpdateController,
+    pub capture_path: Option<String>,
+    pub capture_delay: Duration,
+    pub started: Instant,
+    pub frames: u32,
+    pub capture_requested: bool,
+    pub capture_exit: bool,
+    pub session_id: u128,
+    pub pinned: bool,
+    pub floating: FloatingOverlay,
+    pub sill: SillOverlay,
+    pub window_mode: WindowMode,
+    pub close_dialog: CloseDialog,
+    pub shortcuts_help: ShortcutsHelp,
+    window_shell: WindowShell,
+    shell_started: bool,
+    exiting: bool,
+    shutdown_called: bool,
+    capture_exit_pending: Arc<AtomicBool>,
+    window_warning: Option<String>,
+    pub gravity: Gravity,
+    pub ripples: RippleUi,
+    music_shape: MusicShape,
+    motion: MotionWatcher,
+    ripples_paused_main: bool,
+    was_ripples: bool,
+    #[cfg(debug_assertions)]
+    pub floating_probe_steps: Vec<u64>,
+    #[cfg(debug_assertions)]
+    ripple_probe_pending: Option<(u64, String)>,
+}
+
+impl MuranApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let events = NativeEvents::new(cc.egui_ctx.clone());
+        let runtime = Runtime::new(Some(app_data_directory()));
+        let overlay_runtime = runtime.clone();
+        let sill_runtime = runtime.clone();
+        let snapshot = runtime.snapshot();
+        let classical = ClassicalManager::new();
+        let tick_runtime = runtime.clone();
+        let _ = std::thread::Builder::new()
+            .name("muran-listen-tick".into())
+            .spawn(move || {
+                while !tick_runtime.is_stopping() {
+                    tick_runtime.tick(&events);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            });
+        let screen = match std::env::var("MURAN_NATIVE_SCREEN")
+            .unwrap_or_default()
+            .as_str()
+        {
+            "scores" => Screen::Scores,
+            #[cfg(debug_assertions)]
+            "ripples" | "pitch" => Screen::Ripples,
+            "inbox" => Screen::Inbox,
+            "library" => Screen::Library,
+            "journal" => Screen::Journal,
+            "prefs" | "preferences" => Screen::Preferences,
+            _ => Screen::Room,
+        };
+        let mut app = Self {
+            runtime,
+            classical,
+            snapshot,
+            screen,
+            art: ArtStore::default(),
+            pages: PagesState::new(),
+            toast: None,
+            update: UpdateController::production(&cc.egui_ctx),
+            capture_path: std::env::var("MURAN_NATIVE_CAPTURE").ok(),
+            capture_delay: Duration::from_millis(
+                std::env::var("MURAN_NATIVE_CAPTURE_DELAY_MS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(350),
+            ),
+            started: Instant::now(),
+            frames: 0,
+            capture_requested: false,
+            capture_exit: std::env::var("MURAN_NATIVE_CAPTURE_EXIT").as_deref() != Ok("0"),
+            session_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            pinned: false,
+            floating: FloatingOverlay::new(overlay_runtime),
+            sill: SillOverlay::new(sill_runtime),
+            window_mode: WindowMode::Main,
+            close_dialog: CloseDialog::default(),
+            shortcuts_help: ShortcutsHelp::default(),
+            window_shell: WindowShell::new(),
+            shell_started: false,
+            exiting: false,
+            shutdown_called: false,
+            capture_exit_pending: Arc::new(AtomicBool::new(false)),
+            window_warning: None,
+            gravity: Gravity::default(),
+            ripples: RippleUi::new(),
+            music_shape: MusicShape::new(),
+            motion: MotionWatcher::production(Instant::now()),
+            ripples_paused_main: false,
+            was_ripples: false,
+            #[cfg(debug_assertions)]
+            floating_probe_steps: std::env::var("MURAN_NATIVE_FLOAT_TOGGLE_MS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|value| value.trim().parse().ok())
+                .collect(),
+            #[cfg(debug_assertions)]
+            ripple_probe_pending: None,
+        };
+        #[cfg(debug_assertions)]
+        if let Ok(spec) = std::env::var("MURAN_NATIVE_UPDATE_PREVIEW") {
+            app.update = UpdateController::debug_preview(&spec);
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(section) = std::env::var("MURAN_NATIVE_HELP_PREVIEW")
+            .unwrap_or_default()
+            .parse::<usize>()
+        {
+            if section < crate::shortcuts_help::HELP_SECTIONS.len() {
+                app.shortcuts_help.open(&cc.egui_ctx);
+                app.shortcuts_help.select_section(section);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("MURAN_NATIVE_PIN_TEST").as_deref() == Ok("1") {
+            app.pinned = true;
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("MURAN_NATIVE_START_PAUSED").as_deref() == Ok("1")
+            && app.snapshot.playback.playing
+        {
+            let _ = app.runtime.toggle_play();
+            app.refresh();
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(script) = std::env::var("MURAN_NATIVE_PLAY_TOGGLE_MS") {
+            let steps: Vec<u64> = script
+                .split(',')
+                .filter_map(|value| value.trim().parse().ok())
+                .collect();
+            if !steps.is_empty() {
+                let feed = app.runtime.clone();
+                let _ = std::thread::Builder::new()
+                    .name("muran-playback-probe".into())
+                    .spawn(move || {
+                        let start = Instant::now();
+                        for at in steps {
+                            let elapsed = start.elapsed();
+                            let target = Duration::from_millis(at);
+                            if target > elapsed {
+                                std::thread::sleep(target - elapsed);
+                            }
+                            if feed.is_stopping() {
+                                break;
+                            }
+                            if let Err(message) = feed.toggle_play() {
+                                eprintln!("[playback-probe] {message}");
+                            }
+                        }
+                    });
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(script) = std::env::var("MURAN_NATIVE_FLOAT_CUES") {
+            let feed = app.runtime.clone();
+            let _ = std::thread::Builder::new()
+                .name("muran-overlay-cues".into())
+                .spawn(move || {
+                    for step in script.split(';') {
+                        let Some((delay, position)) = step.split_once(',') else {
+                            continue;
+                        };
+                        let (Ok(delay), Ok(position)) =
+                            (delay.parse::<u64>(), position.parse::<f64>())
+                        else {
+                            continue;
+                        };
+                        std::thread::sleep(Duration::from_millis(delay));
+                        if feed.is_stopping() {
+                            break;
+                        }
+                        if let Err(message) = feed.seek(position) {
+                            eprintln!(
+                                "[muran] overlay cue probe: {}",
+                                crate::pages::scrub_internal_references(&message)
+                            );
+                        }
+                    }
+                });
+        }
+        #[cfg(debug_assertions)]
+        app.preview_panel(&cc.egui_ctx);
+        #[cfg(debug_assertions)]
+        if let Ok(spec) = std::env::var("MURAN_NATIVE_RIPPLE_PROBE") {
+            app.screen = Screen::Ripples;
+            let delay = std::env::var("MURAN_NATIVE_RIPPLE_PROBE_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            if delay == 0 {
+                app.ripples.debug_probe(&spec);
+                eprintln!("[ripple-probe] {}", app.ripples.debug_summary());
+            } else {
+                app.ripple_probe_pending = Some((delay, spec));
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(value) = std::env::var("MURAN_NATIVE_GRAVITY_PROBE") {
+            let point = match value.trim() {
+                "center" => Some([0.5, 0.5]),
+                "upper-right" => Some([0.70, 0.34]),
+                "lower-left" => Some([0.30, 0.68]),
+                "edge" => Some([0.015, 0.50]),
+                other => other
+                    .split_once(',')
+                    .and_then(|(x, y)| Some([x.trim().parse().ok()?, y.trim().parse().ok()?])),
+            };
+            if point.is_some() {
+                app.gravity.set_fixture(point);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(mode) = std::env::var("MURAN_NATIVE_PLAY_MODE") {
+            match app.runtime.set_play_mode(&mode) {
+                Ok(_) => app.refresh(),
+                Err(message) => eprintln!("[play-mode-probe] {message}"),
+            }
+        }
+        // Isolated visual checks can enter each read-only catalogue level.
+        // This seeds navigation state only; release builds have no such switch.
+        #[cfg(debug_assertions)]
+        if let Ok(view) = std::env::var("MURAN_NATIVE_SCORES_VIEW") {
+            let mut parts = view.splitn(4, '|');
+            app.pages.scores_composer = parts.next().unwrap_or_default().to_owned();
+            app.pages.scores_series = parts.next().unwrap_or_default().to_owned();
+            app.pages.scores_search = parts.next().unwrap_or_default().to_owned();
+            app.pages.scores_selected = parts.next().unwrap_or("steppes").to_owned();
+        }
+        // The existing isolated floating-overlay capture opens the overlay
+        // directly. Keep that entry usable, but route it through the same
+        // mode bookkeeping as an interactive floating entry.
+        if app.floating.open {
+            app.window_mode = WindowMode::Floating;
+            if let Err(message) = app.runtime.set_window_mode("floating") {
+                eprintln!("[window-mode-probe] {message}");
+            }
+            app.refresh();
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        app
+    }
+
+    /// Lets the isolated visual preview open a modal without synthetic pointer
+    /// events. It is compiled out of release builds and never alters persisted
+    /// preferences or media.
+    #[cfg(debug_assertions)]
+    fn preview_panel(&mut self, ctx: &eframe::egui::Context) {
+        let Ok(panel) = std::env::var("MURAN_NATIVE_PANEL") else {
+            return;
+        };
+        match panel.as_str() {
+            "close" => self.close_dialog.open(),
+            "subtitle" => self.pages.subtitle_open = true,
+            "delete-work" => {
+                self.pages.delete_candidate = self
+                    .snapshot
+                    .library
+                    .as_ref()
+                    .and_then(|library| library.works.first())
+                    .map(|work| work.id.clone())
+            }
+            "edit-note" => {
+                self.pages.note_editing = self
+                    .snapshot
+                    .notes
+                    .first()
+                    .map(|note| (note.id.clone(), note.note.clone()))
+            }
+            "delete-note" => {
+                self.pages.note_delete = self.snapshot.notes.first().map(|note| note.id.clone())
+            }
+            "postcard" => {
+                self.pages.postcard = self
+                    .snapshot
+                    .notes
+                    .first()
+                    .map(|note| crate::pages::PostcardPreview::open(note, ctx))
+            }
+            "delete-day" => {
+                self.pages.journal_confirm_day =
+                    self.snapshot.journal.first().map(|day| day.date.clone())
+            }
+            "clear-journal" => self.pages.journal_confirm_clear = true,
+            "journal-draft" => {
+                self.pages.note_draft = "鼓声退去以后，旋律像风从很远的地方回来。".to_owned();
+                self.screen = Screen::Journal;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.snapshot = self.runtime.snapshot();
+    }
+
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            until: Instant::now() + Duration::from_secs(5),
+            warm: true,
+        });
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: crate::pages::scrub_internal_references(&text.into()),
+            until: Instant::now() + Duration::from_secs(7),
+            warm: false,
+        });
+    }
+
+    pub fn report<T>(&mut self, result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(message) => {
+                self.error(message);
+                None
+            }
+        }
+    }
+
+    /// Create the tray once, on the first root logic pass. A missing tray is a
+    /// visible degradation, never a reason to close or hide the main window.
+    fn ensure_window_shell(&mut self) {
+        if self.shell_started {
+            return;
+        }
+        self.shell_started = true;
+        if let Err(error) = self.window_shell.ensure_tray() {
+            let message = format!("{error}。主窗和窗台仍可使用；这次不能把主窗单独收进托盘。");
+            eprintln!("[window-shell] {message}");
+            self.error(message);
+        }
+    }
+
+    fn apply_runtime_window_mode(&mut self, mode: &str) {
+        if let Err(error) = self.runtime.set_window_mode(mode) {
+            eprintln!("[window-shell] set_window_mode({mode}): {error}");
+        }
+        self.refresh();
+    }
+
+    /// Single restore path for the tray, Ctrl+Alt+B, a child window's close
+    /// request and the sill's return button. The root is always made visible
+    /// again before dismissing the compact surface.
+    fn restore_main(&mut self, ctx: &egui::Context) {
+        if self.exiting {
+            return;
+        }
+        let previous = self.window_mode;
+        self.window_shell.disable_hotkey();
+        self.window_mode = WindowMode::Main;
+        self.floating.open = false;
+        self.sill.close();
+        self.apply_runtime_window_mode("main");
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+        ctx.request_repaint_of(ViewportId::ROOT);
+        if previous != WindowMode::Main {
+            if let Some(warning) = self.window_warning.take() {
+                self.error(warning);
+            }
+        }
+    }
+
+    /// Toggle the lightweight caption overlay. Entering it is allowed only
+    /// when there is a real way back (the global hotkey or a tray icon).
+    /// Leaving it, by every route, restores the main window.
+    fn toggle_floating(&mut self, ctx: &egui::Context) {
+        if self.window_mode == WindowMode::Floating || self.floating.open {
+            self.floating.open = false;
+            self.restore_main(ctx);
+            self.notice("已收起悬浮字幕。");
+            return;
+        }
+        if self.window_mode != WindowMode::Main {
+            return;
+        }
+        let hotkey_error = self.window_shell.enable_hotkey().err();
+        if let Some(error) = &hotkey_error {
+            if !self.window_shell.tray_available() {
+                let message = format!(
+                    "{error}。系统托盘也不可用，为避免找不到返回主窗的入口，这次没有收起主窗。"
+                );
+                eprintln!("[window-shell] {message}");
+                self.error(message);
+                return;
+            }
+        }
+        self.window_mode = WindowMode::Floating;
+        self.floating.open = true;
+        self.apply_runtime_window_mode("floating");
+        if let Some(error) = hotkey_error {
+            let message = format!("{error}。可以点击系统托盘的“返回幕间”回到主窗。");
+            eprintln!("[window-shell] {message}");
+            self.window_warning = Some(message);
+        } else {
+            self.window_warning = None;
+        }
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+        let had_caption = self
+            .snapshot
+            .playback
+            .caption
+            .as_ref()
+            .is_some_and(|caption| !caption.lines.is_empty());
+        self.notice(if had_caption {
+            "悬浮字幕已打开。拖动字幕窗口可以换位置。"
+        } else {
+            "悬浮字幕已打开。播放有字幕的内容时会显示在这里。"
+        });
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MURAN_NATIVE_FLOAT_TRACE").is_some() {
+            eprintln!("[float] window_mode floating (main hidden)");
+        }
+        ctx.request_repaint();
+    }
+
+    fn enter_sill(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.refresh();
+        let has_work = self
+            .snapshot
+            .library
+            .as_ref()
+            .is_some_and(|library| !library.works.is_empty());
+        if !has_work {
+            return Err("书库还是空的，暂时不能打开窗台。请先放入一张作品，再回来。".to_owned());
+        }
+        let hotkey_problem = self.window_shell.enable_hotkey().err();
+        if let Err(error) = self.runtime.set_window_mode("sill") {
+            self.window_shell.disable_hotkey();
+            return Err(error);
+        }
+        self.window_mode = WindowMode::Sill;
+        self.floating.open = false;
+        self.sill.open();
+        self.refresh();
+        if let Some(error) = hotkey_problem {
+            let message = format!("{error}。窗台仍可用，鼠标移入后可点“返回主窗”回到这里。");
+            eprintln!("[window-shell] {message}");
+            self.window_warning = Some(message);
+        } else {
+            self.window_warning = None;
+        }
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn enter_tray(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        if let Err(error) = self.window_shell.ensure_tray() {
+            return Err(error);
+        }
+        if let Err(error) = self.runtime.set_window_mode("tray") {
+            return Err(error);
+        }
+        self.window_shell.disable_hotkey();
+        self.window_mode = WindowMode::Tray;
+        self.floating.open = false;
+        self.sill.close();
+        self.window_warning = None;
+        self.refresh();
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn handle_close_dialog(&mut self, ctx: &egui::Context, decision: DialogDecision) {
+        match decision {
+            DialogDecision::Cancel => {
+                self.close_dialog.cancel();
+            }
+            DialogDecision::Choose(choice) => {
+                if !self.close_dialog.begin(choice) {
+                    return;
+                }
+                if choice == CloseChoice::Exit {
+                    // The dialog stays busy while the process exits. A save
+                    // failure is reported once and never keeps the app alive.
+                    self.close_dialog.succeed();
+                    self.begin_exit(ctx, ExitTrigger::CloseDialogExit);
+                    return;
+                }
+                let result = match choice {
+                    CloseChoice::Sill => self.enter_sill(ctx),
+                    CloseChoice::Tray => self.enter_tray(ctx),
+                    CloseChoice::Exit => unreachable!(),
+                };
+                match result {
+                    Ok(()) => {
+                        self.close_dialog.succeed();
+                    }
+                    Err(error) => {
+                        self.close_dialog.fail(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Intercept every OS-level close request, including Alt+F4 while a
+    /// compact surface was on screen. Never shut down until one of the three
+    /// cards (or the tray's explicit Quit) has selected an exit path.
+    fn intercept_root_close(&mut self, ctx: &egui::Context) {
+        if self.exiting || !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+        if !exit_permitted(
+            ExitTrigger::RootWindowClose,
+            self.update.is_installing(),
+            self.exiting,
+            self.shutdown_called,
+        ) {
+            // Installing lasts only until NSIS has been handed off; the normal
+            // exit is requested by the updater once that succeeds.
+            return;
+        }
+        if self.window_mode != WindowMode::Main {
+            self.restore_main(ctx);
+        }
+        self.close_dialog.open();
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    /// The only shutdown entry. Preferences are saved once; a user exit then
+    /// shows the one error dialog if needed, while the installer handoff only
+    /// logs a failure and continues so it never blocks NSIS's `/WAITPID`.
+    fn begin_exit(&mut self, ctx: &egui::Context, trigger: ExitTrigger) {
+        if !exit_permitted(
+            trigger,
+            self.update.is_installing(),
+            self.exiting,
+            self.shutdown_called,
+        ) {
+            return;
+        }
+        self.exiting = true;
+        self.shutdown_called = true;
+        self.close_dialog.succeed();
+        self.floating.open = false;
+        self.sill.close();
+        self.window_shell.shutdown();
+        handle_exit_save(self.runtime.shutdown(), trigger, &mut |error| {
+            let _ = rfd::MessageDialog::new()
+                .set_title("幕间 · 设置没有保存")
+                .set_description(shutdown_problem_description(error))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        });
+        ctx.send_viewport_cmd_to(
+            ViewportId::from_hash_of("muran.floating.captions"),
+            ViewportCommand::Close,
+        );
+        ctx.send_viewport_cmd_to(crate::sill::viewport_id(), ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    fn poll_capture_exit(&mut self, ctx: &egui::Context) {
+        if self.capture_exit_pending.swap(false, Ordering::AcqRel) {
+            self.begin_exit(ctx, ExitTrigger::CaptureExit);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn poll_floating_probe(&mut self, ctx: &egui::Context) {
+        if self.floating_probe_steps.is_empty() {
+            return;
+        }
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        let mut due = 0;
+        while self
+            .floating_probe_steps
+            .first()
+            .is_some_and(|at| *at <= elapsed)
+        {
+            self.floating_probe_steps.remove(0);
+            due += 1;
+        }
+        for _ in 0..due {
+            self.toggle_floating(ctx);
+        }
+    }
+
+    fn backdrop(&self, painter: &egui::Painter, rect: Rect, breath: f32) {
+        painter.rect_filled(rect, 17.0, theme::WINE);
+        let inner = rect.shrink(16.0);
+        theme::linear_gradient(
+            painter,
+            inner,
+            Color32::from_rgb(29, 15, 23),
+            Color32::from_rgb(14, 8, 12),
+        );
+        let intensity = if self.snapshot.preferences.glow_enabled {
+            self.snapshot.preferences.glow_intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let live = (1.0 + breath.clamp(-1.0, 1.0) * 0.16) * intensity;
+        let glow = |opacity: f32| {
+            let a = ((opacity * live).clamp(0.0, 1.0) * 255.0) as u8;
+            Color32::from_rgba_unmultiplied(188, 117, 57, a)
+        };
+        if self.screen == Screen::Room {
+            theme::radial_glow(
+                painter,
+                Pos2::new(rect.center().x - rect.width() * 0.035, rect.height() * 0.49),
+                rect.width() * 0.57,
+                glow(0.125),
+                glow(0.0),
+            );
+            theme::radial_glow(
+                painter,
+                Pos2::new(rect.center().x, rect.height() * 0.44),
+                rect.width() * 0.30,
+                glow(0.075),
+                glow(0.0),
+            );
+        } else {
+            theme::radial_glow(
+                painter,
+                Pos2::new(rect.width() * 0.83, rect.height() * 0.1),
+                rect.width() * 0.46,
+                glow(0.085),
+                glow(0.0),
+            );
+        }
+    }
+
+    fn storage_warning_galley(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+    ) -> Option<(Pos2, std::sync::Arc<egui::Galley>)> {
+        let error = self.snapshot.playback.storage_warning.as_deref()?;
+        let left = ((rect.width() - 880.0) * 0.5).max(48.0);
+        let galley = painter.layout(
+            crate::pages::scrub_internal_references(error),
+            theme::ui(12.0),
+            Color32::from_rgb(236, 172, 136),
+            (rect.width() - left * 2.0).max(1.0),
+        );
+        Some((Pos2::new(left, 80.0), galley))
+    }
+
+    fn toggle_pinned(&mut self, ctx: &egui::Context) {
+        self.pinned = !self.pinned;
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.pinned {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+        self.notice(if self.pinned {
+            "主窗口已置顶。"
+        } else {
+            "已取消置顶。"
+        });
+    }
+
+    fn chrome(&mut self, ui: &mut Ui, rect: Rect) {
+        let w = rect.width();
+        let painter = ui.painter().clone();
+        // Brand seal: an open curtain in two strokes.
+        let seal = Rect::from_min_size(Pos2::new(28.0, 22.0), Vec2::splat(24.0));
+        painter.rect_stroke(
+            seal,
+            6.0,
+            Stroke::new(1.3, alpha(theme::COPPER, 0.78)),
+            StrokeKind::Inside,
+        );
+        for x in [36.8, 43.2] {
+            painter.line_segment(
+                [Pos2::new(x, 29.0), Pos2::new(x, 39.0)],
+                Stroke::new(1.8, Color32::from_rgb(229, 189, 152)),
+            );
+        }
+        painter.text(
+            Pos2::new(62.0, 22.0),
+            Align2::LEFT_TOP,
+            "幕间",
+            theme::ui(19.0),
+            Color32::from_rgb(248, 237, 223),
+        );
+        for (index, zone) in chrome_drag_zones(w).into_iter().enumerate() {
+            let drag = ui.interact(
+                zone,
+                ui.scope_id().with(("window-drag", index)),
+                Sense::click_and_drag(),
+            );
+            if drag.double_clicked() {
+                let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+
+        // Page titles already name each destination. The rail is drawn forms
+        // with hover labels, keeping the window chrome quiet and non-redundant.
+        let tabs = [
+            (Screen::Room, "nav-room", "聆听室"),
+            (Screen::Scores, "nav-scores", "开放古典"),
+            (Screen::Inbox, "download", "收件台"),
+            (Screen::Library, "nav-library", "馆藏"),
+            (Screen::Journal, "note", "手账"),
+            (Screen::Preferences, "settings", "设置"),
+        ];
+        let mut x = chrome_nav_start(w);
+        for (screen, icon, label) in tabs {
+            let r = Rect::from_min_size(
+                Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
+                CHROME_NAV_BUTTON_SIZE,
+            );
+            let resp = widgets::icon_button(
+                ui,
+                r,
+                ("nav", label),
+                icon,
+                true,
+                self.screen == screen,
+                label,
+            );
+            let inbox = screen == Screen::Inbox && !self.runtime.transfers().is_empty();
+            if inbox {
+                let count = self.runtime.transfers().len().min(9).to_string();
+                painter.circle_filled(Pos2::new(r.right() - 5.0, 17.0), 7.0, theme::COPPER);
+                painter.text(
+                    Pos2::new(r.right() - 5.0, 17.0),
+                    Align2::CENTER_CENTER,
+                    count,
+                    theme::ui(8.5),
+                    theme::INK,
+                );
+            }
+            if resp.clicked() {
+                self.screen = screen;
+            }
+            x += CHROME_NAV_STRIDE;
+        }
+        // Caption actions are toolbar peers of Settings, not overlays on the
+        // illustration. They retain their original widget ids and labels.
+        let r = Rect::from_min_size(
+            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
+            CHROME_NAV_BUTTON_SIZE,
+        );
+        let subtitles_open = self.pages.subtitle_open;
+        if widgets::icon_button(
+            ui,
+            r,
+            "room-subtitles",
+            "captions",
+            true,
+            subtitles_open,
+            if subtitles_open {
+                "收起字幕与跟读"
+            } else {
+                "字幕与跟读"
+            },
+        )
+        .clicked()
+        {
+            self.pages.subtitle_open = !subtitles_open;
+        }
+        x += CHROME_NAV_STRIDE;
+        let r = Rect::from_min_size(
+            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
+            CHROME_NAV_BUTTON_SIZE,
+        );
+        let floating_open = self.floating.open;
+        if widgets::icon_button(
+            ui,
+            r,
+            "room-floating",
+            "floating",
+            true,
+            floating_open,
+            if floating_open {
+                "收起悬浮字幕"
+            } else {
+                "悬浮字幕"
+            },
+        )
+        .clicked()
+        {
+            self.toggle_floating(ui.ctx());
+        }
+        x += CHROME_NAV_STRIDE;
+        let r = Rect::from_min_size(
+            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
+            CHROME_NAV_BUTTON_SIZE,
+        );
+        if widgets::icon_button(
+            ui,
+            r,
+            "nav-shortcuts",
+            "keys",
+            true,
+            self.shortcuts_help.is_open(),
+            "快捷键（H）",
+        )
+        .clicked()
+        {
+            self.shortcuts_help.open(ui.ctx());
+        }
+        widgets::divider(&painter, 64.0, 0.0, w);
+
+        // A temporary native window Z-order toggle. It is deliberately not
+        // written to preferences and resets when the app closes.
+        let pin_rect = chrome_pin_rect(w);
+        if widgets::icon_button(
+            ui,
+            pin_rect,
+            "window-pin",
+            "pin",
+            true,
+            self.pinned,
+            if self.pinned {
+                "取消置顶"
+            } else {
+                "置顶"
+            },
+        )
+        .clicked()
+        {
+            self.toggle_pinned(ui.ctx());
+        }
+        let update_view = self.update.view();
+        let update_rect = chrome_update_rect(w);
+        if self.update.icon_visible() {
+            let label = update_view.action_label();
+            let update_enabled = update_view.enabled && !update_view.is_installing();
+            if widgets::icon_button(
+                ui,
+                update_rect,
+                "window-update",
+                "update",
+                update_enabled,
+                update_view.needs_attention(),
+                &label,
+            )
+            .clicked()
+            {
+                let now_ms = self.started.elapsed().as_millis() as u64;
+                self.update.icon_clicked(now_ms);
+            }
+            if update_view.needs_attention() {
+                let dot = Pos2::new(update_rect.right() - 9.0, update_rect.top() + 8.0);
+                ui.painter()
+                    .circle_filled(dot, 4.2, Color32::from_rgb(34, 19, 26));
+                ui.painter().circle_filled(dot, 2.8, theme::COPPER_BRIGHT);
+            }
+        }
+        let controls = [
+            ("minimize", rect.width() - 128.0, "最小化"),
+            ("maximize", rect.width() - 85.0, "最大化"),
+            ("close", rect.width() - 42.0, "关闭"),
+        ];
+        for (icon, cx, label) in controls {
+            let r = Rect::from_center_size(Pos2::new(cx, 31.0), Vec2::splat(38.0));
+            let resp = widgets::icon_button(ui, r, ("window", icon), icon, true, false, label);
+            if resp.clicked() {
+                match icon {
+                    "minimize" => ui
+                        .ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    "maximize" => {
+                        let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+                    "close" => {
+                        // An installer hand-off is already on its way to the
+                        // exit path. Do not let its close prompt put the root
+                        // into the tray, where the /WAITPID installer could
+                        // wait for a process that is no longer being polled.
+                        if !self.update.is_installing() {
+                            self.close_dialog.open();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn room(&mut self, ui: &mut Ui, rect: Rect, reduced_motion: bool) {
+        let snap = self.snapshot.clone();
+        let painter = ui.painter().clone();
+        let Some(library) = snap.library.as_ref() else {
+            self.welcome(ui, rect);
+            return;
+        };
+        let playback = &snap.playback;
+        let work = playback
+            .work_id
+            .as_ref()
+            .and_then(|id| library.works.iter().find(|w| &w.id == id))
+            .or_else(|| library.works.first());
+        let Some(work) = work else {
+            self.welcome(ui, rect);
+            return;
+        };
+        let track = playback
+            .track_id
+            .as_ref()
+            .and_then(|id| work.tracks.iter().find(|t| &t.id == id))
+            .or_else(|| work.tracks.first());
+        let (w, h) = (rect.width(), rect.height());
+        let warning = self.storage_warning_galley(&painter, rect);
+        let warning_height = warning.as_ref().map_or(0.0, |(_, galley)| galley.size().y);
+        let art_path = work
+            .selected_art
+            .clone()
+            .or_else(|| work.artworks.first().cloned());
+        let art_aspect = art_path
+            .as_ref()
+            .and_then(|path| {
+                self.art
+                    .main_dimensions(ui.ctx(), path, || crate::relief::room_from_file(path, 512))
+            })
+            .unwrap_or(1.0);
+        // Reserve the warning's real wrapped height and the illustration's
+        // original proportions before placing it and the caption column.
+        let stage = room_stage(rect, warning_height, art_aspect);
+        let art = stage.art;
+
+        let has_art = art_path.is_some();
+        let relief_on = snap.preferences.relief_enabled && snap.preferences.relief_depth > 0.0;
+        let modal = self.pages.subtitle_open
+            || self.pages.delete_candidate.is_some()
+            || self.pages.note_editing.is_some()
+            || self.pages.note_delete.is_some()
+            || self.pages.postcard.is_some()
+            || self.pages.journal_confirm_day.is_some()
+            || self.pages.journal_confirm_clear
+            || self.pages.delete_busy
+            || self.shortcuts_help.is_open();
+        let (focused, hover) = ui.input(|i| (i.focused, i.pointer.hover_pos()));
+        let pointer = if relief_on && !modal && has_art && focused && !reduced_motion {
+            hover.filter(|p| art.contains(*p)).map(|p| {
+                [
+                    (p.x - art.left()) / art.width(),
+                    (p.y - art.top()) / art.height(),
+                ]
+            })
+        } else {
+            None
+        };
+        #[cfg(debug_assertions)]
+        let pointer = self
+            .gravity
+            .fixture()
+            .filter(|_| relief_on && !modal && has_art && !reduced_motion)
+            .or(pointer);
+        if reduced_motion {
+            // The old page also brought the relief back to rest and stopped
+            // pointer following when its motion query was reduced.
+            self.gravity.reset();
+        }
+        let lens = self.gravity.update(pointer, Instant::now());
+        if self.gravity.is_animating() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+
+        // The default listening room is the music's shape.  The ink is drawn
+        // around the real sleeve, then those same freshly added sleeve shapes
+        // receive the spring while it is still unsettled.  There is no ripple
+        // switch here: `playing` and the measured spectral peak drive it.
+        let shape_motion = self.music_shape.paint(
+            ui,
+            rect,
+            art,
+            playback.playing,
+            playback.shape_hz,
+            !reduced_motion,
+        );
+        let shape_layer = ui.painter().layer_id();
+        let shape_start = ui
+            .ctx()
+            .graphics(|graphics| graphics.get(shape_layer).map(|list| list.next_idx()));
+        theme::shadow(&painter, art, 10.0, 38.0, 0.78);
+        if let Some(path) = art_path {
+            if let Some(tex) = self.art.main(
+                ui.ctx(),
+                &path,
+                || crate::relief::room_from_file(&path, 512),
+                snap.preferences.relief_enabled,
+                snap.preferences.relief_depth,
+                if snap.preferences.glow_enabled {
+                    snap.preferences.glow_intensity
+                } else {
+                    0.0
+                },
+                if reduced_motion { 0.0 } else { playback.breath },
+                lens,
+            ) {
+                let image = egui::Image::new(egui::load::SizedTexture::new(tex, art.size()))
+                    .fit_to_exact_size(art.size())
+                    .corner_radius(12.0);
+                ui.put(art, image);
+            } else {
+                self.cover_fallback(&painter, art, work);
+            }
+        } else {
+            self.cover_fallback(&painter, art, work);
+        }
+        painter.rect_stroke(
+            art,
+            12.0,
+            Stroke::new(1.0, alpha(theme::PAPER, 0.13)),
+            StrokeKind::Inside,
+        );
+        // A narrow copper catch-light along the top lip makes the sleeve feel inset.
+        painter.line_segment(
+            [
+                art.left_top() + Vec2::new(14.0, 1.0),
+                art.right_top() + Vec2::new(-14.0, 1.0),
+            ],
+            Stroke::new(1.0, alpha(theme::COPPER_BRIGHT, 0.10)),
+        );
+        if let Some(start) = shape_start {
+            if !shape_motion.is_settled() {
+                crate::ripple_ui::warp_layer(
+                    ui.ctx(),
+                    shape_layer,
+                    start,
+                    art.center(),
+                    shape_motion,
+                );
+            }
+        }
+
+        let feedback_top_limit = rect.top()
+            + ROOM_ART_TOP
+            + if warning_height > 0.0 {
+                warning_height + 8.0
+            } else {
+                0.0
+            };
+        let feedback_layout =
+            room_feedback_layout(&painter, rect, art, playback, feedback_top_limit);
+        let caption_bottom = feedback_layout
+            .as_ref()
+            .map_or(art.bottom() - 18.0, |layout| {
+                (layout.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0)
+            });
+        self.captions(ui, art, playback, caption_bottom);
+        let left = ((w - 880.0) * 0.5).max(48.0);
+        let right = w - left;
+        let info_width = (stage.info_right - stage.info_left).max(1.0);
+        let title = track.map(|t| t.title.as_str()).unwrap_or(&playback.title);
+        let mut title_job = egui::text::LayoutJob::simple(
+            title.to_owned(),
+            theme::display(20.0),
+            theme::PAPER,
+            info_width,
+        );
+        title_job.wrap.max_rows = 4;
+        let mut title_galley = painter.layout_job(title_job.clone());
+        if title_galley.size().x > info_width + 0.01 {
+            // Ordinary titles keep word boundaries (including at the minimum
+            // column width). Only an unbreakable token wider than the whole
+            // column falls back to character wrapping instead of overrunning.
+            title_job.wrap.break_anywhere = true;
+            title_galley = painter.layout_job(title_job);
+        }
+        let title_y = art.bottom() - 4.0 - title_galley.size().y;
+        widgets::clipped_text(
+            &painter,
+            Pos2::new(stage.info_left, title_y - 21.0),
+            &crate::pages::work_title_for_display(&work.title),
+            theme::ui(11.5),
+            theme::COPPER,
+            info_width,
+        );
+        painter.galley(
+            Pos2::new(stage.info_left, title_y),
+            title_galley,
+            theme::PAPER,
+        );
+        if let Some(action) = feedback_layout
+            .as_ref()
+            .and_then(|layout| draw_room_feedback(ui, layout))
+        {
+            match action {
+                RoomPlaybackAction::Retry => self.toggle_play(),
+                RoomPlaybackAction::ChooseAnother => self.choose_another_track(),
+            }
+        }
+        widgets::divider(&painter, h - 119.0, left, right);
+        let position = playback.position_ms as f64;
+        let duration = playback.duration_ms.max(1) as f64;
+        let timeline = Rect::from_min_max(
+            Pos2::new(left + 44.0, h - 130.0),
+            Pos2::new(right - 44.0, h - 108.0),
+        );
+        painter.text(
+            Pos2::new(left, timeline.center().y),
+            Align2::LEFT_CENTER,
+            theme::fmt_time(playback.position_ms),
+            theme::ui(11.0),
+            theme::MUTED,
+        );
+        painter.text(
+            Pos2::new(right, timeline.center().y),
+            Align2::RIGHT_CENTER,
+            theme::fmt_time(playback.duration_ms),
+            theme::ui(11.0),
+            theme::MUTED,
+        );
+        let (_timeline_resp, seek) = widgets::slider(
+            ui,
+            timeline,
+            "seek",
+            (position / duration).clamp(0.0, 1.0) as f32,
+            0.0,
+            1.0,
+            playback.duration_ms > 0,
+            theme::COPPER,
+        );
+        if let Some(t) = seek {
+            self.report(self.runtime.seek(duration * t as f64));
+        }
+
+        let transport_cx = if w >= 1040.0 {
+            w * 0.5
+        } else {
+            (w * 0.365).max(232.0)
+        };
+        let cy = h - 62.0;
+        let prev = widgets::icon_button(
+            ui,
+            Rect::from_center_size(Pos2::new(transport_cx - 74.0, cy), Vec2::new(34.0, 36.0)),
+            "prev-track",
+            "previous",
+            true,
+            false,
+            "上一轨",
+        );
+        if prev.clicked() {
+            if let Err(e) = self.runtime.step(-1) {
+                self.error(e);
+            }
+        }
+        let play_r = Rect::from_center_size(Pos2::new(transport_cx, cy), Vec2::splat(42.0));
+        let play = ui.interact(play_r, ui.scope_id().with("play-pause"), Sense::click());
+        painter.circle_filled(
+            play_r.center() + Vec2::new(0.0, 2.0),
+            22.0,
+            Color32::from_rgba_unmultiplied(4, 2, 4, 110),
+        );
+        let playing = playback.playing;
+        let hovered = play.hovered();
+        painter.circle_filled(
+            play_r.center(),
+            21.0,
+            if hovered {
+                Color32::from_rgb(255, 239, 211)
+            } else {
+                Color32::from_rgb(243, 225, 197)
+            },
+        );
+        widgets::draw_icon(
+            &painter,
+            if playing { "pause" } else { "play" },
+            play_r.center()
+                + if playing {
+                    Vec2::ZERO
+                } else {
+                    Vec2::new(1.5, 0.0)
+                },
+            19.0,
+            Color32::from_rgb(44, 25, 21),
+        );
+        if play.clicked() {
+            self.toggle_play();
+        }
+        if play.has_focus() {
+            painter.circle_stroke(
+                play_r.center(),
+                24.5,
+                Stroke::new(1.6, theme::COPPER_BRIGHT),
+            );
+        }
+        let next = widgets::icon_button(
+            ui,
+            Rect::from_center_size(Pos2::new(transport_cx + 74.0, cy), Vec2::new(34.0, 36.0)),
+            "next-track",
+            "next",
+            true,
+            false,
+            "下一轨",
+        );
+        if next.clicked() {
+            if let Err(e) = self.runtime.step(1) {
+                self.error(e);
+            }
+        }
+
+        let mode = match playback.play_mode.as_str() {
+            "repeat_one" => (
+                "repeat_one",
+                "单曲",
+                "播放顺序：单曲循环。本曲自然结束后从开头重播；手动上一轨、下一轨仍会切歌。点击切换。",
+            ),
+            "shuffle" => (
+                "shuffle",
+                "随机",
+                "播放顺序：随机播放。每轮馆藏曲目各播放一次；上一轨退回本轮来路，手动选曲会重新起一轮。点击切换。",
+            ),
+            "sequence" => (
+                "sequence",
+                "顺序",
+                "播放顺序：顺序播放。按馆藏顺序播到末轨后停下，停在可重播的起点；手动切轨仍可环绕。点击切换。",
+            ),
+            _ => (
+                "repeat",
+                "列表",
+                "播放顺序：列表循环。本曲结束后按馆藏顺序继续，末轨之后回到第一轨。点击切换。",
+            ),
+        };
+        if widgets::mode_button(
+            ui,
+            Rect::from_center_size(Pos2::new(transport_cx - 160.0, cy), Vec2::new(106.0, 28.0)),
+            "play-mode",
+            mode.0,
+            mode.1,
+            mode.2,
+        )
+        .clicked()
+        {
+            match self.runtime.cycle_play_mode() {
+                Ok(_) => {
+                    self.refresh();
+                    let name = match self.snapshot.playback.play_mode.as_str() {
+                        "repeat_one" => "单曲循环",
+                        "shuffle" => "随机播放",
+                        "sequence" => "顺序播放",
+                        _ => "列表循环",
+                    };
+                    self.notice(format!("播放顺序已切换为「{name}」。"));
+                }
+                Err(e) => self.error(e),
+            }
+        }
+
+        // Sound controls, anchored to the right edge of the content column.
+        let vol_icon = widgets::icon_button(
+            ui,
+            Rect::from_center_size(Pos2::new(right - 278.0, cy), Vec2::new(32.0, 34.0)),
+            "mute",
+            "volume",
+            true,
+            playback.muted,
+            if playback.muted {
+                "取消静音"
+            } else {
+                "静音"
+            },
+        );
+        if vol_icon.clicked() {
+            self.runtime.toggle_mute();
+            self.refresh();
+        }
+        let volume = Rect::from_min_max(
+            Pos2::new(right - 257.0, cy - 12.0),
+            Pos2::new(right - 179.0, cy + 12.0),
+        );
+        let (_, v) = widgets::slider(
+            ui,
+            volume,
+            "volume",
+            if playback.muted {
+                0.0
+            } else {
+                playback.volume.clamp(0.0, 1.0)
+            },
+            0.0,
+            1.0,
+            true,
+            theme::COPPER,
+        );
+        if let Some(value) = v {
+            self.runtime.set_volume(value);
+            if playback.muted {
+                self.runtime.toggle_mute();
+            }
+            self.refresh();
+        }
+        let orig = Rect::from_min_max(
+            Pos2::new(right - 162.0, cy - 14.0),
+            Pos2::new(right - 85.0, cy + 14.0),
+        );
+        let tuned = Rect::from_min_max(
+            Pos2::new(right - 81.0, cy - 14.0),
+            Pos2::new(right, cy + 14.0),
+        );
+        let active_original = playback.tone == "original";
+        if widgets::button(
+            ui,
+            orig,
+            "tone-original",
+            "原声",
+            if active_original {
+                ButtonKind::Active
+            } else {
+                ButtonKind::Ghost
+            },
+            true,
+        )
+        .clicked()
+        {
+            if let Some(e) = self.runtime.set_tone("original").err() {
+                self.error(e);
+            }
+            self.refresh();
+        }
+        if widgets::button(
+            ui,
+            tuned,
+            "tone-tuned",
+            "调音",
+            if active_original {
+                ButtonKind::Ghost
+            } else {
+                ButtonKind::Active
+            },
+            true,
+        )
+        .clicked()
+        {
+            if let Some(e) = self.runtime.set_tone("tuned").err() {
+                self.error(e);
+            }
+            self.refresh();
+        }
+
+        if let Some((pos, galley)) = warning {
+            painter.galley(pos, galley, Color32::from_rgb(236, 172, 136));
+        }
+        if playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn cover_fallback(&self, painter: &egui::Painter, rect: Rect, work: &WorkView) {
+        theme::linear_gradient(
+            painter,
+            rect,
+            Color32::from_rgb(67, 43, 51),
+            Color32::from_rgb(29, 21, 29),
+        );
+        painter.rect_stroke(
+            rect.shrink(20.0),
+            4.0,
+            Stroke::new(1.0, alpha(theme::COPPER, 0.25)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "幕间",
+            theme::display(44.0),
+            alpha(theme::PAPER, 0.35),
+        );
+    }
+
+    fn captions(&mut self, ui: &mut Ui, art: Rect, playback: &PlaybackView, box_bottom: f32) {
+        let Some(caption) = &playback.caption else {
+            return;
+        };
+        let block = {
+            let painter = ui.painter();
+            room_caption_block(painter, art, caption, &playback.sentence_loop, box_bottom)
+        };
+        let Some(block) = block else {
+            return;
+        };
+        if draw_room_caption(ui, art, &block, playback.sentence_loop.active).clicked() {
+            self.toggle_room_sentence_loop();
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        let (w, h) = (rect.width(), rect.height());
+        let warning = self.storage_warning_galley(&painter, rect);
+        let warning_height = warning.as_ref().map_or(0.0, |(_, galley)| galley.size().y);
+        let left = (w * 0.10).max(62.0);
+        let top = (((h - 64.0) * 0.5) - 102.0)
+            .max(105.0)
+            .max(80.0 + warning_height + 12.0);
+        painter.text(
+            Pos2::new(left - 1.0, top),
+            Align2::LEFT_TOP,
+            "开始聆听",
+            theme::display(64.0),
+            theme::PAPER,
+        );
+        painter.text(
+            Pos2::new(left, top + 101.0),
+            Align2::LEFT_TOP,
+            "选择一个放着音乐的文件夹。",
+            theme::ui(17.0),
+            theme::PAPER,
+        );
+        painter.text(
+            Pos2::new(left, top + 132.0),
+            Align2::LEFT_TOP,
+            "没有上传，没有账号，没有试听。",
+            theme::ui(13.0),
+            theme::MUTED,
+        );
+        let choose = Rect::from_min_size(Pos2::new(left, top + 158.0), Vec2::new(182.0, 38.0));
+        if widgets::button(
+            ui,
+            choose,
+            "welcome-choose",
+            "选择文件夹",
+            ButtonKind::Primary,
+            true,
+        )
+        .clicked()
+        {
+            match self.runtime.choose_folder() {
+                Ok(next) => {
+                    self.snapshot = next;
+                    self.screen = Screen::Room;
+                }
+                Err(e) => self.error(e),
+            }
+        }
+        let scores =
+            Rect::from_min_size(Pos2::new(left + 196.0, top + 158.0), Vec2::new(142.0, 38.0));
+        if widgets::button(
+            ui,
+            scores,
+            "welcome-scores",
+            "浏览开放古典",
+            ButtonKind::Ghost,
+            true,
+        )
+        .clicked()
+        {
+            self.screen = Screen::Scores;
+        }
+
+        // Native brand vignette: a warm paper moon behind layered curtains.
+        let center = Pos2::new(w * 0.73, h * 0.44);
+        let panel = Rect::from_center_size(center, Vec2::splat((h * 0.53).min(395.0)));
+        theme::shadow(&painter, panel, 18.0, 38.0, 0.50);
+        painter.rect_filled(panel, 18.0, Color32::from_rgb(30, 26, 36));
+        let panel_clip = painter.with_clip_rect(panel.shrink(1.0));
+        theme::linear_gradient(
+            &panel_clip,
+            panel.shrink(1.0),
+            Color32::from_rgb(44, 31, 44),
+            Color32::from_rgb(15, 17, 26),
+        );
+        theme::radial_glow(
+            &panel_clip,
+            center + Vec2::new(19.0, -47.0),
+            155.0,
+            Color32::from_rgba_unmultiplied(248, 211, 148, 45),
+            Color32::from_rgba_unmultiplied(248, 211, 148, 0),
+        );
+        panel_clip.circle_filled(
+            center + Vec2::new(28.0, -48.0),
+            103.0,
+            Color32::from_rgb(242, 205, 147),
+        );
+        panel_clip.circle_filled(
+            center + Vec2::new(8.0, -71.0),
+            94.0,
+            Color32::from_rgb(47, 33, 46),
+        );
+        let hills = vec![
+            center + Vec2::new(-210.0, 160.0),
+            center + Vec2::new(-210.0, 75.0),
+            center + Vec2::new(-102.0, 31.0),
+            center + Vec2::new(-20.0, 84.0),
+            center + Vec2::new(82.0, 22.0),
+            center + Vec2::new(210.0, 90.0),
+            center + Vec2::new(210.0, 160.0),
+        ];
+        panel_clip.add(egui::Shape::convex_polygon(
+            hills,
+            Color32::from_rgb(64, 48, 54),
+            Stroke::NONE,
+        ));
+        let near = vec![
+            center + Vec2::new(-210.0, 160.0),
+            center + Vec2::new(-210.0, 116.0),
+            center + Vec2::new(-92.0, 75.0),
+            center + Vec2::new(10.0, 116.0),
+            center + Vec2::new(95.0, 80.0),
+            center + Vec2::new(210.0, 125.0),
+            center + Vec2::new(210.0, 160.0),
+        ];
+        panel_clip.add(egui::Shape::convex_polygon(
+            near,
+            Color32::from_rgb(37, 31, 42),
+            Stroke::NONE,
+        ));
+        painter.rect_stroke(
+            panel,
+            18.0,
+            Stroke::new(1.0, alpha(theme::COPPER, 0.26)),
+            StrokeKind::Inside,
+        );
+        if let Some((pos, galley)) = warning {
+            painter.galley(pos, galley, Color32::from_rgb(236, 172, 136));
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.update.is_installing() {
+            return;
+        }
+        match self.runtime.toggle_play() {
+            Ok(()) => self.refresh(),
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn toggle_room_sentence_loop(&mut self) {
+        let result = self.runtime.toggle_sentence_loop();
+        // A failed toggle can still have changed the playback (for example,
+        // seeking to the cue start can fail). Refresh before painting the
+        // toast so the room and the subtitle modal never keep stale state.
+        self.refresh();
+        if let Err(error) = result {
+            self.error(error);
+        }
+    }
+
+    fn choose_another_track(&mut self) {
+        self.screen = Screen::Library;
+        self.pages.expanded_work = self.snapshot.playback.work_id.clone();
+        self.pages.art_page = 0;
+    }
+
+    fn has_listening_target(&self) -> bool {
+        let Some(library) = &self.snapshot.library else {
+            return false;
+        };
+        let Some(work_id) = self.snapshot.playback.work_id.as_deref() else {
+            return false;
+        };
+        let Some(track_id) = self.snapshot.playback.track_id.as_deref() else {
+            return false;
+        };
+        library
+            .works
+            .iter()
+            .any(|work| work.id == work_id && work.tracks.iter().any(|track| track.id == track_id))
+    }
+
+    fn subtitle_shortcut_feedback(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.pages.subtitle_open {
+            self.pages.subtitle_notice = Some(message);
+        } else {
+            self.notice(message);
+        }
+    }
+
+    fn global_keys(&mut self, ui: &mut Ui) {
+        if self.update.is_installing() || self.close_dialog.is_open() {
+            return;
+        }
+        if self.pages.any_modal() {
+            return;
+        }
+        // The help sheet is above the page, including Ripples and every
+        // focused widget. Its own small key set is routed first and never
+        // produces a listening action.
+        if self.shortcuts_help.is_open() {
+            let commands = ui
+                .ctx()
+                .input_mut(|input| keymap::take_commands(input, InputMode::Help));
+            for command in commands {
+                if let UiCommand::Help(command) = command {
+                    self.shortcuts_help.handle_command(ui.ctx(), command);
+                }
+            }
+            return;
+        }
+        if self.screen == Screen::Ripples {
+            return;
+        }
+        if !keymap::key_input_available(ui.ctx(), false) {
+            return;
+        }
+        let commands = ui
+            .ctx()
+            .input_mut(|input| keymap::take_commands(input, InputMode::Listening));
+        let mut rescanned_this_frame = false;
+        for command in commands {
+            let UiCommand::Shortcut(shortcut) = command else {
+                continue;
+            };
+            if shortcut.needs_listening_target() && !self.has_listening_target() {
+                continue;
+            }
+            // The native rescan is synchronous. A frame can carry several
+            // repeat events for one held F5; the old `working` guard allowed
+            // only one scan at a time, so collapse same-frame repeats too.
+            if shortcut == Shortcut::Rescan {
+                if rescanned_this_frame {
+                    continue;
+                }
+                rescanned_this_frame = true;
+            }
+            self.perform_shortcut(shortcut, ui.ctx());
+        }
+    }
+
+    fn perform_shortcut(&mut self, shortcut: Shortcut, ctx: &egui::Context) {
+        match shortcut {
+            Shortcut::TogglePlay => self.toggle_play(),
+            Shortcut::StepTrack(direction) => {
+                let result = self.runtime.step(direction);
+                self.report(result);
+                self.refresh();
+            }
+            Shortcut::StepSentence(direction) => {
+                let result = self.runtime.sentence_step_moved(direction);
+                let moved = result.as_ref().is_ok_and(|moved| *moved);
+                self.report(result.map(|_| ()));
+                self.refresh();
+                if moved {
+                    self.subtitle_shortcut_feedback(if direction < 0 {
+                        "上一句。"
+                    } else {
+                        "下一句。"
+                    });
+                }
+            }
+            Shortcut::SeekBy(delta_ms) => {
+                let target = keymap::seek_target(
+                    self.snapshot.playback.position_ms,
+                    self.snapshot.playback.duration_ms,
+                    delta_ms,
+                );
+                let result = self.runtime.seek(target as f64);
+                self.report(result);
+                self.refresh();
+            }
+            Shortcut::SeekStart => {
+                let result = self.runtime.seek(0.0);
+                self.report(result);
+                self.refresh();
+            }
+            Shortcut::SeekBeforeEnd => {
+                if let Some(target) = keymap::end_target(self.snapshot.playback.duration_ms) {
+                    let result = self.runtime.seek(target as f64);
+                    self.report(result);
+                    self.refresh();
+                }
+            }
+            Shortcut::VolumeBy(step) => {
+                let target = keymap::volume_target(self.snapshot.playback.volume, step);
+                self.runtime.set_volume(target);
+                self.refresh();
+            }
+            Shortcut::ToggleMute => {
+                self.runtime.toggle_mute();
+                self.refresh();
+            }
+            Shortcut::CycleTone => {
+                let tone = keymap::next_tone(&self.snapshot.playback.tone);
+                let result = self.runtime.set_tone(tone);
+                let ok = result.is_ok();
+                self.report(result);
+                self.refresh();
+                if ok {
+                    self.notice(if tone == "original" {
+                        "已切换为原声。"
+                    } else {
+                        "已切换为调音。"
+                    });
+                }
+            }
+            Shortcut::ToggleSentenceLoop => {
+                let was_active = self.snapshot.playback.sentence_loop.active;
+                let result = self.runtime.toggle_sentence_loop();
+                let ok = result.is_ok();
+                self.report(result);
+                self.refresh();
+                if ok {
+                    self.subtitle_shortcut_feedback(if was_active {
+                        "跟读已停止。"
+                    } else {
+                        "跟读已开始。"
+                    });
+                }
+            }
+            Shortcut::TogglePinned => self.toggle_pinned(ctx),
+            Shortcut::ToggleFloating => self.toggle_floating(ctx),
+            Shortcut::ChooseSubtitle => match self.runtime.choose_subtitle() {
+                Ok(Some(name)) => {
+                    self.refresh();
+                    self.subtitle_shortcut_feedback(format!("已挂上「{name}」。"));
+                }
+                Ok(None) => {}
+                Err(error) => self.error(error),
+            },
+            Shortcut::ReplayFromStart => {
+                if self.snapshot.playback.phase == "error" {
+                    self.toggle_play();
+                } else {
+                    let result = self.runtime.seek(0.0);
+                    let ok = result.is_ok();
+                    self.report(result);
+                    self.refresh();
+                    if ok && !self.snapshot.playback.playing {
+                        self.toggle_play();
+                    }
+                }
+            }
+            Shortcut::NudgeOffset(delta_ms) => {
+                let result = self.runtime.nudge_offset_changed(delta_ms as f64);
+                let changed = result.as_ref().is_ok_and(|changed| *changed);
+                self.report(result.map(|_| ()));
+                self.refresh();
+                if changed {
+                    self.subtitle_shortcut_feedback(format!("对齐已调整：{delta_ms:+} ms。"));
+                }
+            }
+            Shortcut::ResetOffset => {
+                let result = self.runtime.reset_offset();
+                let ok = result.is_ok();
+                self.report(result);
+                self.refresh();
+                if ok {
+                    self.subtitle_shortcut_feedback("对齐已归零。");
+                }
+            }
+            Shortcut::Rescan => match self.runtime.rescan() {
+                Ok(next) => {
+                    let playback_error = next.playback.error.clone();
+                    self.snapshot = next;
+                    self.pages.expanded_work = None;
+                    self.pages.art_page = 0;
+                    if let Some(error) = playback_error {
+                        self.error(error);
+                    } else {
+                        self.notice("已重新扫描。");
+                    }
+                }
+                Err(error) => self.error(error),
+            },
+            Shortcut::StepWork(direction) => {
+                let Some(library) = &self.snapshot.library else {
+                    return;
+                };
+                let Some(current) = self.snapshot.playback.work_id.as_deref() else {
+                    return;
+                };
+                let Some(index) = library.works.iter().position(|work| work.id == current) else {
+                    return;
+                };
+                let Some(target) = keymap::step_index(index, library.works.len(), direction) else {
+                    return;
+                };
+                let id = library.works[target].id.clone();
+                let result = self.runtime.select_work(&id);
+                self.report(result);
+                self.refresh();
+            }
+            Shortcut::SelectTrack(index) => {
+                let Some(library) = &self.snapshot.library else {
+                    return;
+                };
+                let Some(current) = self.snapshot.playback.work_id.as_deref() else {
+                    return;
+                };
+                let Some(work) = library.works.iter().find(|work| work.id == current) else {
+                    return;
+                };
+                let Some(index) = keymap::track_index(index, work.tracks.len()) else {
+                    return;
+                };
+                let track = &work.tracks[index];
+                let id = track.id.clone();
+                let result = self.runtime.select_track(&id);
+                self.report(result);
+                self.refresh();
+            }
+            Shortcut::OpenTracksDetail | Shortcut::OpenArtworkDetail => {
+                let Some(current) = self.snapshot.playback.work_id.clone() else {
+                    return;
+                };
+                self.pages.expanded_work = Some(current);
+                self.pages.art_page = 0;
+                self.screen = Screen::Library;
+            }
+            Shortcut::OpenLibrary => self.screen = Screen::Library,
+            Shortcut::OpenHelp => self.shortcuts_help.open(ctx),
+            Shortcut::ChooseFolder => match self.runtime.choose_folder() {
+                Ok(next) => self.snapshot = next,
+                Err(error) => self.error(error),
+            },
+            Shortcut::RetryPlayback => {
+                if self.snapshot.playback.phase == "error" {
+                    self.toggle_play();
+                }
+            }
+        }
+    }
+
+    fn toast(&mut self, ui: &mut Ui, rect: Rect) {
+        let now = Instant::now();
+        let Some(toast) = &self.toast else {
+            return;
+        };
+        if now >= toast.until {
+            self.toast = None;
+            return;
+        }
+        let painter = ui.painter();
+        let color = if toast.warm {
+            theme::PAPER
+        } else {
+            Color32::from_rgb(255, 198, 183)
+        };
+        let galley = painter.layout(toast.text.clone(), theme::ui(13.0), color, 390.0);
+        let size = Vec2::new(galley.size().x + 38.0, galley.size().y + 22.0);
+        let r = Rect::from_min_size(Pos2::new(rect.right() - size.x - 24.0, 80.0), size);
+        painter.rect_filled(r, 10.0, Color32::from_rgb(46, 29, 33));
+        painter.rect_stroke(
+            r,
+            10.0,
+            Stroke::new(
+                1.0,
+                if toast.warm {
+                    alpha(theme::COPPER, 0.35)
+                } else {
+                    alpha(Color32::from_rgb(238, 145, 128), 0.55)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.galley(r.left_top() + Vec2::new(19.0, 11.0), galley, color);
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+
+    /// While the install job is handing off to NSIS, page content is off
+    /// limits: no pointer hits, focused widgets, shortcuts or playback actions.
+    /// The title bar stays available for dragging and the window buttons, and
+    /// the banner is painted after this guard so it stays readable.
+    fn update_installing_guard(&self, ctx: &egui::Context, rect: Rect) {
+        let guard = Rect::from_min_max(Pos2::new(rect.left(), CHROME_HEIGHT), rect.max);
+        if guard.width() <= 0.0 || guard.height() <= 0.0 {
+            return;
+        }
+        egui::Area::new(egui::Id::new("muran-update-installing-guard"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(guard.min)
+            .interactable(true)
+            .movable(false)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(guard.size(), Sense::click());
+            });
+    }
+
+    fn capture(&mut self, ui: &mut Ui) {
+        let Some(path) = self.capture_path.clone() else {
+            return;
+        };
+        if self.started.elapsed() < self.capture_delay {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+            return;
+        }
+        if !self.capture_requested {
+            self.capture_requested = true;
+            let ctx = ui.ctx().clone();
+            let exit = self.capture_exit;
+            let exit_pending = Arc::clone(&self.capture_exit_pending);
+            ctx.clone().request_screenshot(move |image| {
+                let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = image::save_buffer(
+                    &path,
+                    &rgba,
+                    image.width() as u32,
+                    image.height() as u32,
+                    image::ColorType::Rgba8,
+                );
+                if exit {
+                    exit_pending.store(true, Ordering::Release);
+                }
+                ctx.request_repaint();
+            });
+            ui.ctx().request_repaint();
+        } else if !self.capture_exit {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+impl eframe::App for MuranApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.exiting {
+            return;
+        }
+        // A hidden root viewport still receives `logic` but no egui `ui` pass.
+        // Poll the updater here so a background check/download can finish and,
+        // above all, a successful installer hand-off can take the normal exit
+        // path while the main window is in the tray or another compact mode.
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        self.update.poll(now_ms);
+        if let Some(delay) = self.update.repaint_after(now_ms) {
+            ctx.request_repaint_after(delay);
+        }
+        if self.update.take_exit_request() {
+            // NSIS is already waiting on this PID via /WAITPID. Use the same
+            // preference-save, viewport-close and single-instance cleanup path
+            // as every other exit, but log a save failure instead of opening
+            // a blocking dialog that could make NSIS time out.
+            self.begin_exit(ctx, ExitTrigger::InstallerHandoff);
+            return;
+        }
+        self.ensure_window_shell();
+        let events = self.window_shell.poll(self.window_mode);
+        if events.quit {
+            self.begin_exit(ctx, ExitTrigger::TrayQuit);
+            if self.exiting {
+                return;
+            }
+        }
+        if events.restore && self.window_mode != WindowMode::Main {
+            self.restore_main(ctx);
+        }
+        if self.exiting {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        self.poll_floating_probe(ctx);
+        if self.exiting {
+            return;
+        }
+        self.poll_capture_exit(ctx);
+        if self.exiting {
+            return;
+        }
+        if self.sill.take_restore_request() && self.window_mode == WindowMode::Sill {
+            self.restore_main(ctx);
+        }
+        if self.window_mode == WindowMode::Floating
+            && (self.floating.close_requested() || !self.floating.open)
+        {
+            self.restore_main(ctx);
+            self.notice("已收起悬浮字幕。");
+        }
+        self.intercept_root_close(ctx);
+        if self.window_mode != WindowMode::Main {
+            // A hidden root has no visible artwork; drop its textures rather
+            // than keeping a paused animation alive behind the sill.
+            self.art.clear();
+            self.gravity.reset();
+        }
+        self.snapshot = self.runtime.snapshot();
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.pinned && self.frames == 0 {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+        }
+        self.frames = self.frames.saturating_add(1);
+        let reduced_motion = self.motion.reduced(Instant::now());
+        self.art.set_reduced_motion(reduced_motion);
+        if self.update.is_installing() {
+            // Nothing on the page or any focused widget may react while the
+            // installer is being launched and this process is winding down.
+            ui.ctx().memory_mut(|memory| memory.stop_text_input());
+            ui.ctx().input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_))
+                });
+            });
+        }
+        #[cfg(debug_assertions)]
+        if let Some((at_ms, spec)) = self.ripple_probe_pending.clone() {
+            if self.started.elapsed().as_millis() as u64 >= at_ms {
+                self.ripple_probe_pending = None;
+                self.ripples.debug_probe(&spec);
+                eprintln!("[ripple-probe] {}", self.ripples.debug_summary());
+            }
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("MURAN_NATIVE_FRAME_TRACE").is_some() {
+            eprintln!(
+                "[frame] elapsed_ms={} count={}",
+                self.started.elapsed().as_millis(),
+                self.frames
+            );
+        }
+        #[cfg(debug_assertions)]
+        if self.screen == Screen::Room
+            && self.frames % 6 == 0
+            && std::env::var_os("MURAN_NATIVE_SHAPE_TRACE").is_some()
+        {
+            eprintln!(
+                "[shape-trace] ms={} playing={} hz={:.2} {}",
+                self.started.elapsed().as_millis(),
+                self.snapshot.playback.playing,
+                self.snapshot.playback.shape_hz,
+                self.music_shape.debug_summary(),
+            );
+        }
+        self.snapshot = self.runtime.snapshot();
+        if self.screen == Screen::Ripples && !self.was_ripples {
+            if self.snapshot.playback.playing && self.runtime.toggle_play().is_ok() {
+                self.ripples_paused_main = true;
+                self.refresh();
+            }
+        } else if self.screen != Screen::Ripples && self.was_ripples {
+            if std::mem::take(&mut self.ripples_paused_main) && !self.snapshot.playback.playing {
+                let _ = self.runtime.toggle_play();
+                self.refresh();
+            }
+        }
+        self.was_ripples = self.screen == Screen::Ripples;
+        if self.screen != Screen::Room {
+            self.gravity.reset();
+        }
+        crate::pages::poll(self, ui.ctx());
+        let rect = ui.max_rect();
+        let active_screen = self.screen;
+        if active_screen != Screen::Room {
+            self.music_shape.leave();
+        }
+        if active_screen == Screen::Ripples {
+            self.ripples.background(ui, rect);
+        } else {
+            self.ripples.on_leave();
+            let breath = if reduced_motion {
+                0.0
+            } else {
+                self.snapshot.playback.breath
+            };
+            self.backdrop(ui.painter(), rect, breath);
+        }
+        self.chrome(ui, rect);
+        let content = Rect::from_min_max(Pos2::new(0.0, 64.0), rect.max);
+        let help_was_open = self.shortcuts_help.is_open();
+        self.global_keys(ui);
+        // Keep Ripples' own P/Space/Backspace/Delete/digit keys asleep for
+        // the frame *in which the sheet closes* as well: its Escape or Enter
+        // event has already been consumed, but another key in the same input
+        // batch must not leak into the page underneath.
+        self.ripples.set_keyboard_suspended(
+            self.close_dialog.is_open() || help_was_open || self.shortcuts_help.is_open(),
+        );
+        match active_screen {
+            Screen::Room => self.room(ui, rect, reduced_motion),
+            Screen::Ripples => self.ripples.page(ui, rect),
+            Screen::Scores => self.scores(ui, content),
+            Screen::Inbox => self.inbox(ui, content),
+            Screen::Library => self.library(ui, content),
+            Screen::Journal => self.journal(ui, content),
+            Screen::Preferences => self.preferences(ui, content),
+        }
+        if self.pages.subtitle_open && active_screen == Screen::Room {
+            crate::pages::subtitle_modal(self, ui.ctx());
+        } else if active_screen != Screen::Room {
+            self.pages.subtitle_open = false;
+        }
+        crate::pages::library_modal(self, ui.ctx());
+        crate::pages::notes_modals(self, ui.ctx());
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            17.0,
+            Stroke::new(1.0, alpha(theme::PAPER, 0.13)),
+            StrokeKind::Inside,
+        );
+        self.toast(ui, rect);
+        crate::shortcuts_help::show(ui.ctx(), &mut self.shortcuts_help);
+        let installing = self.update.is_installing();
+        let modal_open = self.pages.any_modal() || self.shortcuts_help.is_open();
+        if installing && !modal_open {
+            self.update_installing_guard(ui.ctx(), rect);
+        }
+        if !modal_open {
+            let now_ms = self.started.elapsed().as_millis() as u64;
+            let view = self.update.view();
+            let output = update::banner(ui.ctx(), rect, &view);
+            match output.action {
+                BannerAction::None => {}
+                BannerAction::Dismiss => self.update.dismiss(),
+                BannerAction::Install => self.update.install_now(),
+                BannerAction::Retry => self.update.check_now(now_ms, true),
+            }
+            if output.action != BannerAction::None {
+                let now_ms = self.started.elapsed().as_millis() as u64;
+                if let Some(delay) = self.update.repaint_after(now_ms) {
+                    ui.ctx().request_repaint_after(delay);
+                }
+            }
+        }
+        self.capture(ui);
+        if let Some(decision) = close_dialog::show(ui.ctx(), &mut self.close_dialog) {
+            self.handle_close_dialog(ui.ctx(), decision);
+        }
+        let ctx = ui.ctx().clone();
+        let was_floating = self.floating.open;
+        self.floating.show(&ctx);
+        self.sill.show(&ctx);
+        self.art.end_frame();
+        if was_floating && !self.floating.open && self.window_mode == WindowMode::Main {
+            self.notice("已收起悬浮字幕。");
+        }
+    }
+}
+
+impl Drop for MuranApp {
+    fn drop(&mut self) {
+        if !self.shutdown_called {
+            let _ = self.runtime.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_stage_tests {
+    use super::*;
+
+    fn inside(inner: Rect, outer: Rect) {
+        assert!(inner.left() >= outer.left() - 0.01);
+        assert!(inner.top() >= outer.top() - 0.01);
+        assert!(inner.right() <= outer.right() + 0.01);
+        assert!(inner.bottom() <= outer.bottom() + 0.01);
+    }
+
+    #[test]
+    fn default_square_room_enlarges_art_and_keeps_transport_clear() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let stage = room_stage(rect, 0.0, 1.0);
+        assert!((stage.art.width() - 528.0).abs() < 0.01);
+        assert!((stage.art.height() - 528.0).abs() < 0.01);
+        assert!((stage.art.top() - 76.0).abs() < 0.01);
+        assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
+        assert!(stage.art.width() > 453.0 * 1.15);
+        assert!((stage.art.center().x - rect.center().x + 12.0).abs() < 0.01);
+
+        let info_width = stage.info_right - stage.info_left;
+        assert!(info_width >= 280.0);
+        assert!(stage.info_left > stage.art.right());
+        assert!(stage.info_right <= rect.right() - 24.0 + 0.01);
+    }
+
+    #[test]
+    fn minimum_window_still_fits_larger_square_art_and_caption() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 620.0));
+        let stage = room_stage(rect, 0.0, 1.0);
+        assert!((stage.art.width() - 388.0).abs() < 0.01);
+        assert!((stage.art.height() - 388.0).abs() < 0.01);
+        assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
+        assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+    }
+
+    #[test]
+    fn narrow_tall_room_reserves_a_readable_caption_column() {
+        for (width, height) in [(860.0, 760.0), (940.0, 760.0)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let stage = room_stage(rect, 0.0, 1.0);
+            assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+            assert!(stage.art.top() > ROOM_ART_TOP);
+            assert!(stage.art.bottom() < rect.height() - 130.0 - 25.0);
+        }
+        let narrow = room_stage(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 760.0)),
+            0.0,
+            1.0,
+        );
+        assert!((narrow.art.width() - 388.0).abs() < 0.01);
+        assert!((narrow.info_right - narrow.info_left - ROOM_INFO_MIN_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn warning_reserves_its_height_without_covering_the_art() {
+        for warning_height in [16.0_f32, 32.0, 48.0] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+            let stage = room_stage(rect, warning_height, 1.0);
+            assert!((stage.art.top() - 76.0 - warning_height - 8.0).abs() < 0.01);
+            assert!((stage.art.bottom() - (rect.height() - 156.0)).abs() < 0.01);
+            assert!(stage.info_right - stage.info_left >= 190.0);
+        }
+    }
+
+    #[test]
+    fn supported_viewport_range_keeps_layout_inside_window() {
+        for width in [860.0, 940.0, 1040.0, 1180.0] {
+            for height in [620.0, 680.0, 720.0, 760.0] {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+                let stage = room_stage(rect, 0.0, 1.0);
+                inside(stage.art, rect);
+                assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+                assert!(stage.art.right() < stage.info_left);
+                assert!(stage.art.bottom() < rect.height() - 130.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_and_tall_art_keeps_source_proportions_without_crowding_caption() {
+        for aspect in [16.0 / 9.0, 4.0 / 3.0, 3.0 / 2.0, 2.0 / 3.0, 9.0 / 16.0] {
+            for (width, height) in [
+                (860.0, 620.0),
+                (860.0, 760.0),
+                (940.0, 760.0),
+                (1040.0, 720.0),
+                (1180.0, 760.0),
+            ] {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+                let stage = room_stage(rect, 0.0, aspect);
+                inside(stage.art, rect);
+                assert!((stage.art.width() / stage.art.height() - aspect).abs() < 0.001);
+                assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+                assert!(stage.art.right() < stage.info_left);
+                assert!(stage.art.top() >= ROOM_ART_TOP);
+                assert!(stage.art.bottom() <= height - ROOM_ART_BOTTOM_CLEARANCE + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_art_uses_available_width_while_tall_art_uses_available_height() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let wide = room_stage(rect, 0.0, 16.0 / 9.0);
+        assert!((wide.art.width() - 708.0).abs() < 0.01);
+        assert!((wide.art.height() - 398.25).abs() < 0.01);
+        assert!((wide.info_right - wide.info_left - ROOM_INFO_MIN_WIDTH).abs() < 0.01);
+        let tall = room_stage(rect, 0.0, 2.0 / 3.0);
+        assert!((tall.art.height() - 528.0).abs() < 0.01);
+        assert!((tall.art.width() - 352.0).abs() < 0.01);
+        assert!((tall.art.top() - ROOM_ART_TOP).abs() < 0.01);
+    }
+
+    #[test]
+    fn extreme_source_aspects_are_not_clamped_out_of_proportion() {
+        for aspect in [400.0_f32, 1.0 / 400.0] {
+            for (width, height) in [(1180.0, 760.0), (860.0, 620.0)] {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+                let stage = room_stage(rect, 0.0, aspect);
+                inside(stage.art, rect);
+                assert!(stage.art.width() > 0.0 && stage.art.height() > 0.0);
+                let output_ratio = stage.art.width() / stage.art.height();
+                assert!((output_ratio / aspect - 1.0).abs() < 0.0001);
+                assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+                assert!(stage.art.right() < stage.info_left);
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_drag_zones_leave_every_toolbar_and_chrome_button_clickable() {
+        for width in [860.0_f32, 940.0, 1040.0, 1180.0, 1600.0] {
+            let nav_start = chrome_nav_start(width);
+            let mut buttons: Vec<Rect> = (0..CHROME_NAV_BUTTON_COUNT)
+                .map(|index| {
+                    Rect::from_min_size(
+                        Pos2::new(
+                            nav_start + CHROME_NAV_BUTTON_INSET + index as f32 * CHROME_NAV_STRIDE,
+                            14.0,
+                        ),
+                        CHROME_NAV_BUTTON_SIZE,
+                    )
+                })
+                .collect();
+            buttons.push(chrome_pin_rect(width));
+            buttons.push(chrome_update_rect(width));
+            buttons.extend(
+                [width - 128.0, width - 85.0, width - 42.0]
+                    .into_iter()
+                    .map(|center| {
+                        Rect::from_center_size(Pos2::new(center, 31.0), Vec2::splat(38.0))
+                    }),
+            );
+
+            let zones = chrome_drag_zones(width);
+            assert!((zones[0].width() - (nav_start - CHROME_TITLEBAR_PADDING)).abs() < 0.01);
+            assert_eq!(zones.len(), 2, "width {width}");
+            assert!(
+                zones[1].width() > 0.0,
+                "width {width}: the middle title-bar drag zone remains available"
+            );
+            for (index, first) in buttons.iter().enumerate() {
+                for second in buttons.iter().skip(index + 1) {
+                    assert!(
+                        !first.intersects(*second),
+                        "width {width}: chrome controls {first:?} and {second:?} must not overlap"
+                    );
+                }
+            }
+            for zone in &zones {
+                for button in &buttons {
+                    assert!(
+                        !zone.intersects(*button),
+                        "width {width}: drag zone {zone:?} must not overlap {button:?}"
+                    );
+                }
+            }
+            assert!(zones
+                .iter()
+                .any(|zone| zone.contains(Pos2::new(20.0, 30.0))));
+            for button in &buttons {
+                assert!(
+                    zones.iter().all(|zone| !zone.contains(button.center())),
+                    "width {width}: button center {:?} must belong to its button only",
+                    button.center()
+                );
+            }
+        }
+    }
+
+    fn fitted_room(lines: &[String], width: f32, available: f32) -> RoomCaptionLayout {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0)));
+        let mut result = None;
+        let output = ctx.run_ui(input, |ui| {
+            result = Some(fitted_room_caption(ui.painter(), lines, width, available));
+        });
+        output.drop_without_applying_deltas();
+        result.expect("one test frame")
+    }
+
+    #[test]
+    fn overlapping_room_captions_shrink_to_stay_above_the_artwork_bottom() {
+        let art = room_stage(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0)),
+            0.0,
+            1.0,
+        )
+        .art;
+        let available = art.height() - ROOM_CAPTION_PADDING;
+        let lines: Vec<String> = (0..20)
+            .map(|index| format!("第{index}行是同时生效的另一条字幕。"))
+            .collect();
+        let layout = fitted_room(&lines, art.width() - 60.0, available);
+        assert_eq!(layout.galleys.len(), 20);
+        assert!(layout.height <= available + 0.01);
+        let box_top = art.bottom() - 20.0 - layout.height - 28.0;
+        assert!(box_top >= art.top() + 10.0 - 0.01);
+        assert!(layout.galleys[0].size().y < 26.0, "the stack must shrink");
+    }
+
+    #[test]
+    fn room_caption_overflow_is_bounded_and_never_silently_clipped() {
+        let available = 300.0;
+        let lines: Vec<String> = (0..20)
+            .map(|index| format!("第{index}段：{}", "很长的字幕需要折行，".repeat(40)))
+            .collect();
+        let layout = fitted_room(&lines, 468.0, available);
+        assert!(layout.height <= available + 0.01);
+        assert!(
+            layout.galleys.last().unwrap().text().contains("未显示"),
+            "overflow must leave an explicit visible marker"
+        );
+        assert!(layout.galleys.len() <= lines.len());
+    }
+}
+
+#[cfg(test)]
+mod playback_feedback_tests {
+    use super::*;
+
+    const ROOM_SIZES: [(f32, f32); 3] = [(1180.0, 760.0), (860.0, 620.0), (1366.0, 768.0)];
+    const ROOM_ASPECTS: [f32; 5] = [1.0, 16.0 / 9.0, 9.0 / 16.0, 4.0 / 3.0, 2.0 / 3.0];
+
+    fn screen(width: f32, height: f32) -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))
+    }
+
+    fn playing_fixture() -> PlaybackView {
+        PlaybackView {
+            phase: "playing".into(),
+            work_id: Some("work-night".into()),
+            track_id: Some("track-night".into()),
+            title: "夜航".into(),
+            playing: true,
+            position_ms: 12_000,
+            duration_ms: 180_000,
+            volume: 0.8,
+            muted: false,
+            tone: "original".into(),
+            breath: 0.0,
+            shape_hz: 220.0,
+            caption: None,
+            error: None,
+            audio_recovering: false,
+            storage_warning: None,
+            floating: false,
+            window_mode: "main".into(),
+            sentence_loop: SentenceLoopView::default(),
+            play_mode: "list_loop".into(),
+        }
+    }
+
+    fn error_fixture(message: &str) -> PlaybackView {
+        let mut playback = playing_fixture();
+        playback.phase = "error".into();
+        playback.playing = false;
+        playback.error = Some(message.into());
+        playback
+    }
+
+    fn caption_fixture() -> Caption {
+        Caption {
+            lines: vec!["风从很远的地方回来。".into(), "别急着关灯。".into()],
+            start_ms: 12_000,
+            end_ms: 16_000,
+        }
+    }
+
+    fn waiting_loop() -> SentenceLoopView {
+        SentenceLoopView {
+            active: true,
+            cue_index: Some(0),
+            pass: 2,
+            repeats: 3,
+            waiting: true,
+            waiting_ms: 2_340,
+        }
+    }
+
+    fn feedback_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx
+    }
+
+    fn shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Debug)]
+    struct FeedbackProbe {
+        panel: Rect,
+        heading: String,
+        message: String,
+        message_height: f32,
+        message_elided: bool,
+        heading_elided: bool,
+        retry: Option<Rect>,
+        choose: Option<Rect>,
+    }
+
+    impl FeedbackProbe {
+        fn from_layout(layout: &RoomFeedbackLayout) -> Self {
+            Self {
+                panel: layout.panel,
+                heading: layout.heading.text().to_owned(),
+                message: layout.message.text().to_owned(),
+                message_height: layout.message.size().y,
+                message_elided: layout.message.elided,
+                heading_elided: layout.heading.elided,
+                retry: layout.retry,
+                choose: layout.choose,
+            }
+        }
+    }
+
+    struct FeedbackFrame {
+        probe: Option<FeedbackProbe>,
+        action: Option<RoomPlaybackAction>,
+        texts: Vec<String>,
+    }
+
+    fn feedback_frame(
+        ctx: &egui::Context,
+        playback: &PlaybackView,
+        room: Rect,
+        aspect: f32,
+        top_limit: f32,
+        mut input: egui::RawInput,
+    ) -> FeedbackFrame {
+        input.screen_rect = Some(room);
+        let mut probe = None;
+        let mut action = None;
+        let output = ctx.run_ui(input, |ui| {
+            let art = room_stage(room, 0.0, aspect).art;
+            if let Some(layout) = room_feedback_layout(ui.painter(), room, art, playback, top_limit)
+            {
+                probe = Some(FeedbackProbe::from_layout(&layout));
+                action = draw_room_feedback(ui, &layout);
+            }
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        FeedbackFrame {
+            probe,
+            action,
+            texts,
+        }
+    }
+
+    fn feedback_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_feedback(
+        ctx: &egui::Context,
+        playback: &PlaybackView,
+        room: Rect,
+        aspect: f32,
+        top_limit: f32,
+        pos: Pos2,
+    ) -> Option<RoomPlaybackAction> {
+        assert!(feedback_frame(
+            ctx,
+            playback,
+            room,
+            aspect,
+            top_limit,
+            egui::RawInput::default()
+        )
+        .action
+        .is_none());
+        assert!(feedback_frame(
+            ctx,
+            playback,
+            room,
+            aspect,
+            top_limit,
+            feedback_input(vec![egui::Event::PointerMoved(pos)])
+        )
+        .action
+        .is_none());
+        assert!(
+            feedback_frame(
+                ctx,
+                playback,
+                room,
+                aspect,
+                top_limit,
+                feedback_input(vec![pointer_button(pos, true)])
+            )
+            .action
+            .is_none(),
+            "the press frame must not count as a click"
+        );
+        feedback_frame(
+            ctx,
+            playback,
+            room,
+            aspect,
+            top_limit,
+            feedback_input(vec![pointer_button(pos, false)]),
+        )
+        .action
+    }
+
+    #[test]
+    fn playback_feedback_only_shows_a_live_error_or_audio_recovery() {
+        let mut playback = playing_fixture();
+        assert_eq!(room_playback_feedback(&playback), None);
+
+        playback.audio_recovering = true;
+        assert_eq!(
+            room_playback_feedback(&playback),
+            Some(RoomPlaybackFeedback::Recovering)
+        );
+
+        playback.error = Some("找不到这首音频，文件可能被移动或删除了。".into());
+        assert_eq!(
+            room_playback_feedback(&playback),
+            Some(RoomPlaybackFeedback::Error(
+                "找不到这首音频，文件可能被移动或删除了。".into()
+            ))
+        );
+
+        // The next runtime snapshot may replace the error with the automatic
+        // recovery promise, then clear recovery without a restart. There is no
+        // local dismissed/permanent error flag in the UI.
+        playback.error = None;
+        assert_eq!(
+            room_playback_feedback(&playback),
+            Some(RoomPlaybackFeedback::Recovering)
+        );
+        playback.audio_recovering = false;
+        assert_eq!(room_playback_feedback(&playback), None);
+
+        for (phase, playing, has_track) in [
+            ("paused", false, true),
+            ("playing", false, true),
+            ("empty", false, false),
+            ("loading", true, true),
+            ("playing", true, false),
+            ("error", true, true),
+        ] {
+            let mut playback = playing_fixture();
+            playback.phase = phase.into();
+            playback.playing = playing;
+            playback.track_id = has_track.then(|| "track-night".into());
+            playback.audio_recovering = true;
+            assert_eq!(
+                room_playback_feedback(&playback),
+                None,
+                "stale recovery must be hidden for phase={phase}, playing={playing}, has_track={has_track}"
+            );
+        }
+    }
+
+    #[test]
+    fn error_and_recovery_copy_matches_the_old_room_contract() {
+        let ctx = feedback_context();
+        let room = screen(1180.0, 760.0);
+        let top_limit = room.top() + ROOM_ART_TOP;
+
+        let mut error = error_fixture("设备暂时没有回应，插好耳机后可以再试一次。");
+        error.caption = Some(caption_fixture());
+        let error_frame = feedback_frame(
+            &ctx,
+            &error,
+            room,
+            1.0,
+            top_limit,
+            egui::RawInput::default(),
+        );
+        let probe = error_frame.probe.as_ref().expect("error card");
+        assert_eq!(probe.heading, "这一首没有播放出来");
+        assert_eq!(probe.message, "设备暂时没有回应，插好耳机后可以再试一次。");
+        assert!(!probe.heading_elided);
+        assert!(!probe.message_elided);
+        assert!(probe.message_height >= 11.5);
+        assert!(probe.retry.is_some());
+        assert!(probe.choose.is_some());
+        for wanted in [
+            "这一首没有播放出来",
+            "设备暂时没有回应，插好耳机后可以再试一次。",
+            "再试一次",
+            "换一首",
+        ] {
+            assert!(
+                error_frame.texts.iter().any(|text| text == wanted),
+                "missing painted feedback text: {wanted}"
+            );
+        }
+        assert_eq!(
+            error_frame.texts.len(),
+            4,
+            "the old error card has only these two actions"
+        );
+
+        let mut recovering = playing_fixture();
+        recovering.audio_recovering = true;
+        recovering.caption = Some(caption_fixture());
+        let recovery_frame = feedback_frame(
+            &ctx,
+            &recovering,
+            room,
+            1.0,
+            top_limit,
+            egui::RawInput::default(),
+        );
+        let probe = recovery_frame.probe.as_ref().expect("recovery notice");
+        assert_eq!(probe.heading, "声音暂歇，正在等音频设备回来");
+        assert_eq!(
+            probe.message,
+            "接回耳机或扬声器，或切回可用的播放设备后，会从这个位置自动继续。"
+        );
+        assert!(!probe.heading_elided);
+        assert!(!probe.message_elided);
+        assert!(probe.retry.is_none() && probe.choose.is_none());
+        for wanted in [
+            "声音暂歇，正在等音频设备回来",
+            "接回耳机或扬声器，或切回可用的播放设备后，会从这个位置自动继续。",
+        ] {
+            assert!(recovery_frame.texts.iter().any(|text| text == wanted));
+        }
+        assert_eq!(recovery_frame.texts.len(), 2, "recovery has no buttons");
+    }
+
+    #[test]
+    fn error_card_fits_inside_supported_rooms_and_clears_the_transport() {
+        let ctx = feedback_context();
+        let error = error_fixture("找不到这首音频，文件可能被移动或删除了。");
+        let mut cases = 0;
+        for (width, height) in ROOM_SIZES {
+            let room = screen(width, height);
+            let top_limit = room.top() + ROOM_ART_TOP;
+            for aspect in ROOM_ASPECTS {
+                let stage = room_stage(room, 0.0, aspect);
+                let probe = feedback_frame(
+                    &ctx,
+                    &error,
+                    room,
+                    aspect,
+                    top_limit,
+                    egui::RawInput::default(),
+                )
+                .probe
+                .expect("error layout");
+                let label = format!("{width}x{height} aspect={aspect}");
+                assert!(probe.panel.is_finite(), "{label}: finite panel");
+                assert!(
+                    room.contains_rect(probe.panel),
+                    "{label}: panel leaves room"
+                );
+                assert!(
+                    probe.panel.left() >= room.left() + ROOM_FEEDBACK_EDGE_GAP - 0.01
+                        && probe.panel.right() <= room.right() - ROOM_FEEDBACK_EDGE_GAP + 0.01,
+                    "{label}: horizontal room padding"
+                );
+                assert!(
+                    probe.panel.right() <= stage.info_left - ROOM_FEEDBACK_INFO_GAP + 0.01,
+                    "{label}: panel covers the title column"
+                );
+                assert!(
+                    probe.panel.top() >= top_limit - 0.01,
+                    "{label}: panel covers chrome"
+                );
+                assert!(
+                    probe.panel.bottom()
+                        <= room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP + 0.01,
+                    "{label}: panel covers the timeline"
+                );
+                let retry = probe.retry.expect("retry action");
+                let choose = probe.choose.expect("another-track action");
+                for button in [retry, choose] {
+                    assert_eq!(button.size(), ROOM_FEEDBACK_BUTTON_SIZE);
+                    assert!(
+                        probe.panel.contains_rect(button),
+                        "{label}: button leaves card"
+                    );
+                    assert!(room.contains_rect(button), "{label}: button leaves room");
+                }
+                assert!(
+                    retry.right() <= choose.left() - ROOM_FEEDBACK_BUTTON_GAP + 0.01,
+                    "{label}: action hit areas overlap"
+                );
+                assert!(
+                    retry.bottom() <= probe.panel.bottom() - ROOM_FEEDBACK_TEXT_PADDING_Y + 0.01
+                );
+                assert!(choose.right() <= probe.panel.right() - ROOM_FEEDBACK_TEXT_PADDING_X + 0.5);
+                assert_eq!(probe.heading, ROOM_FEEDBACK_ERROR_HEADING);
+                assert_eq!(probe.message, "找不到这首音频，文件可能被移动或删除了。");
+                assert!(!probe.message_elided);
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, ROOM_SIZES.len() * ROOM_ASPECTS.len());
+    }
+
+    #[test]
+    fn long_error_details_wrap_and_elide_before_covering_the_room_controls() {
+        let ctx = feedback_context();
+        let long = format!(
+            "{}【这句只应在省略之外】",
+            "播放设备没有回应，请检查连接。".repeat(80)
+        );
+        let error = error_fixture(&long);
+        for (width, height, aspect) in [
+            (1180.0, 760.0, 1.0),
+            (860.0, 620.0, 1.0),
+            (860.0, 620.0, 9.0 / 16.0),
+        ] {
+            let room = screen(width, height);
+            let top_limit = room.top() + ROOM_ART_TOP;
+            let probe = feedback_frame(
+                &ctx,
+                &error,
+                room,
+                aspect,
+                top_limit,
+                egui::RawInput::default(),
+            )
+            .probe
+            .expect("long error layout");
+            assert!(probe.message.starts_with("播放设备没有回应"));
+            assert!(
+                probe.message_height > 30.0,
+                "the detail must wrap onto several lines"
+            );
+            assert!(
+                probe.message_elided,
+                "the bounded detail needs an explicit omission mark"
+            );
+            assert!(
+                probe.panel.top() >= top_limit - 0.01,
+                "{width}x{height} aspect={aspect}: long error covers chrome"
+            );
+            assert!(
+                probe.panel.bottom() <= room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP + 0.01
+            );
+            let retry = probe.retry.expect("retry stays visible");
+            let choose = probe.choose.expect("choose stays visible");
+            assert!(probe.panel.contains_rect(retry) && probe.panel.contains_rect(choose));
+            assert!(retry.intersects(probe.panel) && !retry.intersects(choose));
+        }
+    }
+
+    #[test]
+    fn feedback_buttons_route_retry_and_another_track_and_clear_with_recovery() {
+        let room = screen(1180.0, 760.0);
+        let aspect = 1.0;
+        let top_limit = room.top() + ROOM_ART_TOP;
+        let error = error_fixture("找不到这首音频，文件可能被移动或删除了。");
+        let ctx = feedback_context();
+        let probe = feedback_frame(
+            &ctx,
+            &error,
+            room,
+            aspect,
+            top_limit,
+            egui::RawInput::default(),
+        )
+        .probe
+        .expect("error layout");
+        let retry = probe.retry.expect("retry action");
+        let choose = probe.choose.expect("choose action");
+
+        // Every pointer gesture starts with an already-painted button, then
+        // hover / press / release in separate frames, as the real egui host does.
+        let ctx = feedback_context();
+        assert_eq!(
+            click_feedback(&ctx, &error, room, aspect, top_limit, retry.center()),
+            Some(RoomPlaybackAction::Retry)
+        );
+        let ctx = feedback_context();
+        assert_eq!(
+            click_feedback(&ctx, &error, room, aspect, top_limit, choose.center()),
+            Some(RoomPlaybackAction::ChooseAnother)
+        );
+        let ctx = feedback_context();
+        assert_eq!(
+            click_feedback(&ctx, &error, room, aspect, top_limit, probe.panel.center()),
+            None,
+            "the card body is copy, not a dismiss target"
+        );
+        let ctx = feedback_context();
+        assert_eq!(
+            click_feedback(
+                &ctx,
+                &error,
+                room,
+                aspect,
+                top_limit,
+                Pos2::new(
+                    retry.right() + ROOM_FEEDBACK_BUTTON_GAP * 0.5,
+                    retry.center().y,
+                ),
+            ),
+            None,
+            "the gap between the two actions belongs to neither, even with egui's hit radius"
+        );
+
+        let mut recovered = playing_fixture();
+        recovered.audio_recovering = true;
+        let ctx = feedback_context();
+        let probe = feedback_frame(
+            &ctx,
+            &recovered,
+            room,
+            aspect,
+            top_limit,
+            egui::RawInput::default(),
+        )
+        .probe
+        .expect("recovery notice");
+        assert!(probe.retry.is_none() && probe.choose.is_none());
+        let ctx = feedback_context();
+        assert_eq!(
+            click_feedback(&ctx, &recovered, room, aspect, top_limit, retry.center()),
+            None,
+            "after error -> recovery the old retry target is gone"
+        );
+    }
+
+    #[test]
+    fn room_caption_loop_marker_shows_pass_and_pause_in_seconds() {
+        let mut loop_state = SentenceLoopView::default();
+        assert_eq!(room_caption_loop_text(&loop_state), None);
+
+        loop_state.active = true;
+        loop_state.cue_index = Some(0);
+        loop_state.pass = 2;
+        loop_state.repeats = 3;
+        loop_state.waiting = false;
+        loop_state.waiting_ms = 2_340;
+        assert_eq!(
+            room_caption_loop_text(&loop_state).as_deref(),
+            Some("一句之间 · 第 2 / 3 遍")
+        );
+
+        loop_state.waiting = true;
+        assert_eq!(
+            room_caption_loop_text(&loop_state).as_deref(),
+            Some("第 2 / 3 遍 · 停顿 2.3 秒")
+        );
+
+        loop_state.active = false;
+        assert_eq!(room_caption_loop_text(&loop_state), None);
+        loop_state.active = true;
+        loop_state.waiting = false;
+        loop_state.waiting_ms = 0;
+        loop_state.pass = 1;
+        loop_state.repeats = 1;
+        assert_eq!(
+            room_caption_loop_text(&loop_state).as_deref(),
+            Some("一句之间 · 第 1 / 1 遍")
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct CaptionProbe {
+        bounds: Rect,
+        text_height: f32,
+        loop_text: Option<String>,
+        loop_height: f32,
+        pill: Option<Rect>,
+        visible_lines: Vec<String>,
+    }
+
+    fn caption_probe(block: &RoomCaptionBlock) -> CaptionProbe {
+        CaptionProbe {
+            bounds: block.box_rect,
+            text_height: block.text.height,
+            loop_text: block
+                .loop_galley
+                .as_ref()
+                .map(|galley| galley.text().to_owned()),
+            loop_height: block
+                .loop_galley
+                .as_ref()
+                .map_or(0.0, |galley| galley.size().y),
+            pill: block.loop_pill,
+            visible_lines: block
+                .text
+                .galleys
+                .iter()
+                .map(|galley| galley.text().to_owned())
+                .collect(),
+        }
+    }
+
+    struct CaptionFrame {
+        probe: Option<CaptionProbe>,
+        clicked: bool,
+        texts: Vec<String>,
+    }
+
+    fn caption_frame(
+        ctx: &egui::Context,
+        room: Rect,
+        art: Rect,
+        caption: &Caption,
+        loop_state: &SentenceLoopView,
+        bottom: f32,
+        mut input: egui::RawInput,
+    ) -> CaptionFrame {
+        input.screen_rect = Some(room);
+        let mut probe = None;
+        let mut clicked = false;
+        let output = ctx.run_ui(input, |ui| {
+            if let Some(block) = room_caption_block(ui.painter(), art, caption, loop_state, bottom)
+            {
+                probe = Some(caption_probe(&block));
+                clicked = draw_room_caption(ui, art, &block, loop_state.active).clicked();
+            }
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        CaptionFrame {
+            probe,
+            clicked,
+            texts,
+        }
+    }
+
+    fn click_caption(
+        ctx: &egui::Context,
+        room: Rect,
+        art: Rect,
+        caption: &Caption,
+        loop_state: &SentenceLoopView,
+        bottom: f32,
+        pos: Pos2,
+    ) -> bool {
+        assert!(
+            !caption_frame(
+                ctx,
+                room,
+                art,
+                caption,
+                loop_state,
+                bottom,
+                egui::RawInput::default()
+            )
+            .clicked
+        );
+        assert!(
+            !caption_frame(
+                ctx,
+                room,
+                art,
+                caption,
+                loop_state,
+                bottom,
+                feedback_input(vec![egui::Event::PointerMoved(pos)])
+            )
+            .clicked
+        );
+        assert!(
+            !caption_frame(
+                ctx,
+                room,
+                art,
+                caption,
+                loop_state,
+                bottom,
+                feedback_input(vec![pointer_button(pos, true)])
+            )
+            .clicked,
+            "the press frame must not count as a click"
+        );
+        caption_frame(
+            ctx,
+            room,
+            art,
+            caption,
+            loop_state,
+            bottom,
+            feedback_input(vec![pointer_button(pos, false)]),
+        )
+        .clicked
+    }
+
+    #[test]
+    fn caption_hitbox_and_loop_marker_stay_inside_the_sleeve_in_supported_rooms() {
+        let ctx = feedback_context();
+        let caption = caption_fixture();
+        let states = [
+            SentenceLoopView::default(),
+            SentenceLoopView {
+                active: true,
+                cue_index: Some(0),
+                pass: 1,
+                repeats: 3,
+                waiting: false,
+                waiting_ms: 0,
+            },
+            waiting_loop(),
+        ];
+        for (width, height) in ROOM_SIZES {
+            let room = screen(width, height);
+            let top_limit = room.top() + ROOM_ART_TOP;
+            for aspect in ROOM_ASPECTS {
+                let stage = room_stage(room, 0.0, aspect);
+                let art = stage.art;
+                for recovering in [false, true] {
+                    let mut playback = playing_fixture();
+                    playback.audio_recovering = recovering;
+                    let feedback = feedback_frame(
+                        &ctx,
+                        &playback,
+                        room,
+                        aspect,
+                        top_limit,
+                        egui::RawInput::default(),
+                    )
+                    .probe;
+                    assert_eq!(feedback.is_some(), recovering);
+                    let bottom = feedback.as_ref().map_or(art.bottom() - 18.0, |feedback| {
+                        (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0)
+                    });
+                    for state in &states {
+                        let label =
+                            format!("{width}x{height} aspect={aspect} recovery={recovering}");
+                        let frame = caption_frame(
+                            &ctx,
+                            room,
+                            art,
+                            &caption,
+                            state,
+                            bottom,
+                            egui::RawInput::default(),
+                        );
+                        let probe = frame.probe.expect("caption stays visible");
+                        assert!(
+                            art.expand(0.01).contains_rect(probe.bounds),
+                            "{label}: caption leaves the sleeve: {:?} in {:?}",
+                            probe.bounds,
+                            art
+                        );
+                        assert!(
+                            probe.bounds.top() >= art.top() + 10.0 - 0.01,
+                            "{label}: caption reaches the sleeve top"
+                        );
+                        assert!(
+                            probe.bounds.bottom() <= art.bottom() - 18.0 + 0.01,
+                            "{label}: caption reaches the sleeve bottom"
+                        );
+                        assert!(
+                            probe.bounds.right() <= stage.info_left - 1.0,
+                            "{label}: caption overlaps the title column"
+                        );
+                        assert!(
+                            probe.bounds.bottom() <= room.bottom() - 130.0,
+                            "{label}: caption overlaps the timeline"
+                        );
+                        assert!(
+                            probe.visible_lines == caption.lines,
+                            "{label}: the short test caption should remain fully visible"
+                        );
+                        if let Some(feedback) = &feedback {
+                            assert!(
+                                probe.bounds.bottom()
+                                    <= feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP + 0.01,
+                                "{label}: caption overlaps the recovery notice"
+                            );
+                            assert!(!probe.bounds.intersects(feedback.panel));
+                        }
+                        let expected = room_caption_loop_text(state);
+                        assert_eq!(probe.loop_text.as_deref(), expected.as_deref(), "{label}");
+                        match &probe.pill {
+                            Some(pill) => {
+                                let expected = expected.expect("a marker has a pill");
+                                assert!(probe.bounds.expand(0.01).contains_rect(*pill), "{label}");
+                                assert!(art.expand(0.01).contains_rect(*pill), "{label}");
+                                assert!(
+                                    pill.top()
+                                        >= probe.bounds.top() + 14.0 + probe.text_height - 0.01,
+                                    "{label}: marker covers caption text"
+                                );
+                                assert!(
+                                    pill.bottom() <= probe.bounds.bottom() - 10.0,
+                                    "{label}: marker leaves the caption box"
+                                );
+                                assert!(
+                                    frame.texts.iter().any(|text| text == &expected),
+                                    "{label}: marker was not painted"
+                                );
+                            }
+                            None => assert!(expected.is_none(), "{label}"),
+                        }
+                        if !state.active {
+                            assert_eq!(probe.loop_height, 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caption_click_stays_available_while_loop_marker_follows_view_state() {
+        let ctx = feedback_context();
+        let room = screen(1180.0, 760.0);
+        let art = room_stage(room, 0.0, 1.0).art;
+        let caption = caption_fixture();
+        let bottom = art.bottom() - 18.0;
+        let mut loop_state = SentenceLoopView::default();
+
+        let inactive = caption_frame(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            egui::RawInput::default(),
+        );
+        let bounds = inactive.probe.expect("inactive caption").bounds;
+        assert!(inactive
+            .texts
+            .iter()
+            .all(|text| text != "一句之间 · 第 1 / 3 遍"));
+        assert!(click_caption(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            bounds.center()
+        ));
+
+        loop_state.active = true;
+        loop_state.cue_index = Some(0);
+        loop_state.pass = 1;
+        loop_state.repeats = 3;
+        let ctx = feedback_context();
+        let active = caption_frame(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            egui::RawInput::default(),
+        );
+        assert_eq!(
+            active.probe.as_ref().unwrap().loop_text.as_deref(),
+            Some("一句之间 · 第 1 / 3 遍")
+        );
+        assert!(active
+            .texts
+            .iter()
+            .any(|text| text == "一句之间 · 第 1 / 3 遍"));
+        assert!(click_caption(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            bounds.center()
+        ));
+
+        loop_state.waiting = true;
+        loop_state.waiting_ms = 1_500;
+        let ctx = feedback_context();
+        let waiting = caption_frame(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            egui::RawInput::default(),
+        );
+        assert_eq!(
+            waiting.probe.as_ref().unwrap().loop_text.as_deref(),
+            Some("第 1 / 3 遍 · 停顿 1.5 秒")
+        );
+        assert!(waiting
+            .texts
+            .iter()
+            .any(|text| text == "第 1 / 3 遍 · 停顿 1.5 秒"));
+
+        let ctx = feedback_context();
+        assert!(
+            !click_caption(
+                &ctx,
+                room,
+                art,
+                &caption,
+                &loop_state,
+                bottom,
+                Pos2::new(art.left() + 2.0, art.top() + 2.0)
+            ),
+            "a click outside the caption box is not a caption toggle"
+        );
+        let ctx = feedback_context();
+        assert!(
+            !click_caption(
+                &ctx,
+                room,
+                art,
+                &caption,
+                &loop_state,
+                bottom,
+                Pos2::new(art.right() + 30.0, bounds.center().y)
+            ),
+            "the title column is outside the caption hit area"
+        );
+
+        loop_state.active = false;
+        loop_state.waiting = false;
+        let ctx = feedback_context();
+        let cleared = caption_frame(
+            &ctx,
+            room,
+            art,
+            &caption,
+            &loop_state,
+            bottom,
+            egui::RawInput::default(),
+        );
+        assert!(cleared.probe.as_ref().unwrap().loop_text.is_none());
+        assert!(cleared
+            .texts
+            .iter()
+            .all(|text| !text.contains("一句之间") && !text.contains("停顿")));
+    }
+
+    fn enter_input(modifiers: egui::Modifiers) -> egui::RawInput {
+        feedback_input(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }])
+    }
+
+    fn plain_enter_retries(playback: &PlaybackView, modifiers: egui::Modifiers) -> bool {
+        let ctx = feedback_context();
+        let mut retry = false;
+        let mut input = enter_input(modifiers);
+        input.screen_rect = Some(screen(1180.0, 760.0));
+        let output = ctx.run_ui(input, |ui| {
+            let context = ui.ctx().clone();
+            let commands = if keymap::key_input_available(&context, false) {
+                context.input_mut(|input| keymap::take_commands(input, InputMode::Listening))
+            } else {
+                Vec::new()
+            };
+            retry = playback.phase == "error"
+                && commands.contains(&UiCommand::Shortcut(Shortcut::RetryPlayback));
+        });
+        output.drop_without_applying_deltas();
+        retry
+    }
+
+    #[test]
+    fn enter_retries_only_an_error_and_respects_focused_buttons() {
+        let error = error_fixture("声音没能开始，插好耳机后再试一次。");
+        assert!(plain_enter_retries(&error, egui::Modifiers::NONE));
+        assert!(
+            plain_enter_retries(
+                &error,
+                egui::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            "the old shortcut accepts Shift+Enter too"
+        );
+        assert!(!plain_enter_retries(
+            &error,
+            egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!plain_enter_retries(
+            &error,
+            egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!plain_enter_retries(
+            &playing_fixture(),
+            egui::Modifiers::NONE
+        ));
+
+        let ctx = feedback_context();
+        let room = screen(1180.0, 760.0);
+        let button_rect = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(110.0, 34.0));
+        let mut first = egui::RawInput::default();
+        first.screen_rect = Some(room);
+        let output = ctx.run_ui(first, |ui| {
+            let response = widgets::button(
+                ui,
+                button_rect,
+                "enter-focus-probe",
+                "聚焦按钮",
+                ButtonKind::Primary,
+                true,
+            );
+            response.request_focus();
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "the probe must establish keyboard focus"
+        );
+
+        let mut global_retry = false;
+        let mut button_activated = false;
+        let mut input = enter_input(egui::Modifiers::NONE);
+        input.screen_rect = Some(room);
+        let output = ctx.run_ui(input, |ui| {
+            let response = widgets::button(
+                ui,
+                button_rect,
+                "enter-focus-probe",
+                "聚焦按钮",
+                ButtonKind::Primary,
+                true,
+            );
+            let context = ui.ctx().clone();
+            let commands = if keymap::key_input_available(&context, false) {
+                context.input_mut(|input| keymap::take_commands(input, InputMode::Listening))
+            } else {
+                Vec::new()
+            };
+            global_retry = commands.contains(&UiCommand::Shortcut(Shortcut::RetryPlayback));
+            button_activated = response.clicked();
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            !global_retry,
+            "a focused click target owns Enter, so the room must not retry a second time"
+        );
+        assert!(
+            button_activated,
+            "egui turns Enter into the focused button's own activation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exit_gate_tests {
+    use super::*;
+
+    const USER_TRIGGERS: [ExitTrigger; 4] = [
+        ExitTrigger::TrayQuit,
+        ExitTrigger::CloseDialogExit,
+        ExitTrigger::CaptureExit,
+        ExitTrigger::RootWindowClose,
+    ];
+
+    #[test]
+    fn every_user_exit_is_blocked_while_installing_but_the_handoff_is_allowed() {
+        for trigger in USER_TRIGGERS {
+            assert!(
+                !exit_permitted(trigger, true, false, false),
+                "{trigger:?} must not discard the installer handoff"
+            );
+            assert!(
+                exit_permitted(trigger, false, false, false),
+                "{trigger:?} must still work outside Installing"
+            );
+        }
+        assert!(exit_permitted(
+            ExitTrigger::InstallerHandoff,
+            true,
+            false,
+            false
+        ));
+        for trigger in USER_TRIGGERS
+            .into_iter()
+            .chain([ExitTrigger::InstallerHandoff])
+        {
+            assert!(!exit_permitted(trigger, false, true, false));
+            assert!(!exit_permitted(trigger, false, false, true));
+            assert!(!exit_permitted(trigger, true, true, true));
+        }
+    }
+
+    #[test]
+    fn installing_handoff_save_failure_does_not_announce_a_blocking_dialog() {
+        let trigger = ExitTrigger::InstallerHandoff;
+        assert!(exit_permitted(trigger, true, false, false));
+        let mut announced: Vec<String> = Vec::new();
+        let outcome = handle_exit_save(Err("disk full".to_owned()), trigger, &mut |error| {
+            announced.push(error.to_owned())
+        });
+        assert_eq!(outcome, ExitSaveOutcome::LoggedForHandoff);
+        assert!(
+            announced.is_empty(),
+            "no modal may hold the process while NSIS waits for it"
+        );
+    }
+
+    #[test]
+    fn ordinary_exit_still_reports_a_save_failure_once() {
+        for trigger in USER_TRIGGERS {
+            let mut announced: Vec<String> = Vec::new();
+            let outcome = handle_exit_save(Err("disk full".to_owned()), trigger, &mut |error| {
+                announced.push(error.to_owned())
+            });
+            assert_eq!(outcome, ExitSaveOutcome::ReportedToUser);
+            assert_eq!(announced, ["disk full"]);
+        }
+        let mut announced: Vec<String> = Vec::new();
+        assert_eq!(
+            handle_exit_save(Ok(()), ExitTrigger::TrayQuit, &mut |error| {
+                announced.push(error.to_owned())
+            }),
+            ExitSaveOutcome::Saved
+        );
+        assert!(announced.is_empty());
+    }
+}

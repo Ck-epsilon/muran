@@ -1,0 +1,274 @@
+name: Native Release
+
+# This workflow owns ONLY the native-v* channel. The old Tauri workflow and the
+# v1.4.0 release remain untouched; native-v tags do not match v*.*.*.
+on:
+  push:
+    tags:
+      - "native-v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows-native-release:
+    name: Build, sign and publish the native Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tagged release commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js for the isolated signer CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: scripts/native-release/signer/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache native Rust build dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./native -> target"
+
+      - name: Install the pinned signer CLI outside the legacy repository tooling
+        run: |
+          npm ci --prefix scripts/native-release/signer --ignore-scripts --no-fund --no-audit
+          if ($LASTEXITCODE -ne 0) { throw "Installing the dedicated signer CLI failed" }
+          $cliPackage = Get-Content -Raw -LiteralPath scripts/native-release/signer/node_modules/@tauri-apps/cli/package.json | ConvertFrom-Json
+          if ($cliPackage.version -cne '2.13.1') {
+            throw "The dedicated signer CLI is $($cliPackage.version), expected 2.13.1"
+          }
+          node scripts/native-release/signer/node_modules/@tauri-apps/cli/tauri.js signer sign --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "The dedicated signer CLI cannot load its sign command" }
+
+      - name: Check the stable tag, native snapshot, lockfile and packaging versions
+        run: |
+          $meta = & "$env:GITHUB_WORKSPACE/scripts/native-release/Get-NativeReleaseMetadata.ps1" -Tag $env:GITHUB_REF_NAME
+          if (-not $?) { throw "Native release metadata validation failed" }
+          "NATIVE_VERSION=$($meta.Version)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "INSTALLER_NAME=$($meta.InstallerName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Native release $($meta.Tag): muran-native $($meta.Version), signer key id $($meta.KeyId)"
+
+      - name: Build the standalone locked signature verifier
+        run: |
+          cargo build --locked --release --manifest-path scripts/native-release/verify-signature/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "The release signature verifier did not build" }
+
+      - name: Prove the protected key signs this version for the native trust root
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP "muran-native-signing-probe-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).txt"
+          $probeSignature = "$probe.sig"
+          try {
+            [IO.File]::WriteAllText($probe, "Muran native updater signing preflight. Not a release artifact.")
+            node scripts/native-release/signer/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version $env:NATIVE_VERSION $probe
+            if ($LASTEXITCODE -ne 0) { throw "The protected signing key and password could not sign the probe" }
+            if (-not (Test-Path -LiteralPath $probeSignature -PathType Leaf)) {
+              throw "Signing the probe did not produce a .sig file"
+            }
+            & scripts/native-release/verify-signature/target/release/muran-native-release-verifier.exe `
+              --public-key scripts/native-release/native-updater-public-key.txt `
+              --signature $probeSignature --installer $probe --version $env:NATIVE_VERSION
+            if ($LASTEXITCODE -ne 0) {
+              throw "The probe signature does not authenticate this version under the native updater public key"
+            }
+          } finally {
+            Remove-Item -LiteralPath $probe, $probeSignature -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Check formatting, then run both locked test configurations serially
+        working-directory: native
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { throw "Native Rust formatting check failed" }
+          cargo test --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "Default native tests failed" }
+          cargo test --locked --features native-updater -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "Native updater-feature tests failed" }
+
+      - name: Build the native executable with the updater enabled
+        working-directory: native
+        run: |
+          cargo build --release --locked --features native-updater --bin muran-native
+          if ($LASTEXITCODE -ne 0) { throw "Native release build failed" }
+          if (-not (Test-Path -LiteralPath target/release/muran-native.exe -PathType Leaf)) {
+            throw "The native release executable was not created"
+          }
+
+      - name: Compile the native NSIS installer into an isolated staging directory
+        run: |
+          $runRoot = Join-Path $env:RUNNER_TEMP "muran-native-release-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          if (Test-Path -LiteralPath $runRoot) { throw "The release staging directory already exists: $runRoot" }
+          # Keep the build payload out of the release-assets directory: the
+          # bundle validator requires exactly the five published files.
+          $inputDirectory = Join-Path $runRoot 'input'
+          $stage = Join-Path $runRoot 'bundle'
+          New-Item -ItemType Directory -Path $inputDirectory, $stage | Out-Null
+          $payload = Join-Path $inputDirectory 'muran.exe'
+          Copy-Item -LiteralPath native/target/release/muran-native.exe -Destination $payload
+          if ((Get-Item -LiteralPath $payload).Length -le 0) { throw "The native payload is empty" }
+
+          function Find-Makensis {
+            $command = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($command) { return $command.Source }
+            $candidates = @()
+            if (${env:ProgramFiles(x86)}) { $candidates += Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
+            if ($env:ProgramFiles) { $candidates += Join-Path $env:ProgramFiles 'NSIS\makensis.exe' }
+            foreach ($candidate in $candidates) {
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
+            return $null
+          }
+
+          $makensis = Find-Makensis
+          if (-not $makensis) {
+            $choco = Get-Command choco.exe -ErrorAction SilentlyContinue
+            if (-not $choco) { throw "Neither makensis.exe nor Chocolatey is available to provision NSIS" }
+            Write-Output "makensis.exe was not found; provisioning NSIS with Chocolatey"
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Provisioning NSIS failed" }
+            $makensis = Find-Makensis
+          }
+          if (-not $makensis) { throw "makensis.exe was not found after provisioning" }
+          Write-Output "Using NSIS at $makensis"
+          & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) { throw "makensis.exe /VERSION failed" }
+
+          $installer = Join-Path $stage $env:INSTALLER_NAME
+          & $makensis /V2 /INPUTCHARSET UTF8 "/DAPP_VERSION=$env:NATIVE_VERSION" "/DPAYLOAD_FILE=$payload" "/DOUT_FILE=$installer" native/packaging/windows/installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "The native NSIS installer build failed" }
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf) -or (Get-Item -LiteralPath $installer).Length -le 0) {
+            throw "The NSIS installer was not created"
+          }
+          "NATIVE_STAGE=$stage" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Compiled $($env:INSTALLER_NAME) into $stage"
+
+      - name: Sign the installer with the protected updater key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $installer = Join-Path $env:NATIVE_STAGE $env:INSTALLER_NAME
+          node scripts/native-release/signer/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version $env:NATIVE_VERSION $installer
+          if ($LASTEXITCODE -ne 0) { throw "Signing the native installer failed" }
+          if (-not (Test-Path -LiteralPath "$installer.sig" -PathType Leaf)) {
+            throw "Signing the installer did not produce a .sig file"
+          }
+
+      - name: Build and verify the signed five-asset release bundle locally
+        run: |
+          $stage = $env:NATIVE_STAGE
+          & scripts/native-release/New-NativeReleaseBundle.ps1 -Version $env:NATIVE_VERSION -Repository $env:GITHUB_REPOSITORY -BundleDirectory $stage
+          if (-not $?) { throw "Building the release bundle failed" }
+          $installer = Join-Path $stage $env:INSTALLER_NAME
+          & scripts/native-release/verify-signature/target/release/muran-native-release-verifier.exe `
+            --public-key scripts/native-release/native-updater-public-key.txt `
+            --signature "$installer.sig" --installer $installer --version $env:NATIVE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "The installer signature failed cryptographic and signed-version verification" }
+          & scripts/native-release/Test-NativeReleaseBundle.ps1 -Version $env:NATIVE_VERSION -Repository $env:GITHUB_REPOSITORY -BundleDirectory $stage
+          if (-not $?) { throw "The staged release bundle failed validation" }
+
+      - name: Create a draft release without creating a tag or marking it latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $stage = $env:NATIVE_STAGE
+          $files = @(
+            (Join-Path $stage $env:INSTALLER_NAME),
+            (Join-Path $stage "$env:INSTALLER_NAME.sig"),
+            (Join-Path $stage "$env:INSTALLER_NAME.sha256"),
+            (Join-Path $stage 'latest-native.json'),
+            (Join-Path $stage 'latest.json')
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Staged asset is missing: $file" }
+          }
+          $title = "幕间原生版 $env:NATIVE_VERSION"
+          $notes = "幕间原生版 $env:NATIVE_VERSION 的签名 Windows x64 安装包。现有 Tauri 更新清单独立保留；本发布启用的是原生版自己的安全更新通道。"
+          & gh release create $env:GITHUB_REF_NAME @files --draft --verify-tag --title $title --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw "Creating the native draft release failed; nothing was published or overwritten" }
+
+      - name: Download the actual draft assets and verify them again before publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $draftText = & gh release view $tag --json tagName,isDraft,isPrerelease,assets | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the draft release" }
+          $draft = $draftText | ConvertFrom-Json
+          if ($draft.tagName -cne $tag) { throw "The draft tag does not match the pushed tag" }
+          if ($draft.isDraft -ne $true) { throw "Refusing to continue: the release is not a draft" }
+          if ($draft.isPrerelease -ne $false) { throw "Refusing to continue: the native release is marked prerelease" }
+          $expectedNames = @(
+            $env:INSTALLER_NAME,
+            "$env:INSTALLER_NAME.sig",
+            "$env:INSTALLER_NAME.sha256",
+            'latest-native.json',
+            'latest.json'
+          )
+          $assetNames = @($draft.assets | ForEach-Object { $_.name })
+          if ($assetNames.Count -ne $expectedNames.Count) { throw "The draft has $($assetNames.Count) assets, expected 5" }
+          foreach ($name in $expectedNames) {
+            if ($assetNames -cnotcontains $name) { throw "The draft is missing the exact asset $name" }
+            $asset = @($draft.assets | Where-Object { $_.name -ceq $name })[0]
+            if ($asset.size -le 0) { throw "The draft asset $name is empty" }
+          }
+
+          $download = Join-Path $env:RUNNER_TEMP "muran-native-release-uploaded-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          if (Test-Path -LiteralPath $download) { throw "The upload verification directory already exists: $download" }
+          New-Item -ItemType Directory -Path $download | Out-Null
+          & gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $download
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the draft assets for independent verification" }
+          "VERIFY_DOWNLOAD_DIR=$download" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Downloaded the five actual draft assets into $download"
+
+          & scripts/native-release/Test-NativeReleaseBundle.ps1 -Version $env:NATIVE_VERSION -Repository $env:GITHUB_REPOSITORY -BundleDirectory $download
+          if (-not $?) { throw "The uploaded release assets failed validation" }
+          $downloadedInstaller = Join-Path $download $env:INSTALLER_NAME
+          & scripts/native-release/verify-signature/target/release/muran-native-release-verifier.exe `
+            --public-key scripts/native-release/native-updater-public-key.txt `
+            --signature "$downloadedInstaller.sig" --installer $downloadedInstaller --version $env:NATIVE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "The uploaded installer signature failed cryptographic and signed-version verification" }
+          Write-Output "All five uploaded draft assets, checksums, both feeds and the installer signature verified"
+
+      - name: Publish the verified draft as latest and check release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          & gh release edit $env:GITHUB_REF_NAME --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the verified native draft failed" }
+          $publishedText = & gh release view $env:GITHUB_REF_NAME --json tagName,isDraft,isPrerelease | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the published release state" }
+          $published = $publishedText | ConvertFrom-Json
+          if ($published.tagName -cne $env:GITHUB_REF_NAME -or $published.isDraft -ne $false -or $published.isPrerelease -ne $false) {
+            throw "The release did not reach published stable state"
+          }
+          # gh release view does not expose an isLatest JSON field. The
+          # repository's latest-release endpoint is the authoritative check.
+          $latestTag = & gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the repository's latest release" }
+          if ($latestTag -cne $env:GITHUB_REF_NAME) { throw "The repository latest release is not the verified native tag" }
+          Write-Output "Published $env:GITHUB_REF_NAME as the latest release, with the independent native manifest and preserved Tauri manifest attached"
