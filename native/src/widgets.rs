@@ -860,6 +860,76 @@ pub fn slider(
     (response, next)
 }
 
+/// The room timeline's pointer/keyboard facts for one frame. The slider itself
+/// cannot seek: it reports a held pointer separately from the single release
+/// frame (and from one keyboard step), so scrubbing can stay local until the
+/// caller has decided to commit.
+pub struct ScrubSliderOutput {
+    // The room consumes only `input`; focus and id remain available for widget
+    // tests and for callers which need to inspect the underlying response.
+    #[allow(dead_code)]
+    pub response: Response,
+    pub input: crate::scrub::ScrubInput,
+}
+
+pub fn scrub_slider(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    value: f32,
+    min: f32,
+    max: f32,
+    enabled: bool,
+    color: Color32,
+) -> ScrubSliderOutput {
+    let (response, changed) = slider(ui, rect, id, value, min, max, enabled, color);
+    let pointer_down = response.is_pointer_button_down_on();
+    let ended = response.clicked() || response.drag_stopped();
+    let pointer_fraction = if pointer_down || ended {
+        response.interact_pointer_pos().map(|pos| {
+            if rect.width() > 0.0 {
+                ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    } else {
+        None
+    };
+    let pointer_commit = ended.then_some(pointer_fraction).flatten();
+
+    // Remember whether the previous frame still held this slider. A release
+    // frame has `is_pointer_button_down_on() == false`, while a press-and-
+    // release batched into one frame has neither a held frame nor a click
+    // threshold to infer a fresh gesture from. The frame either became held or
+    // ended this frame is the beginning of a new gesture in both cases.
+    let was_down_key = response.id.with("scrub-pointer-was-down");
+    let was_down = ui
+        .memory(|memory| memory.data.get_temp::<bool>(was_down_key))
+        .unwrap_or(false);
+    let pressed = !was_down && (pointer_down || ended);
+    ui.memory_mut(|memory| {
+        memory.data.insert_temp(was_down_key, pointer_down);
+    });
+
+    let span = max - min;
+    let keyboard_commit = if !pointer_down && pointer_commit.is_none() && span > 0.0 {
+        changed.map(|candidate| ((candidate - min) / span).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    ScrubSliderOutput {
+        response,
+        input: crate::scrub::ScrubInput {
+            pressed,
+            pointer_down,
+            pointer_fraction,
+            pointer_commit,
+            keyboard_commit,
+        },
+    }
+}
+
 pub fn toggle(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug, on: bool) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let track = Rect::from_center_size(rect.center(), Vec2::new(38.0, 22.0));

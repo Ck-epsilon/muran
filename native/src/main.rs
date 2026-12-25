@@ -12,12 +12,14 @@ mod instance;
 mod keymap;
 mod motion;
 mod music_shape;
+mod ole_drop;
 mod pages;
 mod postcard;
 mod relief;
 mod ripple;
 mod ripple_audio;
 mod ripple_ui;
+mod scrub;
 #[cfg(debug_assertions)]
 mod selftest;
 mod shortcuts_help;
@@ -33,6 +35,9 @@ pub(crate) use backend::{
     audio, classical, download, events, library, model, moments, organize, prefs, runtime,
     subtitles,
 };
+
+const DEFAULT_VIEWPORT: [f32; 2] = [1180.0, 760.0];
+const MIN_VIEWPORT: [f32; 2] = [720.0, 500.0];
 
 fn main() -> eframe::Result {
     #[cfg(debug_assertions)]
@@ -77,16 +82,19 @@ fn main() -> eframe::Result {
     if let Some(directory) = std::env::var_os("MURAN_NATIVE_RIPPLE_AUDIO_PROBE") {
         std::process::exit(ripple_audio::audio_probe(std::path::Path::new(&directory)));
     }
-    let _instance = match instance::acquire(&backend::app_data_directory()) {
+    let instance_guard = match instance::acquire(&backend::app_data_directory()) {
         Ok(guard) => guard,
         Err(message) => {
-            instance::notify(&message);
+            if !instance::request_activation() {
+                instance::notify(&message);
+            }
             return Ok(());
         }
     };
+    let activation = instance_guard.activation_watch();
     let viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([860.0, 620.0])
+        .with_inner_size(DEFAULT_VIEWPORT)
+        .with_min_inner_size(MIN_VIEWPORT)
         .with_decorations(false)
         .with_transparent(true)
         .with_title("幕间 · 原生聆听室")
@@ -99,7 +107,9 @@ fn main() -> eframe::Result {
         if let Ok(size) = std::env::var("MURAN_NATIVE_TEST_VIEWPORT") {
             if let Some((width, height)) = size.split_once('x') {
                 if let (Ok(width), Ok(height)) = (width.parse::<f32>(), height.parse::<f32>()) {
-                    if (860.0..=1180.0).contains(&width) && (620.0..=760.0).contains(&height) {
+                    if (MIN_VIEWPORT[0]..=DEFAULT_VIEWPORT[0]).contains(&width)
+                        && (MIN_VIEWPORT[1]..=DEFAULT_VIEWPORT[1]).contains(&height)
+                    {
                         viewport = viewport.with_inner_size([width, height]);
                     }
                 }
@@ -115,6 +125,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "幕间",
         options,
-        Box::new(|cc| Ok(Box::new(app::MuranApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::MuranApp::new(cc, activation)))),
     )
 }

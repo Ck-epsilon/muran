@@ -51,6 +51,8 @@ const UNNAMED_WORK: &str = "未命名作品";
 const TRANSFER_LOCAL_FILE_NOTICE: &str = "收件台只认 asmr.one 的作品地址，不收本地文件。";
 const TRANSFER_NOT_INBOX_NOTICE: &str = "请先打开收件台，再把作品地址拖进来。";
 const TRANSFER_BUSY_NOTICE: &str = "正在查看上一部作品，请稍候再拖。";
+const TRANSFER_EMPTY_TEXT_NOTICE: &str =
+    "没有读到链接。请拖作品页的地址，或点右上角收件，把地址粘贴进去。";
 const TRANSFER_INVALID_SHORTCUT_NOTICE: &str =
     "这个快捷方式里没有读到网页地址；请直接拖作品页的地址。";
 const TRANSFER_WRONG_WORK_NOTICE: &str =
@@ -787,6 +789,69 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn minimum_viewport_keeps_scores_hero_text_beside_the_browse_column() {
+        for (width, bottom) in [
+            (720.0_f32, 500.0_f32),
+            (720.0, 760.0),
+            (860.0, 500.0),
+            (860.0, 620.0),
+            (1040.0, 760.0),
+            (1180.0, 760.0),
+        ] {
+            let layout = scores_layout(width, bottom);
+            assert!(layout.info_w >= 210.0, "{width}x{bottom}: {:?}", layout);
+            assert!(
+                layout.info_x + layout.info_w <= layout.list_x - 15.0,
+                "{width}x{bottom}: title copy must stop before the catalogue column: {:?}",
+                layout
+            );
+            assert!(layout.info_x > 48.0 + layout.cover_side);
+            assert!(layout.list_x + layout.list_w <= width - 47.0);
+            assert!(layout.cover_side >= 118.0);
+        }
+        assert_eq!(scores_layout(720.0, 500.0).top, 180.0);
+        assert_eq!(scores_layout(1180.0, 760.0).top, 218.0);
+    }
+
+    #[test]
+    fn minimum_viewport_keeps_library_detail_inside_its_card() {
+        for (width, bottom) in [
+            (720.0_f32, 500.0_f32),
+            (720.0, 760.0),
+            (860.0, 500.0),
+            (860.0, 620.0),
+            (1040.0, 760.0),
+            (1180.0, 760.0),
+        ] {
+            let rect = Rect::from_min_max(Pos2::new(0.0, 64.0), Pos2::new(width, bottom));
+            let layout = library_layout(rect);
+            assert_eq!(layout.dense, width < 860.0 || bottom < 560.0);
+            assert!(layout.top >= layout.root_y + 30.0);
+            let rail_right = 48.0 + layout.rail_w;
+            let detail_left = rail_right + layout.rail_gap;
+            let detail_right = width - 48.0;
+            assert!(detail_left < detail_right);
+            let detail_width = detail_right - detail_left;
+            let (pad, side, gap) = if layout.dense {
+                (14.0, 112.0, 16.0)
+            } else {
+                (22.0, 148.0, 26.0)
+            };
+            let info_w = detail_width - pad * 2.0 - side - gap;
+            assert!(
+                info_w >= 220.0,
+                "{width}x{bottom}: book detail title column only has {info_w}px"
+            );
+            if layout.dense {
+                // The compact detail must leave the first scrolled track row
+                // visible between its metadata strip and the bottom actions.
+                assert!(layout.top + pad + side + 9.0 <= bottom - 22.0 - 46.0 - 24.0);
+            }
+        }
+        assert!(library_layout(Rect::from_min_max(Pos2::ZERO, Pos2::new(720.0, 500.0))).dense);
+    }
+
+    #[test]
     fn browse_groups_count_editions_not_the_recordings_tracks() {
         let mut composers = Vec::new();
         for e in &classical::catalog().editions {
@@ -1500,6 +1565,24 @@ mod tests {
         }
     }
 
+    fn ole_text_event(text: crate::ole_drop::DroppedText) -> crate::ole_drop::DropEvents {
+        crate::ole_drop::DropEvents {
+            drops: vec![crate::ole_drop::OleDrop {
+                files: Vec::new(),
+                text,
+            }],
+            hover: None,
+        }
+    }
+
+    fn seen_plain(text: &str) -> crate::ole_drop::DropEvents {
+        ole_text_event(crate::ole_drop::DroppedText {
+            seen: true,
+            plain: Some(text.to_owned()),
+            ..Default::default()
+        })
+    }
+
     fn transfer_inbox_fixture() -> InboxState {
         let (tx, rx) = mpsc::channel();
         InboxState {
@@ -1826,6 +1909,259 @@ mod tests {
     }
 
     #[test]
+    fn ole_text_reaches_inbox_through_the_shared_parser_and_keeps_one_batch() {
+        let url = "https://asmr.one/work/RJ01717220";
+        let events = seen_plain(url);
+        let mut inbox = transfer_inbox_fixture();
+        inbox.input = "旧地址".into();
+        inbox.inspection = Some(TransferInspection {
+            work_id: "RJ00000000".into(),
+            title: "旧作品".into(),
+            suggested_folder: "旧作品".into(),
+            existing_folder: false,
+            options: Vec::new(),
+        });
+        inbox.chosen = "旧音质".into();
+        inbox.start_error = Some("旧错误".into());
+        inbox.drop_active = true;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &events),
+            None
+        );
+        assert_eq!(inbox.input, url);
+        assert!(inbox.inspect_pending);
+        assert!(!inbox.drop_active);
+        assert!(inbox.inspection.is_none() && inbox.chosen.is_empty());
+        assert!(inbox.start_error.is_none());
+
+        // Two payloads in one UI frame: the first accepted link owns the
+        // pending inspection, and later payloads are silently ignored while
+        // it is in flight (as in the old DOM drag handler).
+        let mut inbox = transfer_inbox_fixture();
+        let second = "RJ22222222";
+        let events = crate::ole_drop::DropEvents {
+            drops: vec![
+                crate::ole_drop::OleDrop {
+                    files: Vec::new(),
+                    text: crate::ole_drop::DroppedText {
+                        seen: true,
+                        uri_list: Some(url.into()),
+                        ..Default::default()
+                    },
+                },
+                crate::ole_drop::OleDrop {
+                    files: Vec::new(),
+                    text: crate::ole_drop::DroppedText {
+                        seen: true,
+                        plain: Some(second.into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &events),
+            None
+        );
+        assert_eq!(inbox.input, url);
+        assert!(inbox.inspect_pending);
+
+        // An invalid candidate before a valid one must not steal the valid
+        // drop. The valid candidate still uses the shared parser's rules.
+        let mut inbox = transfer_inbox_fixture();
+        let events = crate::ole_drop::DropEvents {
+            drops: vec![
+                crate::ole_drop::OleDrop {
+                    files: Vec::new(),
+                    text: crate::ole_drop::DroppedText {
+                        seen: true,
+                        plain: Some("not a work link".into()),
+                        ..Default::default()
+                    },
+                },
+                crate::ole_drop::OleDrop {
+                    files: Vec::new(),
+                    text: crate::ole_drop::DroppedText {
+                        seen: true,
+                        plain: Some(second.into()),
+                        ..Default::default()
+                    },
+                },
+            ],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &events),
+            None
+        );
+        assert_eq!(inbox.input, second);
+        assert!(inbox.inspect_pending);
+    }
+
+    #[test]
+    fn ole_empty_text_wins_over_files_and_only_files_keep_the_file_notices() {
+        let mut inbox = transfer_inbox_fixture();
+        let events = crate::ole_drop::DropEvents {
+            drops: vec![crate::ole_drop::OleDrop {
+                files: vec![PathBuf::from(r"E:\Music\scene.flac")],
+                text: crate::ole_drop::DroppedText {
+                    seen: true,
+                    ..Default::default()
+                },
+            }],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &events),
+            Some(TRANSFER_EMPTY_TEXT_NOTICE)
+        );
+        assert!(!inbox.inspect_pending && inbox.input.is_empty());
+
+        inbox.drop_active = true;
+        let files_only = crate::ole_drop::DropEvents {
+            drops: vec![crate::ole_drop::OleDrop {
+                files: vec![PathBuf::from(r"E:\Music\scene.flac")],
+                text: Default::default(),
+            }],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &files_only),
+            Some(TRANSFER_LOCAL_FILE_NOTICE)
+        );
+        assert!(!inbox.inspect_pending && inbox.input.is_empty() && !inbox.drop_active);
+
+        let invalid = crate::ole_drop::DropEvents {
+            drops: vec![crate::ole_drop::OleDrop {
+                files: vec![PathBuf::from(r"E:\Music\还没有下载的.url")],
+                text: Default::default(),
+            }],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &invalid),
+            Some(TRANSFER_INVALID_SHORTCUT_NOTICE)
+        );
+
+        let shortcut = shortcut_fixture(
+            "ole-accepted",
+            b"[InternetShortcut]\r\nURL=https://asmr.one/work/RJ01717220\r\n",
+        );
+        let events = crate::ole_drop::DropEvents {
+            drops: vec![crate::ole_drop::OleDrop {
+                files: vec![shortcut.clone()],
+                text: Default::default(),
+            }],
+            hover: None,
+        };
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &events),
+            None
+        );
+        std::fs::remove_file(shortcut).unwrap();
+        assert_eq!(inbox.input, "https://asmr.one/work/RJ01717220");
+        assert!(inbox.inspect_pending);
+    }
+
+    #[test]
+    fn ole_text_uses_the_same_validation_screen_folder_and_busy_order() {
+        let mut inbox = transfer_inbox_fixture();
+        let wrong = seen_plain("https://example.test/work/RJ01717220");
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &wrong),
+            Some(TRANSFER_WRONG_WORK_NOTICE)
+        );
+        assert!(!inbox.inspect_pending && inbox.input.is_empty());
+
+        let valid = seen_plain("https://asmr.one/work/RJ01717220");
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Journal, true, true, &valid),
+            Some(TRANSFER_NOT_INBOX_NOTICE)
+        );
+        assert!(!inbox.inspect_pending && inbox.input.is_empty());
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, false, true, &valid),
+            Some("先选一个聆听文件夹，才有地方安放音乐。")
+        );
+        assert_eq!(inbox.input, "https://asmr.one/work/RJ01717220");
+        assert!(!inbox.inspect_pending);
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &valid),
+            None
+        );
+        assert!(inbox.inspect_pending);
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &seen_plain("RJ22222222")),
+            Some(TRANSFER_BUSY_NOTICE)
+        );
+        assert_eq!(inbox.input, "https://asmr.one/work/RJ01717220");
+    }
+
+    #[test]
+    fn ole_hover_accepts_only_text_capable_or_link_shaped_files() {
+        let text_hover = crate::ole_drop::DropEvents {
+            drops: Vec::new(),
+            hover: Some(crate::ole_drop::DropHover {
+                text_seen: true,
+                files: Vec::new(),
+            }),
+        };
+        let mut inbox = transfer_inbox_fixture();
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &text_hover),
+            None
+        );
+        assert!(inbox.drop_active);
+        assert!(!inbox.inspect_pending);
+
+        let mut local_hover = text_hover.clone();
+        local_hover.hover = Some(crate::ole_drop::DropHover {
+            text_seen: false,
+            files: vec![PathBuf::from(r"E:\Music\scene.flac")],
+        });
+        inbox.drop_active = false;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &local_hover),
+            None
+        );
+        assert!(!inbox.drop_active);
+
+        let url = PathBuf::from("https://asmr.one/work/RJ01717220");
+        let link_hover = crate::ole_drop::DropEvents {
+            drops: Vec::new(),
+            hover: Some(crate::ole_drop::DropHover {
+                text_seen: false,
+                files: vec![url],
+            }),
+        };
+        inbox.drop_active = false;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &link_hover),
+            None
+        );
+        assert!(inbox.drop_active);
+        inbox.drop_active = false;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Room, true, true, &link_hover),
+            None
+        );
+        assert!(!inbox.drop_active);
+        inbox.drop_active = false;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, false, &link_hover),
+            None
+        );
+        assert!(!inbox.drop_active);
+        inbox.inspecting = true;
+        assert_eq!(
+            inbox.absorb_ole_events(Screen::Inbox, true, true, &text_hover),
+            None
+        );
+        assert!(!inbox.drop_active);
+    }
+
+    #[test]
     fn empty_and_whitespace_notes_use_bookmark_copy_and_the_same_length_gate() {
         assert!(note_submit_enabled("", true));
         assert!(note_submit_enabled(" \n\t", true));
@@ -2036,38 +2372,11 @@ impl InboxState {
     ) -> Option<&'static str> {
         self.drop_active = false;
         if !raw.dropped_files.is_empty() {
-            let mut saw_shortcut = false;
-            for file in &raw.dropped_files {
-                match classify_dropped_path(file.path()) {
-                    DroppedPath::Link(url) => {
-                        if crate::backend::download::parse_work_reference(&url).is_none() {
-                            return Some(TRANSFER_WRONG_WORK_NOTICE);
-                        }
-                        if screen != Screen::Inbox {
-                            return Some(TRANSFER_NOT_INBOX_NOTICE);
-                        }
-                        if self.inspecting || self.planning {
-                            return Some(TRANSFER_BUSY_NOTICE);
-                        }
-                        self.inspection = None;
-                        self.chosen.clear();
-                        self.start_error = None;
-                        self.input = url;
-                        if !has_listening_folder {
-                            return Some("先选一个聆听文件夹，才有地方安放音乐。");
-                        }
-                        self.inspect_pending = true;
-                        return None;
-                    }
-                    DroppedPath::InvalidShortcut => saw_shortcut = true,
-                    DroppedPath::LocalFile => {}
-                }
-            }
-            return Some(if saw_shortcut {
-                TRANSFER_INVALID_SHORTCUT_NOTICE
-            } else {
-                TRANSFER_LOCAL_FILE_NOTICE
-            });
+            return self.absorb_dropped_paths(
+                raw.dropped_files.iter().map(|file| file.path()),
+                screen,
+                has_listening_folder,
+            );
         }
         let hovered_link = raw.hovered_files.iter().any(|file| {
             file.path
@@ -2080,6 +2389,118 @@ impl InboxState {
             && !self.planning
             && hovered_link;
         None
+    }
+
+    /// Accept one link only through the shared work-reference parser. Both
+    /// file shortcuts and text/HTML drops end here, so the old URL and RJ
+    /// boundaries cannot drift between entry points.
+    fn accept_dropped_link(
+        &mut self,
+        screen: Screen,
+        has_listening_folder: bool,
+        url: String,
+    ) -> Option<&'static str> {
+        if crate::backend::download::parse_work_reference(&url).is_none() {
+            return Some(TRANSFER_WRONG_WORK_NOTICE);
+        }
+        if screen != Screen::Inbox {
+            return Some(TRANSFER_NOT_INBOX_NOTICE);
+        }
+        if self.inspecting || self.planning || self.inspect_pending {
+            return Some(TRANSFER_BUSY_NOTICE);
+        }
+        self.inspection = None;
+        self.chosen.clear();
+        self.start_error = None;
+        self.input = url;
+        if !has_listening_folder {
+            return Some("先选一个聆听文件夹，才有地方安放音乐。");
+        }
+        self.inspect_pending = true;
+        None
+    }
+
+    /// The one path for CF_HDROP/egui file drops and binary CF_HDROP payloads.
+    fn absorb_dropped_paths<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        screen: Screen,
+        has_listening_folder: bool,
+    ) -> Option<&'static str> {
+        let mut saw_shortcut = false;
+        for path in paths {
+            match classify_dropped_path(path) {
+                DroppedPath::Link(url) => {
+                    return self.accept_dropped_link(screen, has_listening_folder, url);
+                }
+                DroppedPath::InvalidShortcut => saw_shortcut = true,
+                DroppedPath::LocalFile => {}
+            }
+        }
+        Some(if saw_shortcut {
+            TRANSFER_INVALID_SHORTCUT_NOTICE
+        } else {
+            TRANSFER_LOCAL_FILE_NOTICE
+        })
+    }
+
+    /// Consume owned payloads from the OLE drop target. `text_seen` is the
+    /// browser-equivalent "this drag can carry a link" test: any recognised
+    /// text format wins over Files, even when the text is empty. Only a drag
+    /// with no text format at all continues down the existing file path.
+    pub(crate) fn absorb_ole_events(
+        &mut self,
+        screen: Screen,
+        has_listening_folder: bool,
+        focused: bool,
+        events: &crate::ole_drop::DropEvents,
+    ) -> Option<&'static str> {
+        let mut notice = None;
+        for drop in &events.drops {
+            if !drop.text.seen && drop.files.is_empty() {
+                continue;
+            }
+            let one = if drop.text.seen {
+                let text = drop.text.joined();
+                if text.trim().is_empty() {
+                    Some(TRANSFER_EMPTY_TEXT_NOTICE)
+                } else {
+                    self.accept_dropped_link(screen, has_listening_folder, text)
+                }
+            } else {
+                self.absorb_dropped_paths(
+                    drop.files.iter().map(std::path::PathBuf::as_path),
+                    screen,
+                    has_listening_folder,
+                )
+            };
+            // The first accepted payload sets inspect_pending. Tauri ignores
+            // any further drops while its inspection is in flight, so do not
+            // overwrite that inspection or surface a busy toast for silently
+            // ignored later payloads from the same batch.
+            if one.is_none() {
+                notice = None;
+                break;
+            }
+            if notice.is_none() {
+                notice = one;
+            }
+        }
+        if !events.drops.is_empty() {
+            self.drop_active = false;
+        } else if let Some(hover) = &events.hover {
+            let hovered_link = hover.text_seen
+                || hover
+                    .files
+                    .iter()
+                    .any(|path| matches!(classify_dropped_path(path), DroppedPath::Link(_)));
+            self.drop_active |= focused
+                && screen == Screen::Inbox
+                && !self.inspecting
+                && !self.planning
+                && hovered_link;
+        }
+        notice
     }
 }
 
@@ -2212,7 +2633,10 @@ impl PostcardPreview {
     }
 }
 
-pub fn poll(app: &mut MuranApp, ctx: &egui::Context) {
+/// Consume background results. This runs from `App::logic`, which eframe also
+/// calls while the root window is hidden; an inspection, deletion or transfer
+/// plan must not wait for the room to become visible again.
+pub fn poll_background(app: &mut MuranApp, ctx: &egui::Context) {
     while let Ok(message) = app.pages.library_rx.try_recv() {
         match message {
             LibraryMessage::Deleted(Ok(outcome)) => {
@@ -2277,13 +2701,25 @@ pub fn poll(app: &mut MuranApp, ctx: &egui::Context) {
             }
         }
     }
+    app.pages.inbox = Some(inbox);
+}
+
+/// Consume this frame's drop input. This stays in `App::ui` because eframe's
+/// hidden-window logic pass has no fresh input (its raw input is the last
+/// visible frame's, which must not be replayed as a new drop).
+pub fn poll_input(app: &mut MuranApp, ctx: &egui::Context) {
+    let Some(mut inbox) = app.pages.inbox.take() else {
+        return;
+    };
+    let ole_events = app.window_drop.poll_events();
+    let screen = app.screen;
+    let has_listening_folder = app.snapshot.root.is_some();
     let drop_notice = ctx.input(|input| {
-        inbox.absorb_window_transfer(
-            app.screen,
-            app.snapshot.root.is_some(),
-            input.focused,
-            &input.raw,
-        )
+        let file_notice =
+            inbox.absorb_window_transfer(screen, has_listening_folder, input.focused, &input.raw);
+        let ole_notice =
+            inbox.absorb_ole_events(screen, has_listening_folder, input.focused, &ole_events);
+        file_notice.or(ole_notice)
     });
     app.pages.inbox = Some(inbox);
     if let Some(text) = drop_notice {
@@ -3652,6 +4088,77 @@ fn postcard_modal(app: &mut MuranApp, ctx: &egui::Context) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScoresLayout {
+    top: f32,
+    list_w: f32,
+    list_x: f32,
+    hero_right: f32,
+    cover_side: f32,
+    info_x: f32,
+    info_w: f32,
+}
+
+fn scores_layout(width: f32, bottom: f32) -> ScoresLayout {
+    let left = 48.0;
+    let right = width - 48.0;
+    let compact = width < 860.0;
+    let top = if compact { 180.0 } else { 218.0 };
+    let list_w = if compact {
+        (width * 0.36).clamp(250.0, 310.0)
+    } else {
+        (width * 0.295).clamp(310.0, 440.0)
+    };
+    let list_x = right - list_w;
+    let hero_gap = if compact { 16.0 } else { 28.0 };
+    let hero_right = list_x - hero_gap;
+    let cover_side = if compact {
+        (width - 602.0).clamp(118.0, 158.0)
+    } else if width < 1050.0 {
+        // Keep enough width beside the sleeve for a readable title at the
+        // supported minimum; the tall-window cap made this column too narrow.
+        (width - 702.0).clamp(158.0, 230.0)
+    } else {
+        (bottom - top - 150.0).clamp(190.0, 280.0)
+    };
+    let info_gap = if compact { 16.0 } else { 28.0 };
+    let info_x = left + cover_side + info_gap;
+    ScoresLayout {
+        top,
+        list_w,
+        list_x,
+        hero_right,
+        cover_side,
+        info_x,
+        info_w: (hero_right - info_x).max(1.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LibraryLayout {
+    dense: bool,
+    top: f32,
+    root_y: f32,
+    rail_w: f32,
+    rail_gap: f32,
+}
+
+fn library_layout(rect: Rect) -> LibraryLayout {
+    let width = rect.width();
+    let dense = width < 860.0 || rect.bottom() < 560.0;
+    LibraryLayout {
+        dense,
+        top: if dense { 210.0 } else { 232.0 },
+        root_y: if dense { 174.0 } else { 194.0 },
+        rail_w: if width < 860.0 {
+            (width * 0.25).clamp(188.0, 230.0)
+        } else {
+            (width * 0.25).clamp(248.0, 304.0)
+        },
+        rail_gap: if width < 860.0 { 16.0 } else { 24.0 },
+    }
+}
+
 impl MuranApp {
     pub(crate) fn scores(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
@@ -3665,6 +4172,16 @@ impl MuranApp {
             theme::display(32.0),
             theme::PAPER,
         );
+        let ScoresLayout {
+            top,
+            list_w,
+            list_x,
+            cover_side,
+            info_x,
+            info_w,
+            ..
+        } = scores_layout(w, bottom);
+        let compact = w < 860.0;
 
         let root = self.runtime.classical_root().ok();
         let catalog = classical::catalog_view(root.as_deref());
@@ -3720,9 +4237,6 @@ impl MuranApp {
         else {
             // No visible edition means no detail. Keep the search and right
             // pane visible so the zero-result state explains itself.
-            let top = 218.0;
-            let list_w = (w * 0.295).clamp(310.0, 440.0);
-            let list_x = right - list_w;
             let searching = !self.pages.scores_search.trim().is_empty();
             painter.text(
                 Pos2::new(list_x, top - 2.0),
@@ -3776,17 +4290,6 @@ impl MuranApp {
             alpha(theme::PAPER, 0.38),
         );
 
-        let top = 218.0;
-        let list_w = (w * 0.295).clamp(310.0, 440.0);
-        let list_x = right - list_w;
-        let hero_right = list_x - 28.0;
-        let cover_side = if w < 1050.0 {
-            // Keep enough width beside the sleeve for a readable title at the
-            // supported minimum; the tall-window cap made this column too narrow.
-            (w - 702.0).clamp(158.0, 230.0)
-        } else {
-            (bottom - top - 150.0).clamp(190.0, 280.0)
-        };
         let cover = Rect::from_min_size(Pos2::new(left, top), Vec2::splat(cover_side));
         theme::shadow(&painter, cover, 12.0, 30.0, 0.70);
         if let Some(tex) = self.art.embedded_thumb(ui.ctx(), &edition.id, 512) {
@@ -3804,8 +4307,6 @@ impl MuranApp {
             StrokeKind::Inside,
         );
 
-        let info_x = cover.right() + 28.0;
-        let info_w = (hero_right - info_x).max(150.0);
         let mut y = top + 1.0;
         widgets::clipped_text(
             &painter,
@@ -3815,8 +4316,10 @@ impl MuranApp {
             theme::COPPER,
             info_w,
         );
-        y += 27.0;
-        let title_size = if info_w < 250.0 {
+        y += if compact { 24.0 } else { 27.0 };
+        let title_size = if info_w < 230.0 {
+            22.0
+        } else if info_w < 250.0 {
             24.0
         } else if info_w < 320.0 {
             27.0
@@ -3830,7 +4333,7 @@ impl MuranApp {
             theme::display(title_size),
             theme::PAPER,
             info_w,
-        ) + 10.0;
+        ) + if compact { 6.0 } else { 10.0 };
         y += paragraph(
             &painter,
             Pos2::new(info_x, y),
@@ -3841,7 +4344,7 @@ impl MuranApp {
             theme::ui(13.5),
             theme::PAPER,
             info_w,
-        ) + 7.0;
+        ) + if compact { 5.0 } else { 7.0 };
         widgets::clipped_text(
             &painter,
             Pos2::new(info_x, y),
@@ -3850,9 +4353,9 @@ impl MuranApp {
             theme::MUTED,
             info_w,
         );
-        y += 30.0;
+        y += if compact { 24.0 } else { 30.0 };
 
-        let action_y = (y + 12.0).max(top + cover_side - 62.0);
+        let action_y = (y + if compact { 8.0 } else { 12.0 }).max(top + cover_side - 62.0);
         let action_w = info_w.min(310.0);
         let mut hero_bottom = cover.bottom();
         let own_progress = active
@@ -4037,9 +4540,9 @@ impl MuranApp {
         // never hidden behind a hover or a modal.
         let meta_x = left;
         let meta_w = (list_x - 28.0 - left).max(260.0);
-        let mut py = hero_bottom + 20.0;
+        let mut py = hero_bottom + if compact { 14.0 } else { 20.0 };
         widgets::divider(&painter, py, meta_x, meta_x + meta_w);
-        py += 10.0;
+        py += if compact { 8.0 } else { 10.0 };
         painter.text(
             Pos2::new(meta_x, py),
             Align2::LEFT_TOP,
@@ -4047,7 +4550,7 @@ impl MuranApp {
             theme::ui(9.5),
             theme::COPPER,
         );
-        py += 19.0;
+        py += if compact { 17.0 } else { 19.0 };
         let source_resp = painter.text(
             Pos2::new(meta_x, py),
             Align2::LEFT_TOP,
@@ -4069,22 +4572,27 @@ impl MuranApp {
                 &edition.source_page_url
             });
         }
-        painter.text(
-            Pos2::new(meta_x + 235.0, py),
+        let license_pos = if compact {
+            Pos2::new(meta_x, py + 18.0)
+        } else {
+            Pos2::new(meta_x + 235.0, py)
+        };
+        let license = painter.text(
+            license_pos,
             Align2::LEFT_TOP,
             format!("许可  {}  ↗", edition.license),
             theme::ui(11.5),
             theme::COPPER_BRIGHT,
         );
         let lr = ui.interact(
-            Rect::from_min_size(Pos2::new(meta_x + 235.0, py), Vec2::new(246.0, 20.0)),
+            Rect::from_min_size(license.min, Vec2::new(license.width() + 6.0, 20.0)),
             ui.scope_id().with("scores-license-link"),
             Sense::click(),
         );
         if lr.clicked() {
             open_external(&edition.license_url);
         }
-        py += 21.0;
+        py += if compact { 36.0 } else { 21.0 };
         py += paragraph(
             &painter,
             Pos2::new(meta_x, py),
@@ -5243,6 +5751,8 @@ impl MuranApp {
     pub(crate) fn library(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
+        let layout = library_layout(rect);
+        let dense = layout.dense;
         let left = 48.0;
         let right = w - 48.0;
         painter.text(
@@ -5300,7 +5810,7 @@ impl MuranApp {
         let tracks: usize = library.works.iter().map(|w| w.tracks.len()).sum();
         widgets::clipped_text(
             &painter,
-            Pos2::new(left, 194.0),
+            Pos2::new(left, layout.root_y),
             &format!("文件夹   {}", root),
             theme::ui(10.5),
             theme::MUTED,
@@ -5358,7 +5868,7 @@ impl MuranApp {
                 Err(error) => self.error(error),
             }
         }
-        let top = 232.0;
+        let top = layout.top;
         if library.works.is_empty() {
             let panel = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom - 22.0));
             widgets::card(
@@ -5416,13 +5926,13 @@ impl MuranApp {
             self.pages.expanded_work = Some(selected_id.clone());
             self.pages.art_page = 0;
         }
-        let rail_w = (w * 0.25).clamp(248.0, 304.0);
+        let rail_w = layout.rail_w;
         let rail = Rect::from_min_max(
             Pos2::new(left, top),
             Pos2::new(left + rail_w, bottom - 22.0),
         );
         let detail = Rect::from_min_max(
-            Pos2::new(rail.right() + 24.0, top),
+            Pos2::new(rail.right() + layout.rail_gap, top),
             Pos2::new(right, bottom - 22.0),
         );
         painter.text(
@@ -5576,8 +6086,12 @@ impl MuranApp {
             Color32::from_rgba_unmultiplied(32, 19, 28, 232),
             16.0,
         );
-        let side = 148.0;
-        let cover = Rect::from_min_size(detail.min + Vec2::new(22.0, 22.0), Vec2::splat(side));
+        let detail_pad = if dense { 14.0 } else { 22.0 };
+        let side = if dense { 112.0 } else { 148.0 };
+        let cover = Rect::from_min_size(
+            detail.min + Vec2::new(detail_pad, detail_pad),
+            Vec2::splat(side),
+        );
         let selected_art_path = work
             .selected_art
             .clone()
@@ -5625,16 +6139,16 @@ impl MuranApp {
             Stroke::new(1.0, alpha(theme::COPPER_BRIGHT, 0.17)),
             StrokeKind::Inside,
         );
-        let info_x = cover.right() + 26.0;
-        let info_right = detail.right() - 22.0;
-        let info_w = (info_right - info_x).max(220.0);
-        let mut y = detail.top() + 22.0;
+        let info_x = cover.right() + if dense { 16.0 } else { 26.0 };
+        let info_right = detail.right() - detail_pad;
+        let info_w = (info_right - info_x).max(1.0);
+        let mut y = detail.top() + detail_pad;
         let title = library_title(work);
         let title_h = paragraph(
             &painter,
             Pos2::new(info_x, y),
             &title,
-            theme::display(29.0),
+            theme::display(if dense { 22.0 } else { 29.0 }),
             theme::PAPER,
             info_w,
         );
@@ -5650,7 +6164,7 @@ impl MuranApp {
             theme::ui(10.5),
             theme::MUTED,
         );
-        y += 25.0;
+        y += if dense { 22.0 } else { 25.0 };
         painter.text(
             Pos2::new(info_x, y),
             Align2::LEFT_TOP,
@@ -5658,7 +6172,7 @@ impl MuranApp {
             theme::ui(10.5),
             theme::COPPER,
         );
-        y += 21.0;
+        y += if dense { 19.0 } else { 21.0 };
         let art_top = y;
         if work.artworks.is_empty() {
             painter.text(
@@ -5670,7 +6184,9 @@ impl MuranApp {
             );
             y += 38.0;
         } else {
-            let per_page = ((info_w - 72.0) / 49.0).floor().clamp(3.0, 8.0) as usize;
+            let art_tile = if dense { 32.0 } else { 42.0 };
+            let art_stride = art_tile + if dense { 4.0 } else { 7.0 };
+            let per_page = ((info_w - 72.0) / art_stride).floor().clamp(3.0, 8.0) as usize;
             let pages = work.artworks.len().div_ceil(per_page);
             let page = self.pages.art_page.min(pages.saturating_sub(1));
             if page != self.pages.art_page {
@@ -5679,8 +6195,8 @@ impl MuranApp {
             let start = page * per_page;
             for (offset, path) in work.artworks.iter().enumerate().skip(start).take(per_page) {
                 let r = Rect::from_min_size(
-                    Pos2::new(info_x + (offset - start) as f32 * 49.0, art_top),
-                    Vec2::splat(42.0),
+                    Pos2::new(info_x + (offset - start) as f32 * art_stride, art_top),
+                    Vec2::splat(art_tile),
                 );
                 let resp = ui.interact(
                     r,
@@ -5741,7 +6257,7 @@ impl MuranApp {
                     }
                 }
             }
-            y += 49.0;
+            y += art_stride;
             if pages > 1 {
                 let by = art_top - 3.0;
                 let prev =
@@ -5781,23 +6297,23 @@ impl MuranApp {
                 }
             }
         }
-        let divider_y = (cover.bottom() + 11.0).max(y + 3.0);
+        let divider_y = (cover.bottom() + if dense { 9.0 } else { 11.0 }).max(y + 3.0);
         widgets::divider(
             &painter,
             divider_y,
-            detail.left() + 22.0,
-            detail.right() - 22.0,
+            detail.left() + detail_pad,
+            detail.right() - detail_pad,
         );
-        let sec_y = divider_y + 11.0;
+        let sec_y = divider_y + if dense { 8.0 } else { 11.0 };
         painter.text(
-            Pos2::new(detail.left() + 22.0, sec_y),
+            Pos2::new(detail.left() + detail_pad, sec_y),
             Align2::LEFT_TOP,
             "曲目",
             theme::display(19.0),
             theme::PAPER,
         );
-        let list_top = sec_y + 28.0;
-        let list_bottom = detail.bottom() - 48.0;
+        let list_top = sec_y + if dense { 24.0 } else { 28.0 };
+        let list_bottom = detail.bottom() - if dense { 46.0 } else { 48.0 };
         let list_rect = Rect::from_min_max(
             Pos2::new(detail.left() + 20.0, list_top),
             Pos2::new(detail.right() - 16.0, list_bottom),
@@ -5920,8 +6436,9 @@ impl MuranApp {
         }
         // Destructive controls sit apart from everyday listening and always
         // require a second, explicit confirmation.
+        let action_top = detail.bottom() - if dense { 38.0 } else { 42.0 };
         let play_b = Rect::from_min_size(
-            Pos2::new(detail.left() + 22.0, detail.bottom() - 42.0),
+            Pos2::new(detail.left() + detail_pad, action_top),
             Vec2::new(158.0, 30.0),
         );
         let same_work = self.snapshot.playback.work_id.as_deref() == Some(work.id.as_str());
@@ -5948,7 +6465,7 @@ impl MuranApp {
             self.screen = Screen::Room;
         }
         let delete_b = Rect::from_min_size(
-            Pos2::new(detail.right() - 132.0, detail.bottom() - 42.0),
+            Pos2::new(detail.right() - detail_pad - 110.0, action_top),
             Vec2::new(110.0, 30.0),
         );
         let del_label = if self.pages.delete_busy {

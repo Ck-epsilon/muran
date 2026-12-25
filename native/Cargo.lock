@@ -2373,6 +2373,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "minisign-verify",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "rodio",
@@ -2386,6 +2387,8 @@ dependencies = [
  "tray-icon",
  "unicode-normalization",
  "walkdir",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

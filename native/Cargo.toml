@@ -45,6 +45,12 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_Storage_FileSystem"] }
+# The window shell registers an OLE drop target through this already-locked
+# dependency. `text/plain` and HTML links are not delivered through winit's
+# CF_HDROP-only handler; `src/ole_drop.rs` replaces its registration.
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62.2"
+raw-window-handle = "0.6.2"
 tray-icon = "=0.25.1"
 global-hotkey = "=0.8.0"
 

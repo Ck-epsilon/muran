@@ -5,23 +5,47 @@
 
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
 
 /// The exact, unprefixed application-wide mutex created by the single-instance
 /// plugin in released v1.4.0 (`studio.muran.listening-room` + `-sim`). It is
 /// held for the whole native process lifetime, not per data directory.
 const LEGACY_INSTANCE_MUTEX: &str = "studio.muran.listening-room-sim";
+/// The primary native process owns this auto-reset event. A second launch
+/// signals it instead of opening a dialog that cannot bring a hidden window
+/// back. It is only created after the primary holds both instance locks.
+const ACTIVATION_EVENT: &str = "Local\\muran-native-activate-v1";
 
 pub struct InstanceGuard {
     legacy: HANDLE,
     directory: HANDLE,
+    activation: HANDLE,
+}
+
+/// A non-owning handle for the primary process's activation event. The
+/// `InstanceGuard` in `main` keeps the event alive for longer than the app.
+#[derive(Clone, Copy)]
+pub struct ActivationWatch {
+    event: usize,
+}
+
+impl ActivationWatch {
+    /// Consume one pending second-launch request without blocking.
+    pub fn requested(&self) -> bool {
+        unsafe { WaitForSingleObject(self.event as HANDLE, 0) == WAIT_OBJECT_0 }
+    }
 }
 
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         unsafe {
+            CloseHandle(self.activation);
             CloseHandle(self.directory);
             CloseHandle(self.legacy);
         }
@@ -43,6 +67,46 @@ pub fn notify(message: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
+}
+
+fn create_activation_event(name: &str) -> Result<HANDLE, String> {
+    let name = wide(name);
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err("没能建立“唤回已有窗口”的进程间信号。".into());
+    }
+    Ok(handle)
+}
+
+fn signal_event(name: &str) -> bool {
+    let name = wide(name);
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let signaled = unsafe { SetEvent(handle) != 0 };
+    unsafe {
+        CloseHandle(handle);
+    }
+    signaled
+}
+
+/// Ask the already-running native primary to restore its main window. Never
+/// creates an event: if no native primary exists (for example an old Tauri
+/// process holds the legacy mutex), the caller keeps the explanatory notice.
+pub fn request_activation() -> bool {
+    // The primary creates the event immediately after taking its locks. If a
+    // second launch races that short startup window, a few short retries let
+    // it signal the event instead of falling through to the old message box.
+    for attempt in 0..10 {
+        if signal_event(ACTIVATION_EVENT) {
+            return true;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    false
 }
 
 /// Create or open a named mutex. `None` means another handle already owns the
@@ -97,13 +161,34 @@ pub fn acquire(directory: &Path) -> Result<InstanceGuard, String> {
         );
     };
     match acquire_directory(directory) {
-        Ok(directory) => Ok(InstanceGuard { legacy, directory }),
+        Ok(directory) => match create_activation_event(ACTIVATION_EVENT) {
+            Ok(activation) => Ok(InstanceGuard {
+                legacy,
+                directory,
+                activation,
+            }),
+            Err(message) => {
+                unsafe {
+                    CloseHandle(directory);
+                    CloseHandle(legacy);
+                }
+                Err(message)
+            }
+        },
         Err(message) => {
             // Do not leave the compatibility mutex held by a launch that failed.
             unsafe {
                 CloseHandle(legacy);
             }
             Err(message)
+        }
+    }
+}
+
+impl InstanceGuard {
+    pub fn activation_watch(&self) -> ActivationWatch {
+        ActivationWatch {
+            event: self.activation as usize,
         }
     }
 }
@@ -228,6 +313,42 @@ mod tests {
         drop(first);
         let second = acquire(&two).expect("the other directory can start after the first exits");
         drop(second);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn activation_event_is_consumed_and_a_missing_primary_is_not_created() {
+        let _test = test_lock();
+        let name = format!("Local\\muran-native-activate-test-{}", std::process::id());
+        assert!(
+            !signal_event(&name),
+            "a missing primary must not be created"
+        );
+        let event = RawHandle(create_activation_event(&name).expect("test event"));
+        let watch = ActivationWatch {
+            event: event.0 as usize,
+        };
+        assert!(!watch.requested());
+        assert!(signal_event(&name));
+        assert!(watch.requested(), "one launch request is delivered");
+        assert!(!watch.requested(), "the auto-reset event is consumed once");
+        drop(event);
+        assert!(!signal_event(&name), "the event disappears with its owner");
+    }
+
+    #[test]
+    fn a_second_native_launch_signals_the_first_instances_activation_event() {
+        let _test = test_lock();
+        let base = fresh_base("activation");
+        let first = acquire(&base.join("data")).expect("first native instance");
+        let watch = first.activation_watch();
+        assert!(!watch.requested());
+        assert!(acquire(&base.join("other")).is_err());
+        assert!(request_activation());
+        assert!(watch.requested());
+        assert!(!watch.requested());
+        drop(first);
+        assert!(!request_activation(), "no primary is left to signal");
         let _ = std::fs::remove_dir_all(base);
     }
 }

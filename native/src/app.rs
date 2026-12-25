@@ -6,11 +6,13 @@ use crate::backend::{app_data_directory, NativeEvents};
 use crate::close_dialog::{self, DialogDecision};
 use crate::floating::FloatingOverlay;
 use crate::gravity::Gravity;
+use crate::instance::ActivationWatch;
 use crate::keymap::{self, InputMode, Shortcut, UiCommand};
 use crate::motion::MotionWatcher;
 use crate::music_shape::MusicShape;
 use crate::pages::PagesState;
 use crate::ripple_ui::RippleUi;
+use crate::scrub::{self, ScrubState};
 use crate::shortcuts_help::ShortcutsHelp;
 use crate::sill::SillOverlay;
 use crate::theme::{self, alpha};
@@ -121,6 +123,30 @@ const CHROME_NAV_BUTTON_SIZE: Vec2 = Vec2::new(40.0, 36.0);
 const CHROME_NAV_BUTTON_COUNT: usize = 9;
 const CHROME_TITLEBAR_PADDING: f32 = 2.0;
 
+fn chrome_nav_stride(width: f32) -> f32 {
+    if width < 860.0 {
+        32.0
+    } else {
+        CHROME_NAV_STRIDE
+    }
+}
+
+fn chrome_nav_button_size(width: f32) -> Vec2 {
+    if width < 860.0 {
+        Vec2::new(30.0, 32.0)
+    } else {
+        CHROME_NAV_BUTTON_SIZE
+    }
+}
+
+fn chrome_nav_inset(width: f32) -> f32 {
+    if width < 860.0 {
+        2.0
+    } else {
+        CHROME_NAV_BUTTON_INSET
+    }
+}
+
 fn chrome_nav_start(width: f32) -> f32 {
     (width * 0.5 - CHROME_NAV_START_BIAS).max(CHROME_NAV_MINIMUM_START)
 }
@@ -139,9 +165,9 @@ fn chrome_update_rect(width: f32) -> Rect {
 fn chrome_drag_zones(width: f32) -> Vec<Rect> {
     let nav_start = chrome_nav_start(width);
     let toolbar_right = nav_start
-        + CHROME_NAV_BUTTON_INSET
-        + (CHROME_NAV_BUTTON_COUNT - 1) as f32 * CHROME_NAV_STRIDE
-        + CHROME_NAV_BUTTON_SIZE.x;
+        + chrome_nav_inset(width)
+        + (CHROME_NAV_BUTTON_COUNT - 1) as f32 * chrome_nav_stride(width)
+        + chrome_nav_button_size(width).x;
     let pin_left = chrome_pin_rect(width).left();
     let left = Rect::from_min_max(
         Pos2::ZERO,
@@ -612,6 +638,349 @@ fn draw_room_feedback(ui: &mut Ui, layout: &RoomFeedbackLayout) -> Option<RoomPl
     action
 }
 
+const WELCOME_CHOOSE_LABEL: &str = "选择文件夹";
+const WELCOME_CHOOSE_ANOTHER_LABEL: &str = "选择另一个文件夹";
+const WELCOME_RETRY_LABEL: &str = "再试一次";
+const WELCOME_FAILURE_FOLDER_HEADING: &str = "上次的文件夹现在打不开";
+const WELCOME_FAILURE_CHOICE_HEADING: &str = "这次没能选择聆听文件夹";
+const WELCOME_ACTIONS_TOP: f32 = 158.0;
+const WELCOME_FAILURE_TOP: f32 = 164.0;
+const WELCOME_FAILURE_ACTIONS_GAP: f32 = 16.0;
+const WELCOME_FAILURE_PADDING_X: f32 = 16.0;
+const WELCOME_FAILURE_PADDING_Y: f32 = 12.0;
+const WELCOME_FAILURE_HEADING_GAP: f32 = 4.0;
+const WELCOME_FAILURE_RETRY_GAP: f32 = 10.0;
+const WELCOME_FAILURE_RETRY_SIZE: Vec2 = Vec2::new(92.0, 32.0);
+const WELCOME_FAILURE_VIGNETTE_GAP: f32 = 28.0;
+const WELCOME_FAILURE_EDGE_GAP: f32 = 20.0;
+const WELCOME_CHOOSE_SIZE: Vec2 = Vec2::new(182.0, 38.0);
+const WELCOME_SCORES_OFFSET: f32 = 196.0;
+const WELCOME_SCORES_SIZE: Vec2 = Vec2::new(142.0, 38.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeFailureKind {
+    /// A folder the shared runtime tried to open. The old Tauri page showed
+    /// this as "上次的文件夹现在打不开：{PlaybackView::error}".
+    Folder,
+    /// A refusal before any folder was opened, for example the incoming-transfer
+    /// guard. It must not claim the folder itself could not be opened.
+    Choice,
+}
+
+/// The failure block on the welcome page. The message is always the runtime's
+/// existing Chinese error, kept verbatim apart from internal references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WelcomeFailure {
+    kind: WelcomeFailureKind,
+    message: String,
+}
+
+impl WelcomeFailure {
+    fn folder(message: &str) -> Self {
+        Self {
+            kind: WelcomeFailureKind::Folder,
+            message: crate::pages::scrub_internal_references(message),
+        }
+    }
+
+    fn choice(message: &str) -> Self {
+        Self {
+            kind: WelcomeFailureKind::Choice,
+            message: crate::pages::scrub_internal_references(message),
+        }
+    }
+
+    fn heading(&self) -> &'static str {
+        match self.kind {
+            WelcomeFailureKind::Folder => WELCOME_FAILURE_FOLDER_HEADING,
+            WelcomeFailureKind::Choice => WELCOME_FAILURE_CHOICE_HEADING,
+        }
+    }
+}
+
+/// The welcome page's only local recovery memory. Folder-open errors already
+/// live in `PlaybackView::error`; this holds a chooser refusal that did not
+/// reach that field yet (and follows the old page's retry/cancel semantics).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WelcomeRecovery {
+    local: Option<WelcomeFailure>,
+}
+
+impl WelcomeRecovery {
+    /// The block to paint. While the runtime snapshot carries a folder error
+    /// it is the source, exactly like the old Tauri `playback.error` block;
+    /// a local refusal (for example the incoming-transfer guard) fills in
+    /// when the snapshot has no error to show.
+    fn failure(&self, playback_error: Option<&str>) -> Option<WelcomeFailure> {
+        playback_error
+            .map(WelcomeFailure::folder)
+            .or_else(|| self.local.clone())
+    }
+
+    /// The chooser returned Err. `playback_error` comes from the refreshed
+    /// snapshot: when it matches, the runtime already carries the reason and
+    /// the snapshot owns the block.
+    fn choose_failed(&mut self, message: &str, playback_error: Option<&str>) {
+        self.local = if playback_error == Some(message) {
+            None
+        } else {
+            Some(WelcomeFailure::choice(message))
+        };
+    }
+
+    /// The chooser returned Ok. `resolved` is whether that snapshot carries
+    /// a new outcome: a library, an error, or a changed root. Ok without any
+    /// of those is the dialog's cancel path: no failure is added or cleared,
+    /// just like the old Tauri page.
+    fn chosen(&mut self, resolved: bool) {
+        if resolved {
+            self.local = None;
+        }
+    }
+
+    /// A retry returned Ok. A library or a fresh snapshot error replaces any
+    /// local reason; a local folder error is also resolved by an Ok answer.
+    /// A chooser refusal is kept when the retry produced no new outcome (for
+    /// example rescanning with no saved folder cannot clear the transfer
+    /// guard): Ok alone is not that refusal's success.
+    fn retried(&mut self, has_library: bool, has_playback_error: bool) {
+        let folder_error = self
+            .local
+            .as_ref()
+            .is_some_and(|failure| failure.kind == WelcomeFailureKind::Folder);
+        if has_library || has_playback_error || folder_error {
+            self.local = None;
+        }
+    }
+
+    /// A retry returned Err. On the welcome page the refreshed snapshot
+    /// normally carries the same message; a read race can still be local.
+    fn retry_failed(&mut self, message: &str, playback_error: Option<&str>) {
+        self.local = if playback_error == Some(message) {
+            None
+        } else {
+            Some(WelcomeFailure::folder(message))
+        };
+    }
+
+    /// A library became available (a chosen folder or a received album), so
+    /// the old welcome failure no longer applies.
+    fn library_present(&mut self) {
+        self.local = None;
+    }
+}
+
+/// Whether an `Ok` chooser snapshot carries a new result. Cancel returns the
+/// unchanged snapshot: same root, no library, no error. The runtime also
+/// answers Ok when a chosen root is calmly empty or another scan won a race;
+/// those still change the root or the error and must replace an old refusal.
+fn chosen_snapshot_resolves(previous_root: Option<&str>, next: &Snapshot) -> bool {
+    next.root.as_deref() != previous_root || next.library.is_some() || next.playback.error.is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WelcomeAction {
+    Choose,
+    Scores,
+    Retry,
+}
+
+struct WelcomeLayout {
+    top: f32,
+    recovery: Option<WelcomeRecoveryLayout>,
+    choose: Rect,
+    scores: Rect,
+}
+
+struct WelcomeRecoveryLayout {
+    panel: Rect,
+    heading: Arc<egui::Galley>,
+    message: Arc<egui::Galley>,
+    retry: Rect,
+}
+
+fn welcome_vignette_panel(rect: Rect) -> Rect {
+    let center = Pos2::new(rect.width() * 0.73, rect.height() * 0.44);
+    Rect::from_center_size(center, Vec2::splat((rect.height() * 0.53).min(395.0)))
+}
+
+/// Lay out the welcome page's text and its real controls. Without a failure
+/// every coordinate is the original welcome page. With one, the old Tauri
+/// failure block takes the slot above the actions and both actions move down.
+fn welcome_layout(
+    painter: &egui::Painter,
+    rect: Rect,
+    warning_height: f32,
+    failure: Option<&WelcomeFailure>,
+) -> WelcomeLayout {
+    let (w, h) = (rect.width(), rect.height());
+    let left = (w * 0.10).max(62.0);
+    let top = (((h - 64.0) * 0.5) - 102.0)
+        .max(105.0)
+        .max(80.0 + warning_height + 12.0);
+    let mut actions_top = top + WELCOME_ACTIONS_TOP;
+    let recovery = failure.map(|failure| {
+        // Stop before the brand vignette on the right. At the supported
+        // 860-wide window this keeps the copy clear of the illustration.
+        let vignette = welcome_vignette_panel(rect);
+        let width = (w * 0.41)
+            .clamp(300.0, 560.0)
+            .min((vignette.left() - WELCOME_FAILURE_VIGNETTE_GAP - left).max(260.0));
+        let text_width = (width - 2.0 * WELCOME_FAILURE_PADDING_X).max(1.0);
+        let heading = room_feedback_text(
+            painter,
+            failure.heading(),
+            theme::ui(13.5),
+            Color32::from_rgb(255, 233, 223),
+            text_width,
+            None,
+        );
+        let fixed_height = 2.0 * WELCOME_FAILURE_PADDING_Y
+            + heading.size().y
+            + WELCOME_FAILURE_HEADING_GAP
+            + WELCOME_FAILURE_RETRY_GAP
+            + WELCOME_FAILURE_RETRY_SIZE.y;
+        let panel_top = top + WELCOME_FAILURE_TOP;
+        // Keep the choose button below the panel inside the window too. Only
+        // an unusually long OS message reaches this cap; the normal runtime
+        // copy ("这个文件夹现在不可用" etc.) is never elided.
+        let bottom_limit =
+            h - WELCOME_FAILURE_EDGE_GAP - WELCOME_CHOOSE_SIZE.y - WELCOME_FAILURE_ACTIONS_GAP;
+        let available_message = (bottom_limit - panel_top - fixed_height).max(1.0);
+        let message_color = Color32::from_rgba_unmultiplied(249, 217, 204, 200);
+        let mut message = room_feedback_text(
+            painter,
+            &failure.message,
+            theme::ui(12.0),
+            message_color,
+            text_width,
+            None,
+        );
+        if message.size().y > available_message + 0.01 {
+            let mut rows = (available_message / (12.0 * 1.45)).floor().max(1.0) as usize;
+            loop {
+                let capped = room_feedback_text(
+                    painter,
+                    &failure.message,
+                    theme::ui(12.0),
+                    message_color,
+                    text_width,
+                    Some(rows),
+                );
+                if capped.size().y <= available_message + 0.01 || rows == 1 {
+                    message = capped;
+                    break;
+                }
+                rows -= 1;
+            }
+        }
+        let panel_height = fixed_height + message.size().y;
+        let panel = Rect::from_min_size(Pos2::new(left, panel_top), Vec2::new(width, panel_height));
+        let retry = Rect::from_min_size(
+            Pos2::new(
+                panel.left() + WELCOME_FAILURE_PADDING_X,
+                panel.bottom() - WELCOME_FAILURE_PADDING_Y - WELCOME_FAILURE_RETRY_SIZE.y,
+            ),
+            WELCOME_FAILURE_RETRY_SIZE,
+        );
+        actions_top = panel.bottom() + WELCOME_FAILURE_ACTIONS_GAP;
+        WelcomeRecoveryLayout {
+            panel,
+            heading,
+            message,
+            retry,
+        }
+    });
+    let choose = Rect::from_min_size(Pos2::new(left, actions_top), WELCOME_CHOOSE_SIZE);
+    let scores = Rect::from_min_size(
+        Pos2::new(left + WELCOME_SCORES_OFFSET, actions_top),
+        WELCOME_SCORES_SIZE,
+    );
+    WelcomeLayout {
+        top,
+        recovery,
+        choose,
+        scores,
+    }
+}
+
+/// Paint the welcome recovery block and the two actions, returning a real
+/// user action. The caller routes it through the existing runtime entry
+/// points; no control here is decorative.
+fn draw_welcome_interactions(ui: &mut Ui, layout: &WelcomeLayout) -> Option<WelcomeAction> {
+    let mut action = None;
+    if let Some(recovery) = &layout.recovery {
+        let painter = ui.painter().clone();
+        theme::shadow(&painter, recovery.panel, 12.0, 16.0, 0.24);
+        painter.rect_filled(
+            recovery.panel,
+            12.0,
+            Color32::from_rgba_unmultiplied(38, 18, 25, 242),
+        );
+        painter.rect_stroke(
+            recovery.panel,
+            12.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 162, 142, 77)),
+            StrokeKind::Inside,
+        );
+        let text_left = recovery.panel.left() + WELCOME_FAILURE_PADDING_X;
+        let mut y = recovery.panel.top() + WELCOME_FAILURE_PADDING_Y;
+        painter.galley(
+            Pos2::new(text_left, y),
+            recovery.heading.clone(),
+            Color32::from_rgb(255, 233, 223),
+        );
+        y += recovery.heading.size().y + WELCOME_FAILURE_HEADING_GAP;
+        painter.galley(
+            Pos2::new(text_left, y),
+            recovery.message.clone(),
+            Color32::from_rgba_unmultiplied(249, 217, 204, 200),
+        );
+        if widgets::button(
+            ui,
+            recovery.retry,
+            "welcome-error-retry",
+            WELCOME_RETRY_LABEL,
+            ButtonKind::Ghost,
+            true,
+        )
+        .clicked()
+        {
+            action = Some(WelcomeAction::Retry);
+        }
+    }
+    let choose_label = if layout.recovery.is_some() {
+        WELCOME_CHOOSE_ANOTHER_LABEL
+    } else {
+        WELCOME_CHOOSE_LABEL
+    };
+    if widgets::button(
+        ui,
+        layout.choose,
+        "welcome-choose",
+        choose_label,
+        ButtonKind::Primary,
+        true,
+    )
+    .clicked()
+    {
+        action = Some(WelcomeAction::Choose);
+    }
+    if widgets::button(
+        ui,
+        layout.scores,
+        "welcome-scores",
+        "浏览开放古典",
+        ButtonKind::Ghost,
+        true,
+    )
+    .clicked()
+    {
+        action = Some(WelcomeAction::Scores);
+    }
+    action
+}
+
 fn room_caption_loop_text(loop_state: &SentenceLoopView) -> Option<String> {
     if !loop_state.active {
         return None;
@@ -767,6 +1136,7 @@ pub struct MuranApp {
     pub art: ArtStore,
     pub pages: PagesState,
     pub toast: Option<Toast>,
+    welcome_recovery: WelcomeRecovery,
     update: UpdateController,
     pub capture_path: Option<String>,
     pub capture_delay: Duration,
@@ -781,7 +1151,10 @@ pub struct MuranApp {
     pub window_mode: WindowMode,
     pub close_dialog: CloseDialog,
     pub shortcuts_help: ShortcutsHelp,
+    /// Owns the root window's OLE drop registration for its whole lifetime.
+    pub(crate) window_drop: crate::ole_drop::WindowDrop,
     window_shell: WindowShell,
+    activation: ActivationWatch,
     shell_started: bool,
     exiting: bool,
     shutdown_called: bool,
@@ -789,6 +1162,7 @@ pub struct MuranApp {
     window_warning: Option<String>,
     pub gravity: Gravity,
     pub ripples: RippleUi,
+    scrub: ScrubState,
     music_shape: MusicShape,
     motion: MotionWatcher,
     ripples_paused_main: bool,
@@ -800,7 +1174,7 @@ pub struct MuranApp {
 }
 
 impl MuranApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, activation: ActivationWatch) -> Self {
         theme::install(&cc.egui_ctx);
         let events = NativeEvents::new(cc.egui_ctx.clone());
         let runtime = Runtime::new(Some(app_data_directory()));
@@ -830,6 +1204,36 @@ impl MuranApp {
             "prefs" | "preferences" => Screen::Preferences,
             _ => Screen::Room,
         };
+        let window_drop = {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                match cc.window_handle().ok().map(|handle| handle.as_raw()) {
+                    Some(RawWindowHandle::Win32(handle)) => {
+                        match crate::ole_drop::WindowDrop::install(
+                            handle.hwnd.get(),
+                            Some(cc.egui_ctx.clone()),
+                        ) {
+                            Ok(drop) => drop,
+                            Err(message) => {
+                                eprintln!("[muran] OLE drop registration failed: {message}");
+                                crate::ole_drop::WindowDrop::default()
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!(
+                            "[muran] root window did not expose a Win32 handle for OLE drops"
+                        );
+                        crate::ole_drop::WindowDrop::default()
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                crate::ole_drop::WindowDrop::default()
+            }
+        };
         let mut app = Self {
             runtime,
             classical,
@@ -838,6 +1242,7 @@ impl MuranApp {
             art: ArtStore::default(),
             pages: PagesState::new(),
             toast: None,
+            welcome_recovery: WelcomeRecovery::default(),
             update: UpdateController::production(&cc.egui_ctx),
             capture_path: std::env::var("MURAN_NATIVE_CAPTURE").ok(),
             capture_delay: Duration::from_millis(
@@ -860,7 +1265,9 @@ impl MuranApp {
             window_mode: WindowMode::Main,
             close_dialog: CloseDialog::default(),
             shortcuts_help: ShortcutsHelp::default(),
+            window_drop,
             window_shell: WindowShell::new(),
+            activation,
             shell_started: false,
             exiting: false,
             shutdown_called: false,
@@ -868,6 +1275,7 @@ impl MuranApp {
             window_warning: None,
             gravity: Gravity::default(),
             ripples: RippleUi::new(),
+            scrub: ScrubState::default(),
             music_shape: MusicShape::new(),
             motion: MotionWatcher::production(Instant::now()),
             ripples_paused_main: false,
@@ -1076,6 +1484,89 @@ impl MuranApp {
 
     pub fn refresh(&mut self) {
         self.snapshot = self.runtime.snapshot();
+        self.sync_welcome_recovery();
+    }
+
+    /// A library in the snapshot means the welcome page — and its old folder
+    /// failure — is over, even when an Open Scores receipt opened it.
+    fn sync_welcome_recovery(&mut self) {
+        if self.snapshot.library.is_some() {
+            self.welcome_recovery.library_present();
+        }
+    }
+
+    fn welcome_failure(&self) -> Option<WelcomeFailure> {
+        self.welcome_recovery
+            .failure(self.snapshot.playback.error.as_deref())
+    }
+
+    /// The welcome page's real choose-folder action. A failure keeps its
+    /// block (and the existing toast); a snapshot with a new result clears it.
+    /// An unchanged Ok snapshot is the native chooser's cancel path.
+    fn welcome_choose_folder(&mut self) {
+        match self.runtime.choose_folder() {
+            Ok(next) => {
+                let resolved = chosen_snapshot_resolves(self.snapshot.root.as_deref(), &next);
+                self.snapshot = next;
+                self.welcome_recovery.chosen(resolved);
+                self.screen = Screen::Room;
+            }
+            Err(error) => {
+                self.refresh();
+                self.welcome_recovery
+                    .choose_failed(&error, self.snapshot.playback.error.as_deref());
+                self.error(error);
+            }
+        }
+    }
+
+    /// The welcome failure block's real retry: reopen the saved root again.
+    /// The old page's "再试一次" called the same rescan entry point.
+    fn welcome_retry(&mut self) {
+        match self.runtime.rescan() {
+            Ok(next) => {
+                let has_library = next.library.is_some();
+                let playback_error = next.playback.error.clone();
+                self.welcome_recovery
+                    .retried(has_library, playback_error.is_some());
+                self.snapshot = next;
+                if let Some(error) = playback_error {
+                    self.error(error);
+                }
+            }
+            Err(error) => {
+                self.refresh();
+                self.welcome_recovery
+                    .retry_failed(&error, self.snapshot.playback.error.as_deref());
+                self.error(error);
+            }
+        }
+    }
+
+    /// Keep the local preview honest across frames which do not paint the
+    /// room at all (other pages, overlay modes, and modal sheets). The
+    /// playback identity, duration, stop, and end-of-track checks live in
+    /// `ScrubState::reconcile`; this owns the shell's visibility boundary.
+    fn sync_scrub(&mut self) {
+        if self.screen != Screen::Room
+            || self.window_mode != WindowMode::Main
+            || self.pages.any_modal()
+            || self.shortcuts_help.is_open()
+        {
+            self.scrub.cancel();
+        } else {
+            self.scrub.reconcile(&self.snapshot.playback);
+        }
+    }
+
+    fn commit_scrub_seek(&mut self, target_ms: f64) {
+        // ScrubState has already cleared its preview. Even a failed seek
+        // therefore leaves no stale thumb behind; the normal error/refresh
+        // path owns the visible failure and the next preview starts clean.
+        self.scrub.cancel();
+        let result = self.runtime.seek(target_ms);
+        self.refresh();
+        self.report(result);
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -1323,6 +1814,9 @@ impl MuranApp {
         }
         self.exiting = true;
         self.shutdown_called = true;
+        // Remove the OLE target before any viewport closes. Winit also calls
+        // RevokeDragDrop from WM_DESTROY; the second revoke simply fails.
+        self.window_drop.shutdown();
         self.close_dialog.succeed();
         self.floating.open = false;
         self.sill.close();
@@ -1446,6 +1940,9 @@ impl MuranApp {
 
     fn chrome(&mut self, ui: &mut Ui, rect: Rect) {
         let w = rect.width();
+        let nav_stride = chrome_nav_stride(w);
+        let nav_inset = chrome_nav_inset(w);
+        let nav_button_size = chrome_nav_button_size(w);
         let painter = ui.painter().clone();
         // Brand seal: an open curtain in two strokes.
         let seal = Rect::from_min_size(Pos2::new(28.0, 22.0), Vec2::splat(24.0));
@@ -1495,10 +1992,7 @@ impl MuranApp {
         ];
         let mut x = chrome_nav_start(w);
         for (screen, icon, label) in tabs {
-            let r = Rect::from_min_size(
-                Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
-                CHROME_NAV_BUTTON_SIZE,
-            );
+            let r = Rect::from_min_size(Pos2::new(x + nav_inset, 14.0), nav_button_size);
             let resp = widgets::icon_button(
                 ui,
                 r,
@@ -1523,14 +2017,11 @@ impl MuranApp {
             if resp.clicked() {
                 self.screen = screen;
             }
-            x += CHROME_NAV_STRIDE;
+            x += nav_stride;
         }
         // Caption actions are toolbar peers of Settings, not overlays on the
         // illustration. They retain their original widget ids and labels.
-        let r = Rect::from_min_size(
-            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
-            CHROME_NAV_BUTTON_SIZE,
-        );
+        let r = Rect::from_min_size(Pos2::new(x + nav_inset, 14.0), nav_button_size);
         let subtitles_open = self.pages.subtitle_open;
         if widgets::icon_button(
             ui,
@@ -1549,11 +2040,8 @@ impl MuranApp {
         {
             self.pages.subtitle_open = !subtitles_open;
         }
-        x += CHROME_NAV_STRIDE;
-        let r = Rect::from_min_size(
-            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
-            CHROME_NAV_BUTTON_SIZE,
-        );
+        x += nav_stride;
+        let r = Rect::from_min_size(Pos2::new(x + nav_inset, 14.0), nav_button_size);
         let floating_open = self.floating.open;
         if widgets::icon_button(
             ui,
@@ -1572,11 +2060,8 @@ impl MuranApp {
         {
             self.toggle_floating(ui.ctx());
         }
-        x += CHROME_NAV_STRIDE;
-        let r = Rect::from_min_size(
-            Pos2::new(x + CHROME_NAV_BUTTON_INSET, 14.0),
-            CHROME_NAV_BUTTON_SIZE,
-        );
+        x += nav_stride;
+        let r = Rect::from_min_size(Pos2::new(x + nav_inset, 14.0), nav_button_size);
         if widgets::icon_button(
             ui,
             r,
@@ -1724,6 +2209,25 @@ impl MuranApp {
             || self.pages.delete_busy
             || self.shortcuts_help.is_open();
         let (focused, hover) = ui.input(|i| (i.focused, i.pointer.hover_pos()));
+        if modal || !focused {
+            self.scrub.cancel();
+        }
+        self.scrub.reconcile(playback);
+        if self.scrub.is_active()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.scrub.cancel();
+            ui.ctx().request_repaint();
+        }
+        let scrub_target = self.scrub.target_ms();
+        let previewing = scrub_target.is_some();
+        let preview_caption = scrub_target.and_then(|target| {
+            let preview_track = playback
+                .track_id
+                .as_ref()
+                .and_then(|id| work.tracks.iter().find(|track| &track.id == id))?;
+            scrub::preview_caption(preview_track, target)
+        });
         let pointer = if relief_on && !modal && has_art && focused && !reduced_motion {
             hover.filter(|p| art.contains(*p)).map(|p| {
                 [
@@ -1832,7 +2336,14 @@ impl MuranApp {
             .map_or(art.bottom() - 18.0, |layout| {
                 (layout.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0)
             });
-        self.captions(ui, art, playback, caption_bottom);
+        self.captions(
+            ui,
+            art,
+            playback,
+            caption_bottom,
+            previewing,
+            preview_caption.as_ref(),
+        );
         let left = ((w - 880.0) * 0.5).max(48.0);
         let right = w - left;
         let info_width = (stage.info_right - stage.info_left).max(1.0);
@@ -1876,18 +2387,23 @@ impl MuranApp {
             }
         }
         widgets::divider(&painter, h - 119.0, left, right);
-        let position = playback.position_ms as f64;
+        let position = scrub_target.unwrap_or(playback.position_ms as f64);
         let duration = playback.duration_ms.max(1) as f64;
         let timeline = Rect::from_min_max(
             Pos2::new(left + 44.0, h - 130.0),
             Pos2::new(right - 44.0, h - 108.0),
         );
+        let time_color = if previewing {
+            theme::COPPER_BRIGHT
+        } else {
+            theme::MUTED
+        };
         painter.text(
             Pos2::new(left, timeline.center().y),
             Align2::LEFT_CENTER,
-            theme::fmt_time(playback.position_ms),
+            theme::fmt_time(position.round().max(0.0) as u64),
             theme::ui(11.0),
-            theme::MUTED,
+            time_color,
         );
         painter.text(
             Pos2::new(right, timeline.center().y),
@@ -1896,7 +2412,7 @@ impl MuranApp {
             theme::ui(11.0),
             theme::MUTED,
         );
-        let (_timeline_resp, seek) = widgets::slider(
+        let slider = widgets::scrub_slider(
             ui,
             timeline,
             "seek",
@@ -1906,8 +2422,15 @@ impl MuranApp {
             playback.duration_ms > 0,
             theme::COPPER,
         );
-        if let Some(t) = seek {
-            self.report(self.runtime.seek(duration * t as f64));
+        let outcome = self.scrub.apply(playback, slider.input);
+        if outcome.preview_ms.is_some()
+            || outcome.commit_ms.is_some()
+            || previewing != self.scrub.is_active()
+        {
+            ui.ctx().request_repaint();
+        }
+        if let Some(target_ms) = outcome.commit_ms {
+            self.commit_scrub_seek(target_ms);
         }
 
         let transport_cx = if w >= 1040.0 {
@@ -2153,31 +2676,49 @@ impl MuranApp {
         );
     }
 
-    fn captions(&mut self, ui: &mut Ui, art: Rect, playback: &PlaybackView, box_bottom: f32) {
-        let Some(caption) = &playback.caption else {
+    fn captions(
+        &mut self,
+        ui: &mut Ui,
+        art: Rect,
+        playback: &PlaybackView,
+        box_bottom: f32,
+        previewing: bool,
+        preview_caption: Option<&Caption>,
+    ) {
+        let caption = if previewing {
+            preview_caption
+        } else {
+            playback.caption.as_ref()
+        };
+        let Some(caption) = caption else {
             return;
+        };
+        let loop_state = if previewing {
+            SentenceLoopView::default()
+        } else {
+            playback.sentence_loop.clone()
         };
         let block = {
             let painter = ui.painter();
-            room_caption_block(painter, art, caption, &playback.sentence_loop, box_bottom)
+            room_caption_block(painter, art, caption, &loop_state, box_bottom)
         };
         let Some(block) = block else {
             return;
         };
-        if draw_room_caption(ui, art, &block, playback.sentence_loop.active).clicked() {
+        let clicked = draw_room_caption(ui, art, &block, loop_state.active).clicked();
+        if !previewing && clicked {
             self.toggle_room_sentence_loop();
         }
     }
 
     fn welcome(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        let (w, h) = (rect.width(), rect.height());
         let warning = self.storage_warning_galley(&painter, rect);
         let warning_height = warning.as_ref().map_or(0.0, |(_, galley)| galley.size().y);
-        let left = (w * 0.10).max(62.0);
-        let top = (((h - 64.0) * 0.5) - 102.0)
-            .max(105.0)
-            .max(80.0 + warning_height + 12.0);
+        let failure = self.welcome_failure();
+        let layout = welcome_layout(&painter, rect, warning_height, failure.as_ref());
+        let top = layout.top;
+        let left = (rect.width() * 0.10).max(62.0);
         painter.text(
             Pos2::new(left - 1.0, top),
             Align2::LEFT_TOP,
@@ -2199,43 +2740,16 @@ impl MuranApp {
             theme::ui(13.0),
             theme::MUTED,
         );
-        let choose = Rect::from_min_size(Pos2::new(left, top + 158.0), Vec2::new(182.0, 38.0));
-        if widgets::button(
-            ui,
-            choose,
-            "welcome-choose",
-            "选择文件夹",
-            ButtonKind::Primary,
-            true,
-        )
-        .clicked()
-        {
-            match self.runtime.choose_folder() {
-                Ok(next) => {
-                    self.snapshot = next;
-                    self.screen = Screen::Room;
-                }
-                Err(e) => self.error(e),
-            }
-        }
-        let scores =
-            Rect::from_min_size(Pos2::new(left + 196.0, top + 158.0), Vec2::new(142.0, 38.0));
-        if widgets::button(
-            ui,
-            scores,
-            "welcome-scores",
-            "浏览开放古典",
-            ButtonKind::Ghost,
-            true,
-        )
-        .clicked()
-        {
-            self.screen = Screen::Scores;
+        match draw_welcome_interactions(ui, &layout) {
+            Some(WelcomeAction::Choose) => self.welcome_choose_folder(),
+            Some(WelcomeAction::Retry) => self.welcome_retry(),
+            Some(WelcomeAction::Scores) => self.screen = Screen::Scores,
+            None => {}
         }
 
         // Native brand vignette: a warm paper moon behind layered curtains.
-        let center = Pos2::new(w * 0.73, h * 0.44);
-        let panel = Rect::from_center_size(center, Vec2::splat((h * 0.53).min(395.0)));
+        let panel = welcome_vignette_panel(rect);
+        let center = panel.center();
         theme::shadow(&painter, panel, 18.0, 38.0, 0.50);
         painter.rect_filled(panel, 18.0, Color32::from_rgb(30, 26, 36));
         let panel_clip = painter.with_clip_rect(panel.shrink(1.0));
@@ -2527,17 +3041,25 @@ impl MuranApp {
             }
             Shortcut::Rescan => match self.runtime.rescan() {
                 Ok(next) => {
+                    let has_library = next.library.is_some();
                     let playback_error = next.playback.error.clone();
                     self.snapshot = next;
                     self.pages.expanded_work = None;
                     self.pages.art_page = 0;
+                    self.welcome_recovery
+                        .retried(has_library, playback_error.is_some());
                     if let Some(error) = playback_error {
                         self.error(error);
                     } else {
                         self.notice("已重新扫描。");
                     }
                 }
-                Err(error) => self.error(error),
+                Err(error) => {
+                    self.refresh();
+                    self.welcome_recovery
+                        .retry_failed(&error, self.snapshot.playback.error.as_deref());
+                    self.error(error);
+                }
             },
             Shortcut::StepWork(direction) => {
                 let Some(library) = &self.snapshot.library else {
@@ -2587,8 +3109,17 @@ impl MuranApp {
             Shortcut::OpenLibrary => self.screen = Screen::Library,
             Shortcut::OpenHelp => self.shortcuts_help.open(ctx),
             Shortcut::ChooseFolder => match self.runtime.choose_folder() {
-                Ok(next) => self.snapshot = next,
-                Err(error) => self.error(error),
+                Ok(next) => {
+                    let resolved = chosen_snapshot_resolves(self.snapshot.root.as_deref(), &next);
+                    self.snapshot = next;
+                    self.welcome_recovery.chosen(resolved);
+                }
+                Err(error) => {
+                    self.refresh();
+                    self.welcome_recovery
+                        .choose_failed(&error, self.snapshot.playback.error.as_deref());
+                    self.error(error);
+                }
             },
             Shortcut::RetryPlayback => {
                 if self.snapshot.playback.phase == "error" {
@@ -2717,6 +3248,12 @@ impl eframe::App for MuranApp {
             return;
         }
         self.ensure_window_shell();
+        if self.activation.requested() {
+            // A later launch of this same native app signals us instead of
+            // showing a notice it cannot use to recover a hidden window.
+            // Tauri does the same for a second launch.
+            self.restore_main(ctx);
+        }
         let events = self.window_shell.poll(self.window_mode);
         if events.quit {
             self.begin_exit(ctx, ExitTrigger::TrayQuit);
@@ -2749,13 +3286,21 @@ impl eframe::App for MuranApp {
             self.notice("已收起悬浮字幕。");
         }
         self.intercept_root_close(ctx);
+        // Results of background inbox and deletion work are independent of a
+        // painted root. Consume them here so tray/sill/floating mode cannot
+        // strand a completed plan until the user restores the main window.
+        crate::pages::poll_background(self, ctx);
         if self.window_mode != WindowMode::Main {
+            // A hidden root is not a drop surface. Discard any hover/drop left
+            // by the frame that hid it instead of replaying it on restore.
+            self.window_drop.clear_transient();
             // A hidden root has no visible artwork; drop its textures rather
             // than keeping a paused animation alive behind the sill.
             self.art.clear();
             self.gravity.reset();
         }
         self.snapshot = self.runtime.snapshot();
+        self.sync_scrub();
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
@@ -2809,6 +3354,7 @@ impl eframe::App for MuranApp {
             );
         }
         self.snapshot = self.runtime.snapshot();
+        self.sync_welcome_recovery();
         if self.screen == Screen::Ripples && !self.was_ripples {
             if self.snapshot.playback.playing && self.runtime.toggle_play().is_ok() {
                 self.ripples_paused_main = true;
@@ -2821,10 +3367,11 @@ impl eframe::App for MuranApp {
             }
         }
         self.was_ripples = self.screen == Screen::Ripples;
+        self.sync_scrub();
         if self.screen != Screen::Room {
             self.gravity.reset();
         }
-        crate::pages::poll(self, ui.ctx());
+        crate::pages::poll_input(self, ui.ctx());
         let rect = ui.max_rect();
         let active_screen = self.screen;
         if active_screen != Screen::Room {
@@ -2845,6 +3392,7 @@ impl eframe::App for MuranApp {
         let content = Rect::from_min_max(Pos2::new(0.0, 64.0), rect.max);
         let help_was_open = self.shortcuts_help.is_open();
         self.global_keys(ui);
+        self.sync_scrub();
         // Keep Ripples' own P/Space/Backspace/Delete/digit keys asleep for
         // the frame *in which the sheet closes* as well: its Escape or Enter
         // event has already been consumed, but another key in the same input
@@ -2951,10 +3499,10 @@ mod room_stage_tests {
 
     #[test]
     fn minimum_window_still_fits_larger_square_art_and_caption() {
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 620.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0));
         let stage = room_stage(rect, 0.0, 1.0);
-        assert!((stage.art.width() - 388.0).abs() < 0.01);
-        assert!((stage.art.height() - 388.0).abs() < 0.01);
+        assert!((stage.art.width() - 248.0).abs() < 0.01);
+        assert!((stage.art.height() - 248.0).abs() < 0.01);
         assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
         assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
     }
@@ -2990,8 +3538,8 @@ mod room_stage_tests {
 
     #[test]
     fn supported_viewport_range_keeps_layout_inside_window() {
-        for width in [860.0, 940.0, 1040.0, 1180.0] {
-            for height in [620.0, 680.0, 720.0, 760.0] {
+        for width in [720.0, 860.0, 940.0, 1040.0, 1180.0] {
+            for height in [500.0, 620.0, 680.0, 720.0, 760.0] {
                 let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
                 let stage = room_stage(rect, 0.0, 1.0);
                 inside(stage.art, rect);
@@ -3055,16 +3603,16 @@ mod room_stage_tests {
 
     #[test]
     fn titlebar_drag_zones_leave_every_toolbar_and_chrome_button_clickable() {
-        for width in [860.0_f32, 940.0, 1040.0, 1180.0, 1600.0] {
+        for width in [720.0_f32, 860.0, 940.0, 1040.0, 1180.0, 1600.0] {
             let nav_start = chrome_nav_start(width);
+            let nav_stride = chrome_nav_stride(width);
+            let nav_inset = chrome_nav_inset(width);
+            let nav_button_size = chrome_nav_button_size(width);
             let mut buttons: Vec<Rect> = (0..CHROME_NAV_BUTTON_COUNT)
                 .map(|index| {
                     Rect::from_min_size(
-                        Pos2::new(
-                            nav_start + CHROME_NAV_BUTTON_INSET + index as f32 * CHROME_NAV_STRIDE,
-                            14.0,
-                        ),
-                        CHROME_NAV_BUTTON_SIZE,
+                        Pos2::new(nav_start + nav_inset + index as f32 * nav_stride, 14.0),
+                        nav_button_size,
                     )
                 })
                 .collect();
@@ -4286,5 +4834,581 @@ mod exit_gate_tests {
             ExitSaveOutcome::Saved
         );
         assert!(announced.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod welcome_recovery_tests {
+    use super::*;
+
+    const WELCOME_SIZES: [(f32, f32); 5] = [
+        (1180.0, 760.0),
+        (860.0, 620.0),
+        (1366.0, 768.0),
+        (860.0, 900.0),
+        (1366.0, 620.0),
+    ];
+
+    fn screen(width: f32, height: f32) -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))
+    }
+
+    fn welcome_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx
+    }
+
+    fn shape_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Debug)]
+    struct WelcomeProbe {
+        top: f32,
+        panel: Option<Rect>,
+        heading: Option<String>,
+        message: Option<String>,
+        heading_elided: bool,
+        message_elided: bool,
+        retry: Option<Rect>,
+        choose: Rect,
+        scores: Rect,
+    }
+
+    impl WelcomeProbe {
+        fn from_layout(layout: &WelcomeLayout) -> Self {
+            let recovery = layout.recovery.as_ref();
+            Self {
+                top: layout.top,
+                panel: recovery.map(|r| r.panel),
+                heading: recovery.map(|r| r.heading.text().to_owned()),
+                message: recovery.map(|r| r.message.text().to_owned()),
+                heading_elided: recovery.is_some_and(|r| r.heading.elided),
+                message_elided: recovery.is_some_and(|r| r.message.elided),
+                retry: recovery.map(|r| r.retry),
+                choose: layout.choose,
+                scores: layout.scores,
+            }
+        }
+    }
+
+    struct WelcomeFrame {
+        probe: WelcomeProbe,
+        action: Option<WelcomeAction>,
+        texts: Vec<String>,
+    }
+
+    fn welcome_frame(
+        ctx: &egui::Context,
+        rect: Rect,
+        warning_height: f32,
+        failure: Option<&WelcomeFailure>,
+        mut input: egui::RawInput,
+    ) -> WelcomeFrame {
+        input.screen_rect = Some(rect);
+        let mut probe = None;
+        let mut action = None;
+        let output = ctx.run_ui(input, |ui| {
+            let painter = ui.painter().clone();
+            let layout = welcome_layout(&painter, rect, warning_height, failure);
+            probe = Some(WelcomeProbe::from_layout(&layout));
+            action = draw_welcome_interactions(ui, &layout);
+        });
+        let texts = shape_texts(&output.shapes);
+        output.drop_without_applying_deltas();
+        WelcomeFrame {
+            probe: probe.expect("welcome layout ran"),
+            action,
+            texts,
+        }
+    }
+
+    fn welcome_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_welcome(
+        ctx: &egui::Context,
+        rect: Rect,
+        warning_height: f32,
+        failure: Option<&WelcomeFailure>,
+        pos: Pos2,
+    ) -> Option<WelcomeAction> {
+        assert!(welcome_frame(
+            ctx,
+            rect,
+            warning_height,
+            failure,
+            egui::RawInput::default()
+        )
+        .action
+        .is_none());
+        assert!(welcome_frame(
+            ctx,
+            rect,
+            warning_height,
+            failure,
+            welcome_input(vec![egui::Event::PointerMoved(pos)])
+        )
+        .action
+        .is_none());
+        assert!(
+            welcome_frame(
+                ctx,
+                rect,
+                warning_height,
+                failure,
+                welcome_input(vec![pointer_button(pos, true)])
+            )
+            .action
+            .is_none(),
+            "the press frame must not count as a click"
+        );
+        welcome_frame(
+            ctx,
+            rect,
+            warning_height,
+            failure,
+            welcome_input(vec![pointer_button(pos, false)]),
+        )
+        .action
+    }
+
+    #[test]
+    fn welcome_copy_and_recovery_state_match_the_old_page_contract() {
+        let unreachable = "这个文件夹现在不可用";
+        let failure = WelcomeFailure::folder(unreachable);
+        assert_eq!(failure.heading(), "上次的文件夹现在打不开");
+        assert_eq!(failure.message, unreachable);
+
+        let mut recovery = WelcomeRecovery::default();
+        assert_eq!(
+            recovery.failure(None),
+            None,
+            "the first welcome has no block"
+        );
+
+        // An open failure lives in the runtime snapshot and is visible on
+        // every later read while that snapshot still carries it.
+        recovery.choose_failed(unreachable, Some(unreachable));
+        assert_eq!(recovery.local, None, "the snapshot already owns this error");
+        let first = recovery
+            .failure(Some(unreachable))
+            .expect("persistent folder failure");
+        let second = recovery
+            .failure(Some(unreachable))
+            .expect("still visible on the next frame");
+        assert_eq!(first, second);
+        assert_eq!(first.heading(), "上次的文件夹现在打不开");
+        assert_eq!(first.message, unreachable);
+
+        // Ok without a new library is the native chooser's cancel path: the
+        // existing block stays, and no new failure is added.
+        recovery.chosen(false);
+        assert_eq!(recovery.failure(Some(unreachable)), Some(first.clone()));
+
+        // A real open clears the block and the snapshot error is gone too.
+        recovery.chosen(true);
+        assert_eq!(recovery.failure(None), None);
+
+        // Retry failure keeps the latest reason; retry success clears it.
+        recovery.choose_failed(unreachable, Some(unreachable));
+        recovery.retry_failed("这里还没有可播放的音频", Some("这里还没有可播放的音频"));
+        assert_eq!(recovery.local, None);
+        assert_eq!(
+            recovery
+                .failure(Some("这里还没有可播放的音频"))
+                .unwrap()
+                .message,
+            "这里还没有可播放的音频"
+        );
+        recovery.retried(false, true);
+        assert_eq!(
+            recovery.failure(Some("这里还没有可播放的音频")),
+            Some(WelcomeFailure::folder("这里还没有可播放的音频")),
+            "the snapshot error is still shown after the retry"
+        );
+        assert_eq!(recovery.failure(None), None, "a clean snapshot clears it");
+
+        // A chooser refusal that never reaches PlaybackView::error (the
+        // incoming-transfer guard) is still persistent and has accurate copy.
+        let transfer = "收件台还有记录。先等收件入馆，或在收件台取消、清理并用「知道了」关闭卡片，再更换聆听文件夹。";
+        let mut refusal = WelcomeRecovery::default();
+        refusal.choose_failed(transfer, None);
+        let shown = refusal.failure(None).expect("block for a chooser refusal");
+        assert_eq!(shown.kind, WelcomeFailureKind::Choice);
+        assert_eq!(shown.heading(), "这次没能选择聆听文件夹");
+        assert_eq!(shown.message, transfer);
+        assert!(!shown.heading().contains("打不开"));
+        assert_eq!(
+            refusal.failure(Some(unreachable)),
+            Some(WelcomeFailure::folder(unreachable)),
+            "a runtime folder error keeps the old page's priority over a local refusal"
+        );
+        refusal.chosen(false);
+        assert_eq!(refusal.failure(None), Some(shown.clone()));
+        refusal.retried(false, false);
+        assert_eq!(
+            refusal.failure(None),
+            Some(shown.clone()),
+            "a retry that produced no new outcome must not clear the refusal"
+        );
+        refusal.retried(true, false);
+        assert_eq!(refusal.failure(None), None);
+
+        refusal.choose_failed(transfer, None);
+        refusal.library_present();
+        assert_eq!(refusal.failure(None), None);
+
+        // A read-race error from retry is local only when the snapshot did
+        // not adopt the same message; it still uses the folder heading.
+        let mut race = WelcomeRecovery::default();
+        race.retry_failed("馆藏在读取时发生了变化，请再扫描一次。", None);
+        assert_eq!(
+            race.failure(None).unwrap().heading(),
+            "上次的文件夹现在打不开"
+        );
+        race.retried(false, false);
+        assert_eq!(
+            race.failure(None),
+            None,
+            "an Ok retry resolves a local folder error"
+        );
+    }
+
+    #[test]
+    fn first_welcome_geometry_and_text_are_unchanged_without_a_failure() {
+        let ctx = welcome_context();
+
+        let rect = screen(1180.0, 760.0);
+        let frame = welcome_frame(&ctx, rect, 0.0, None, egui::RawInput::default());
+        assert!(frame.probe.panel.is_none() && frame.probe.retry.is_none());
+        assert_eq!(frame.probe.top, 246.0);
+        assert_eq!(
+            frame.probe.choose,
+            Rect::from_min_size(Pos2::new(118.0, 404.0), Vec2::new(182.0, 38.0))
+        );
+        assert_eq!(
+            frame.probe.scores,
+            Rect::from_min_size(Pos2::new(314.0, 404.0), Vec2::new(142.0, 38.0))
+        );
+        assert_eq!(
+            frame.texts,
+            vec!["选择文件夹".to_owned(), "浏览开放古典".to_owned()]
+        );
+
+        let rect = screen(860.0, 620.0);
+        let frame = welcome_frame(&ctx, rect, 0.0, None, egui::RawInput::default());
+        assert_eq!(frame.probe.top, 176.0);
+        assert_eq!(
+            frame.probe.choose,
+            Rect::from_min_size(Pos2::new(86.0, 334.0), Vec2::new(182.0, 38.0))
+        );
+
+        // A warning taller than the default gap still reserves its old top
+        // inset and never pushes the welcome actions out of the window.
+        let frame = welcome_frame(&ctx, rect, 100.0, None, egui::RawInput::default());
+        assert_eq!(frame.probe.top, 192.0);
+        assert!(frame.probe.choose.bottom() <= rect.bottom() - WELCOME_FAILURE_EDGE_GAP + 0.01);
+    }
+
+    #[test]
+    fn welcome_failure_is_visible_and_controls_stay_reachable_at_supported_sizes() {
+        let failure = WelcomeFailure::folder("这个文件夹现在不可用");
+        for (width, height) in WELCOME_SIZES {
+            let rect = screen(width, height);
+            let ctx = welcome_context();
+            let frame = welcome_frame(&ctx, rect, 0.0, Some(&failure), egui::RawInput::default());
+            assert_eq!(frame.action, None);
+            for wanted in [
+                "上次的文件夹现在打不开",
+                "这个文件夹现在不可用",
+                "再试一次",
+                "选择另一个文件夹",
+                "浏览开放古典",
+            ] {
+                assert!(
+                    frame.texts.iter().any(|text| text == wanted),
+                    "{width}x{height}: missing painted text {wanted}: {:?}",
+                    frame.texts
+                );
+            }
+            assert_eq!(
+                frame.probe.heading.as_deref(),
+                Some("上次的文件夹现在打不开")
+            );
+            assert_eq!(frame.probe.message.as_deref(), Some("这个文件夹现在不可用"));
+            assert!(!frame.probe.heading_elided);
+            assert!(
+                !frame.probe.message_elided,
+                "{width}x{height}: the normal runtime reason must stay complete"
+            );
+
+            let panel = frame.probe.panel.expect("failure panel");
+            let retry = frame.probe.retry.expect("retry hit rect");
+            let choose = frame.probe.choose;
+            let scores = frame.probe.scores;
+            assert!(
+                rect.contains_rect(panel),
+                "{width}x{height}: panel outside window"
+            );
+            assert!(rect.contains_rect(choose));
+            assert!(rect.contains_rect(scores));
+            assert!(panel.contains_rect(retry));
+            assert!(
+                panel.bottom() <= choose.top() - 8.0,
+                "{width}x{height}: panel overlaps the actions"
+            );
+            assert!(choose.right() < scores.left());
+            assert!(
+                choose.bottom() <= height - WELCOME_FAILURE_EDGE_GAP + 0.01,
+                "{width}x{height}: actions leave the window"
+            );
+            assert!(
+                choose.bottom() <= height - WELCOME_FAILURE_EDGE_GAP + 0.01,
+                "{width}x{height}: actions leave the window"
+            );
+            let vignette = welcome_vignette_panel(rect);
+            assert!(
+                panel.right() <= vignette.left() - WELCOME_FAILURE_VIGNETTE_GAP + 0.01,
+                "{width}x{height}: failure copy overlaps the brand vignette"
+            );
+            assert!(
+                panel.top() >= frame.probe.top + WELCOME_ACTIONS_TOP + 1.0,
+                "{width}x{height}: the block must sit below the tagline"
+            );
+            // egui expands hit tests by a 5 pt interaction radius. This gap
+            // keeps the two real targets disjoint after that expansion.
+            assert!(retry.bottom() + 10.0 < choose.top());
+        }
+    }
+
+    #[test]
+    fn welcome_failure_buttons_route_by_real_hits_and_default_copy_returns_on_success() {
+        let rect = screen(1180.0, 760.0);
+        let failure = WelcomeFailure::folder("这个文件夹现在不可用");
+        let probe = welcome_frame(
+            &welcome_context(),
+            rect,
+            0.0,
+            Some(&failure),
+            egui::RawInput::default(),
+        )
+        .probe;
+        let retry = probe.retry.expect("retry hit rect");
+        let choose = probe.choose;
+        let scores = probe.scores;
+        let panel = probe.panel.expect("failure panel");
+
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                retry.center()
+            ),
+            Some(WelcomeAction::Retry)
+        );
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                choose.center()
+            ),
+            Some(WelcomeAction::Choose)
+        );
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                scores.center()
+            ),
+            Some(WelcomeAction::Scores)
+        );
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                panel.center()
+            ),
+            None,
+            "the failure card body is copy, not a dismiss or action target"
+        );
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                Pos2::new(choose.left() + 20.0, probe.top + WELCOME_ACTIONS_TOP + 10.0)
+            ),
+            None,
+            "the old choose location must not retain a hit region after the actions move"
+        );
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                Some(&failure),
+                Pos2::new(choose.center().x, (panel.bottom() + choose.top()) * 0.5)
+            ),
+            None,
+            "the gap between the card and the actions belongs to neither"
+        );
+
+        // After success the block, its retry hit target and the alternate
+        // label are gone; the original welcome geometry is back.
+        let ctx = welcome_context();
+        let recovered = welcome_frame(&ctx, rect, 0.0, None, egui::RawInput::default());
+        assert!(recovered.probe.panel.is_none());
+        assert!(recovered.probe.retry.is_none());
+        assert_eq!(
+            recovered.texts,
+            vec!["选择文件夹".to_owned(), "浏览开放古典".to_owned()]
+        );
+        assert_eq!(recovered.probe.choose.top(), recovered.probe.top + 158.0);
+        assert_eq!(
+            click_welcome(
+                &welcome_context(),
+                rect,
+                0.0,
+                None,
+                recovered.probe.choose.center()
+            ),
+            Some(WelcomeAction::Choose)
+        );
+    }
+
+    #[test]
+    fn welcome_failure_persists_across_frames_until_a_folder_opens() {
+        let rect = screen(1180.0, 760.0);
+        let error = "这个文件夹现在不可用";
+        let mut recovery = WelcomeRecovery::default();
+        let ctx = welcome_context();
+
+        let first_failure = recovery
+            .failure(Some(error))
+            .expect("the snapshot error is visible");
+        let first = welcome_frame(
+            &ctx,
+            rect,
+            0.0,
+            Some(&first_failure),
+            egui::RawInput::default(),
+        );
+        let second = welcome_frame(
+            &ctx,
+            rect,
+            0.0,
+            Some(&first_failure),
+            egui::RawInput::default(),
+        );
+        assert!(first
+            .texts
+            .iter()
+            .any(|text| text == "上次的文件夹现在打不开"));
+        assert_eq!(
+            first.texts, second.texts,
+            "the block is painted on the next frame"
+        );
+        assert_eq!(first.probe.choose, second.probe.choose);
+
+        // Cancel is not success: the persistent block stays unchanged.
+        recovery.chosen(false);
+        let still = recovery
+            .failure(Some(error))
+            .expect("cancel keeps the failure");
+        let third = welcome_frame(&ctx, rect, 0.0, Some(&still), egui::RawInput::default());
+        assert_eq!(third.texts, first.texts);
+
+        // Real success: no library error in the fresh snapshot and the block
+        // (plus the alternate choose label) is gone.
+        recovery.chosen(true);
+        assert_eq!(recovery.failure(None), None);
+        let cleared = welcome_frame(&ctx, rect, 0.0, None, egui::RawInput::default());
+        assert!(cleared.probe.panel.is_none());
+        assert!(cleared
+            .texts
+            .iter()
+            .all(|text| text != "上次的文件夹现在打不开"
+                && text != "再试一次"
+                && text != "选择另一个文件夹"));
+        assert_eq!(
+            cleared.texts,
+            vec!["选择文件夹".to_owned(), "浏览开放古典".to_owned()]
+        );
+        assert_eq!(
+            cleared.probe.choose.top(),
+            cleared.probe.top + WELCOME_ACTIONS_TOP
+        );
+    }
+
+    #[test]
+    fn welcome_long_failure_and_warning_stay_bounded_without_hiding_the_reason_start() {
+        let long = format!(
+            "这个文件夹现在不可用。{}",
+            "系统返回：设备没有响应。".repeat(100)
+        );
+        let failure = WelcomeFailure::folder(&long);
+        for (width, height) in [(860.0, 620.0), (1180.0, 760.0)] {
+            let rect = screen(width, height);
+            let ctx = welcome_context();
+            let warning_height = 100.0;
+            let frame = welcome_frame(
+                &ctx,
+                rect,
+                warning_height,
+                Some(&failure),
+                egui::RawInput::default(),
+            );
+            let probe = &frame.probe;
+            let panel = probe.panel.expect("long failure layout");
+            assert!(
+                probe.top >= 80.0 + warning_height + 12.0,
+                "{width}x{height}: the storage warning still reserves its top space"
+            );
+            assert!(rect.contains_rect(panel));
+            assert!(panel.bottom() <= probe.choose.top() - 8.0);
+            assert!(probe.choose.bottom() <= height - WELCOME_FAILURE_EDGE_GAP + 0.01);
+            assert!(probe
+                .message
+                .as_deref()
+                .unwrap()
+                .starts_with("这个文件夹现在不可用。"));
+            assert!(
+                probe.message_elided,
+                "{width}x{height}: an oversized OS reason ends with an explicit omission mark"
+            );
+            assert_eq!(probe.heading.as_deref(), Some("上次的文件夹现在打不开"));
+            assert!(frame.texts.iter().any(|text| text == "再试一次"));
+            assert!(frame.texts.iter().any(|text| text == "选择另一个文件夹"));
+        }
     }
 }

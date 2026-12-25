@@ -14,8 +14,8 @@ bundler.
 - the native workflow and the pinned release tooling in this directory.
 
 The snapshot in this candidate is the exact tracked export of upstream native
-commit `8a60694ffd4b86393adc082ef316219f6f675a7b` (the source reviewed for
-R26). It includes `src-tauri/`, because the native Rust binary source-includes
+commit `fced1c571fdff31d659670c189f2c39318984036` (the R26 closure candidate).
+It includes `src-tauri/`, because the native Rust binary source-includes
 modules from there. Exported build trees, logs and other untracked files are
 not part of the snapshot. The native workflow only addresses `native/`; it
 does not read the legacy Tauri manifest at the repository root.
