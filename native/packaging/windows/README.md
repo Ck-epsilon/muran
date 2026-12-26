@@ -45,11 +45,32 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 
 ## 已验证范围
 
-`r26\installer-compile-smoke.log` 与 `r26\installer-smoke-test.exe` 记录测试模式编译成功。
-用 `/DMURAN_TEST_MODE` 将注册表和快捷方式改写到隔离位置后，真实运行验证了：静默全新
-安装、同目录再次更新（生成 `.previous`、无残留 `.update.exe`）、静默卸载（移除产品
-文件与测试注册项，保留非产品文件），并复核真实 HKCU「幕间」登记仍是原来的 1.3.0。
+本轮许可复核编译的是启用 `/DMURAN_TEST_MODE` 的未签名 test-mode 安装器，附带开发调试
+payload，不是正式发行包。2026-12-26 的隔离运行验证了：
 
-尚未验证：在隔离 Windows VM 中从真实旧 Tauri 自动迁移、原生旧版→新版重启后的完整
-升级、失败中断后的手动/自动回滚、长时间占锁和 SmartScreen 提示。测试模式的隔离路径
-不能替代这些验收。
+- 静默首装：安装目录只有 `muran.exe`、`uninstall.exe` 和 adopted MITNC 的
+  `LICENSE.txt`。测试模式使用隔离登记和快捷方式；只读复核本机已安装的真实 1.21.2，
+  其显示版本与 exe 哈希没有被这次测试改动。
+- 同目录同版本重装：活动程序与 `muran.exe.previous`、活动许可与
+  `LICENSE.txt.previous` 分别同哈希，许可均为 adopted 字节，无残留 `LICENSE.txt.new`
+  或 `muran.update.exe`。此测试的旧、新 exe 本来就是同一字节。
+- 静默卸载：隔离目录、测试快捷方式与测试登记清除，真实 1.21.2 的显示版本和 exe 哈希
+  仍不变。
+- 只读共享占用活动 `LICENSE.txt` 后静默重装：安装器已经写出新 exe 和卸载器，随后在
+  许可改名处失败并显示未写入完成。旧 exe、被替成可辨认标记的旧许可字节均原样保留，
+  `.new`、`.previous`、incoming 已清除。本例没有进入“旧许可已改名成功、随后新许可
+  改名失败”的恢复分支；新增卸载器没有备份或恢复，而且旧、新卸载器在此同版本测试中
+  本来就同字节，不能从最终哈希断言它被重置。
+- 只读共享占用旧 `uninstall.exe` 后静默重装：`WriteUninstaller` 失败并显示同一恢复
+  提示，旧 exe 与旧许可字节原样保留，临时副本清除。
+
+本轮未注入：向 `.new` 写入新许可本身失败；旧许可改名成功后新许可改名失败及其恢复
+再次失败；卸载时活动 `LICENSE.txt` 被占用，或 `.new`／`.previous` 删除失败。卸载器
+只在活动许可仍存在时提示，辅助副本删除后未再检查；许可提交成功后的快捷方式、登记
+写入失败也不回滚。这些是受限许可提交的边界，不是整个安装过程的事务保证。
+
+尚未验证：在隔离 Windows VM 中从真实旧 Tauri 自动迁移、原生旧版到新版的跨版本升级、
+旧新字节不同的失败升级、真实签名包与更新链、长期占锁和 SmartScreen。测试模式的隔离
+路径不能替代正式发布验收。首轮复核前 `r26\installer-compile-smoke.log` 与
+`r26\installer-smoke-test.exe` 的旧测试记录已被本轮候选与证据替代，不得用于说明当前
+安装器的验证范围。

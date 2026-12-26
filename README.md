@@ -52,7 +52,11 @@ npm run build
 npx tauri build
 ```
 
-开发调试用 `npx tauri dev`。Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --lib`。正式安装包与更新签名位于 `src-tauri/target/release/bundle/nsis/`；本地生成更新产物前，需按 [架构与验证](docs/架构与验证.md) 设置签名密钥环境变量。不要把私钥、密码或 `.env` 提交到仓库。
+开发调试用 `npx tauri dev`。上述命令与旧 Tauri 配置只用于复现和留档，**不是本次原生候选的
+构建步骤，这样生成的旧安装器不包含本次 adopted MITNC 副本，不得作为候选发布件分发**。
+Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --lib`。旧栈的本地
+安装包与更新签名位于 `src-tauri/target/release/bundle/nsis/`；本地生成旧栈更新产物前，需按
+[架构与验证](docs/架构与验证.md) 设置签名密钥环境变量。不要把私钥、密码或 `.env` 提交到仓库。
 
 ## 发布
 

@@ -46,10 +46,14 @@ pins their SHA-256 to the exact adopted MITNC-1.0 bytes
 the five updater bundle assets. It rejects an active legacy
 `.github/workflows/release.yml` and requires the old Tauri workflow to remain
 under the non-executable `.github/workflows/legacy-tauri-release.yml.disabled`
-name. The installer checks require staging as `LICENSE.txt.new`, committing
-the staged file as `LICENSE.txt` only after the payload and uninstaller, and
-removing its copies on uninstall. These are pinned static input checks, not a
-substitute for building the candidate and exercising the installer.
+name. This is a guard against restoring that exact path, not a repository-wide
+workflow policy; a changed or additional publishing workflow needs review. The
+installer checks pin required literal anchors: staging as
+`LICENSE.txt.new`, a single staged-license commit after the
+`WriteUninstaller` call text, and uninstall deletion strings. They do not parse
+NSIS control flow, prove branch reachability, or verify all ordering and
+cleanup behavior. These are static input guards, not a substitute for building
+the candidate and exercising the installer.
 
 It also checks that the vendored updater public key is the exact text embedded
 by `native/src/update/verify.rs`, is an Ed25519 minisign key, and has the

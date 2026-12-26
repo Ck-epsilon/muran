@@ -111,6 +111,16 @@ if (-not $installerScript.Contains('File "/oname=$INSTDIR\LICENSE.txt.new" "${LI
 if (-not $installerScript.Contains('Rename "$INSTDIR\LICENSE.txt.new" "$INSTDIR\LICENSE.txt"')) {
     throw 'installer.nsi must commit the staged LICENSE.txt.new only after the executable and uninstaller succeed.'
 }
+$uninstallerWriteMarker = 'WriteUninstaller "${UNINSTALLER}"'
+$licenseCommitMarker = 'Rename "$INSTDIR\LICENSE.txt.new" "$INSTDIR\LICENSE.txt"'
+$uninstallerWriteIndex = $installerScript.IndexOf($uninstallerWriteMarker, [StringComparison]::Ordinal)
+$licenseCommitIndex = $installerScript.IndexOf($licenseCommitMarker, [StringComparison]::Ordinal)
+if ($uninstallerWriteIndex -lt 0 -or $licenseCommitIndex -le $uninstallerWriteIndex) {
+    throw 'installer.nsi must commit the staged LICENSE.txt.new only after WriteUninstaller has succeeded.'
+}
+if ($installerScript.IndexOf($licenseCommitMarker, $licenseCommitIndex + 1, [StringComparison]::Ordinal) -ge 0) {
+    throw 'installer.nsi must contain exactly one committed LICENSE.txt.new rename.'
+}
 if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt.previous"')) {
     throw 'installer.nsi must remove its previous LICENSE.txt backup on uninstall.'
 }
