@@ -16,44 +16,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Frontend and Rust checks
+  native:
+    name: Native checks
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
-      - name: Cache Rust build dependencies
+      - name: Cache native Rust build dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: "native -> target"
 
-      - name: Install locked JavaScript dependencies
-        run: npm ci
-
-      - name: Test postcard layout and relief math
-        run: npm test
-
-      - name: Build frontend and type-check
-        run: npm run build
-
-      - name: Check Rust formatting and unit tests
-        working-directory: src-tauri
+      - name: Check Rust formatting
+        working-directory: native
         shell: pwsh
-        run: |
-          cargo fmt --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --lib --locked -- --test-threads=1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        run: cargo fmt --all -- --check
+
+      - name: Run locked tests
+        working-directory: native
+        shell: pwsh
+        run: cargo test --locked -- --test-threads=1
+
+      - name: Run updater-feature tests
+        working-directory: native
+        shell: pwsh
+        run: cargo test --locked --features native-updater -- --test-threads=1
