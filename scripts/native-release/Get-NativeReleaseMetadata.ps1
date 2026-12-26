@@ -85,7 +85,7 @@ foreach ($requiredLicenseText in @('MIT + NO CLAUDE License (MITNC-1.0)', 'SPDX-
 }
 
 $noticesBytes = [IO.File]::ReadAllBytes($noticesPath)
-$adoptedNoticesSha256 = '959748ac8d8b55fd5ca7806b0efb20c9b5bbb2f676607ea1e384c13eb67a3b3f'
+$adoptedNoticesSha256 = 'a5147dd7888414fb4a9d7abba42f1e46cbd318789416b387ac6337b59d6401ac'
 $adoptedNoticesLength = 3048673
 $noticesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($noticesBytes)).ToLowerInvariant()
 if ($noticesBytes.Length -ne $adoptedNoticesLength -or $noticesSha256 -cne $adoptedNoticesSha256) {
