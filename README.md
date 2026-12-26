@@ -2,19 +2,20 @@
 
 把插画、字幕与声音留在一个安静的房间里。面向 Windows x64 的桌面聆听室：界面用 React，播放、文件读取与内容校验都在本机 Rust 进程里完成。可以从收件台选一种公开音质，把所选音频连同整部作品的公开插画、文字资料和每首至多一份匹配字幕收进当前聆听文件夹；也可以翻开 **开放古典**，把一整张开放录音请到自己的馆藏里。
 
-> **发布状态。** 2026-12-26 已正式发布 Windows x64 原生版
-> [`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)：
-> 签名安装器、校验信息、`latest-native.json` 及为旧客户端保留的 `latest.json` 共五个
-> 公开资产。原生版从该版本起随包交付 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。
+> **发布状态。** 1.21.5 候选已登记；正式状态、资产与发布轮次以 [发布记录](RELEASE.md)
+> 为准。上一正式 Windows x64 原生版是
+> [`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)。
+> 1.21.5 候选修复聆听室画片 16:10 固定画框（非 16:10 源图居中裁切，不拉伸）、
+> 写权限恢复后旧保存失败告警不消失，以及大尺寸静态 PNG 画片被动画探针误拒。
+> 原生版从 1.21.4 起随包交付 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。
 > 旧 Tauri 2 应用、v1.4.0 等历史发布及其更新源保持原样。原生版的构建和验收见
 > [原生 Windows 打包说明](native/packaging/windows/README.md)、
 > [原生发布工具](scripts/native-release/README.md) 和[发布记录](RELEASE.md)。
 
 ## 安装与打开
 
-原生 1.21.4 的正式安装器是
-[该 Release 的](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)
-`Muran-Native_1.21.4_x64-setup.exe`。下载后双击安装，再从开始菜单打开 **幕间**。它按当前
+1.21.5 候选的安装器名为 `Muran-Native_1.21.5_x64-setup.exe`（正式发布状态见
+[发布记录](RELEASE.md)）。下载后双击安装，再从开始菜单打开 **幕间**。它按当前
 Windows 用户安装到 `%LOCALAPPDATA%\幕间`，沿用「幕间」卸载登记名，不需要管理员权限。
 它由原生更新器的 minisign 兼容签名保护，但没有 Windows Authenticode 证书，首次手动运行
 可能显示未知发布者。
@@ -63,7 +64,7 @@ npx tauri build
 ```
 
 开发调试用 `npx tauri dev`。上述命令与旧 Tauri 配置只用于复现和留档，**不是已发布的
-原生 1.21.4 的构建步骤；这样生成的旧安装器不包含 adopted MITNC 副本，不得当作原生
+原生版 1.21.4 及之后的构建步骤；这样生成的旧安装器不包含 adopted MITNC 副本，不得当作原生
 发布件分发**。
 Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --lib`。旧栈的本地
 安装包与更新签名位于 `src-tauri/target/release/bundle/nsis/`；本地生成旧栈更新产物前，需按

@@ -36,6 +36,11 @@ pub struct ActivationWatch {
 }
 
 impl ActivationWatch {
+    #[cfg(test)]
+    pub(crate) fn inert_for_test() -> Self {
+        Self { event: 0 }
+    }
+
     /// Consume one pending second-launch request without blocking.
     pub fn requested(&self) -> bool {
         unsafe { WaitForSingleObject(self.event as HANDLE, 0) == WAIT_OBJECT_0 }

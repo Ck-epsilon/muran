@@ -161,11 +161,7 @@ fn probe_file_with_limits(path: &str, fit: Fit, limits: &DecodeLimits) -> Decode
         return DecodedArt::Rejected;
     }
     if metadata.len() > limits.max_file_bytes {
-        return if file_looks_animated(path) {
-            DecodedArt::Rejected
-        } else {
-            DecodedArt::NotAnimated
-        };
+        return probe_oversized_file(path);
     }
     let Ok(file) = File::open(path) else {
         return DecodedArt::Rejected;
@@ -179,13 +175,19 @@ fn probe_file_with_limits(path: &str, fit: Fit, limits: &DecodeLimits) -> Decode
         return DecodedArt::Rejected;
     }
     if bytes.len() as u64 > limits.max_file_bytes {
-        return if file_looks_animated(path) {
-            DecodedArt::Rejected
-        } else {
-            DecodedArt::NotAnimated
-        };
+        return probe_oversized_file(path);
     }
     probe_bytes_with_limits(&bytes, fit, limits, Instant::now())
+}
+
+fn probe_oversized_file(path: &str) -> DecodedArt {
+    match file_animation_header(path) {
+        AnimationHeader::NoAnimation => DecodedArt::NotAnimated,
+        // An exhausted or failed scan cannot authorize bypassing the
+        // animation file-size bound. Only a definite still may use the
+        // ordinary static decoder without bringing the whole file in memory.
+        AnimationHeader::Animated | AnimationHeader::Unknown => DecodedArt::Rejected,
+    }
 }
 
 fn probe_bytes_with_limits(
@@ -266,14 +268,31 @@ fn decode_png(
     limits: &DecodeLimits,
     started: Instant,
 ) -> Result<Option<AnimationClip>, ()> {
-    let decoder =
-        PngDecoder::with_limits(Cursor::new(bytes), decoder_limits(limits)).map_err(|_| ())?;
-    let (width, height) = decoder.dimensions();
-    if !source_dimensions_are_bounded(width, height, limits) {
-        return Err(());
+    // A still PNG is decoded by the ordinary artwork path regardless of its
+    // resolution. Apply the animation bounds only after the container says
+    // there are multiple APNG frames to decode.
+    // Every PNG chunk consumes at least 12 bytes, so this scan budget covers
+    // all chunks in an already loaded (bounded) file exactly once.
+    let header = png_animation_header(&mut Cursor::new(bytes), bytes.len() / 12 + 1);
+    if header == AnimationHeader::NoAnimation {
+        return Ok(None);
     }
+    // While identifying an animation, retain the allocation bound but not the
+    // animated source-size bound: a still must be allowed back to its normal
+    // static decoder before those animation limits are applied.
+    let mut inspection = decoder_limits(limits);
+    inspection.max_image_width = None;
+    inspection.max_image_height = None;
+    let decoder = PngDecoder::with_limits(Cursor::new(bytes), inspection).map_err(|_| ())?;
+    let (width, height) = decoder.dimensions();
     if !decoder.is_apng().map_err(|_| ())? {
         return Ok(None);
+    }
+    if header != AnimationHeader::Animated {
+        return Err(());
+    }
+    if !source_dimensions_are_bounded(width, height, limits) {
+        return Err(());
     }
     let decoder = decoder.apng().map_err(|_| ())?;
     let plays = plays_from(decoder.loop_count());
@@ -294,12 +313,12 @@ fn decode_webp(
     started: Instant,
 ) -> Result<Option<AnimationClip>, ()> {
     let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| ())?;
+    if !decoder.has_animation() {
+        return Ok(None);
+    }
     let (width, height) = decoder.dimensions();
     if !source_dimensions_are_bounded(width, height, limits) {
         return Err(());
-    }
-    if !decoder.has_animation() {
-        return Ok(None);
     }
     let plays = plays_from(decoder.loop_count());
     let clip = collect_clip(decoder, fit, limits, started, width, height, plays)?;
@@ -434,9 +453,9 @@ fn transform_frame(
 
 /// Oversized candidates are not decoded. This reads only headers/chunk
 /// envelopes to tell an animation apart from an oversized ordinary still.
-fn file_looks_animated(path: &str) -> bool {
+fn file_animation_header(path: &str) -> AnimationHeader {
     let Ok(mut file) = File::open(path) else {
-        return false;
+        return AnimationHeader::Unknown;
     };
     let mut prefix = [0u8; 16];
     let mut read = 0;
@@ -444,19 +463,19 @@ fn file_looks_animated(path: &str) -> bool {
         match file.read(&mut prefix[read..]) {
             Ok(0) => break,
             Ok(count) => read += count,
-            Err(_) => return false,
+            Err(_) => return AnimationHeader::Unknown,
         }
     }
     if is_gif(&prefix[..read]) {
-        return true;
+        return AnimationHeader::Animated;
     }
     if read >= 8 && &prefix[..8] == PNG_SIGNATURE {
-        return oversized_png_is_animated(&mut file);
+        return png_animation_header(&mut file, MAX_HEADER_SCAN_CHUNKS);
     }
     if read >= 12 && is_webp(&prefix[..read]) {
-        return oversized_webp_is_animated(&mut file);
+        return webp_animation_header(&mut file);
     }
-    false
+    AnimationHeader::NoAnimation
 }
 
 /// Whether a file can be animated without decoding all of its pixels. Static
@@ -464,83 +483,125 @@ fn file_looks_animated(path: &str) -> bool {
 /// return true so the artwork cache can pace their (potentially expensive)
 /// synchronous first decode.
 pub(crate) fn may_be_animated(path: &str) -> bool {
-    file_looks_animated(path)
+    // This only paces work. An uncertain result takes the paced route; the
+    // decoder probe above remains responsible for the actual accept/reject.
+    file_animation_header(path) != AnimationHeader::NoAnimation
 }
 
-fn oversized_png_is_animated(file: &mut File) -> bool {
-    if file.seek(SeekFrom::Start(8)).is_err() {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnimationHeader {
+    Animated,
+    NoAnimation,
+    Unknown,
+}
+
+const MAX_HEADER_SCAN_CHUNKS: usize = 100_000;
+
+fn png_animation_header<R: Read + Seek>(reader: &mut R, max_scan_chunks: usize) -> AnimationHeader {
+    if reader.seek(SeekFrom::Start(8)).is_err() {
+        return AnimationHeader::Unknown;
     }
-    for _ in 0..100_000 {
+    let mut accepted_single_frame = false;
+    for _ in 0..max_scan_chunks {
         let mut header = [0u8; 8];
-        if file.read_exact(&mut header).is_err() {
-            return false;
+        if reader.read_exact(&mut header).is_err() {
+            return AnimationHeader::Unknown;
         }
         let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         let kind = &header[4..8];
         if kind == b"acTL" {
             if length < 8 {
-                return false;
+                return AnimationHeader::Unknown;
             }
             let mut data = [0u8; 8];
-            if file.read_exact(&mut data).is_err() {
-                return false;
+            if reader.read_exact(&mut data).is_err() {
+                return AnimationHeader::Unknown;
             }
-            return u32::from_be_bytes([data[0], data[1], data[2], data[3]]) > 1;
+            if accepted_single_frame {
+                // The real decoder rejects a second acTL after accepting one.
+                return AnimationHeader::Unknown;
+            }
+            let frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            let plays = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            // These are the ignored-chunk conditions in png 0.18.1's
+            // parse_actl. An ignored acTL does not describe the animation;
+            // a later valid one still can.
+            if frames != 0 && frames <= 0x7fff_ffff && plays <= 0x7fff_ffff {
+                if frames > 1 {
+                    return AnimationHeader::Animated;
+                }
+                // Keep looking through IDAT: a second acTL would be a
+                // duplicate the real decoder rejects, not a still.
+                accepted_single_frame = true;
+            }
+            let rest = i64::from(length) - 8 + 4;
+            if reader.seek(SeekFrom::Current(rest)).is_err() {
+                return AnimationHeader::Unknown;
+            }
+            continue;
         }
         if kind == b"IDAT" || kind == b"IEND" {
-            return false;
+            return AnimationHeader::NoAnimation;
         }
         let skip = i64::from(length) + 4;
-        if file.seek(SeekFrom::Current(skip)).is_err() {
-            return false;
+        if reader.seek(SeekFrom::Current(skip)).is_err() {
+            return AnimationHeader::Unknown;
         }
     }
-    false
+    // Exhausting the cheap scan is not proof that the PNG is still. Hand the
+    // file to the bounded decoder instead of silently bypassing APNG limits.
+    AnimationHeader::Unknown
 }
 
-fn oversized_webp_is_animated(file: &mut File) -> bool {
+fn webp_animation_header(file: &mut File) -> AnimationHeader {
     if file.seek(SeekFrom::Start(12)).is_err() {
-        return false;
+        return AnimationHeader::Unknown;
     }
-    for _ in 0..100_000 {
+    for _ in 0..MAX_HEADER_SCAN_CHUNKS {
         let mut header = [0u8; 8];
-        if file.read_exact(&mut header).is_err() {
-            return false;
+        let mut first = [0u8; 1];
+        match file.read(&mut first) {
+            Ok(0) => return AnimationHeader::NoAnimation,
+            Ok(1) => header[0] = first[0],
+            Ok(_) | Err(_) => return AnimationHeader::Unknown,
+        }
+        if file.read_exact(&mut header[1..]).is_err() {
+            return AnimationHeader::Unknown;
         }
         // RIFF chunks put the four-character code before the little-endian
         // size (unlike PNG's size-then-type envelope).
         let kind = &header[0..4];
         let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         if kind == b"ANIM" || kind == b"ANMF" {
-            return true;
+            return AnimationHeader::Animated;
         }
         if kind == b"VP8X" {
             let mut flags = [0u8; 1];
             if file.read_exact(&mut flags).is_err() {
-                return false;
+                return AnimationHeader::Unknown;
             }
             if flags[0] & 0x02 != 0 {
-                return true;
+                return AnimationHeader::Animated;
             }
             let remaining = i64::from(length) - 1 + i64::from(length & 1);
             if remaining < 0 || file.seek(SeekFrom::Current(remaining)).is_err() {
-                return false;
+                return AnimationHeader::Unknown;
             }
             continue;
         }
         let skip = i64::from(length) + i64::from(length & 1);
         if file.seek(SeekFrom::Current(skip)).is_err() {
-            return false;
+            return AnimationHeader::Unknown;
         }
     }
-    false
+    AnimationHeader::Unknown
 }
 
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
     use image::codecs::gif::{GifEncoder, Repeat};
+    use image::codecs::png::PngEncoder;
     use image::codecs::webp::WebPEncoder;
     use image::{ExtendedColorType, Frame, ImageEncoder, Rgba, RgbaImage};
     use std::path::{Path, PathBuf};
@@ -698,6 +759,32 @@ pub(crate) mod fixtures {
         )
     }
 
+    pub fn png_with_leading_ancillary_chunks(original: &[u8], count: usize) -> Vec<u8> {
+        let split = 8 + 12 + 13;
+        assert_eq!(&original[12..16], b"IHDR");
+        assert_eq!(&original[8..12], &13u32.to_be_bytes()[..]);
+        let mut out = Vec::with_capacity(original.len() + count * 12);
+        out.extend_from_slice(&original[..split]);
+        for _ in 0..count {
+            png_chunk(&mut out, b"ruSt", &[]);
+        }
+        out.extend_from_slice(&original[split..]);
+        out
+    }
+
+    pub fn png_with_leading_actl(original: &[u8], frames: u32, plays: u32) -> Vec<u8> {
+        let split = 8 + 12 + 13;
+        assert_eq!(&original[12..16], b"IHDR");
+        let mut out = Vec::with_capacity(original.len() + 20);
+        out.extend_from_slice(&original[..split]);
+        let mut data = Vec::new();
+        data.extend_from_slice(&frames.to_be_bytes());
+        data.extend_from_slice(&plays.to_be_bytes());
+        png_chunk(&mut out, b"acTL", &data);
+        out.extend_from_slice(&original[split..]);
+        out
+    }
+
     pub fn apng_finite() -> Vec<u8> {
         apng_bytes(
             &[
@@ -735,6 +822,62 @@ pub(crate) mod fixtures {
             )
             .unwrap();
         out
+    }
+
+    pub fn high_resolution_still(encoder: StillEncoder) -> Vec<u8> {
+        let image = solid(2560, 1920, [90, 130, 190, 255]);
+        let mut out = Vec::new();
+        match encoder {
+            StillEncoder::Png => PngEncoder::new(&mut out)
+                .write_image(
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
+                    ExtendedColorType::Rgba8,
+                )
+                .unwrap(),
+            StillEncoder::Webp => WebPEncoder::new_lossless(&mut out)
+                .write_image(
+                    image.as_raw(),
+                    image.width(),
+                    image.height(),
+                    ExtendedColorType::Rgba8,
+                )
+                .unwrap(),
+        }
+        out
+    }
+
+    pub fn high_resolution_single_frame_apng() -> Vec<u8> {
+        let original = high_resolution_still(StillEncoder::Png);
+        let (width, height) = (2560u32, 1920u32);
+        let mut apng_chunks = Vec::new();
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&1u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        png_chunk(&mut apng_chunks, b"acTL", &actl);
+        let mut fctl = Vec::new();
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&width.to_be_bytes());
+        fctl.extend_from_slice(&height.to_be_bytes());
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&0u32.to_be_bytes());
+        fctl.extend_from_slice(&1u16.to_be_bytes());
+        fctl.extend_from_slice(&1000u16.to_be_bytes());
+        fctl.extend_from_slice(&[0, 0]);
+        png_chunk(&mut apng_chunks, b"fcTL", &fctl);
+        let split = 8 + 12 + 13;
+        let mut out = Vec::with_capacity(original.len() + apng_chunks.len());
+        out.extend_from_slice(&original[..split]);
+        out.extend_from_slice(&apng_chunks);
+        out.extend_from_slice(&original[split..]);
+        out
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum StillEncoder {
+        Png,
+        Webp,
     }
 
     fn three_byte(out: &mut Vec<u8>, value: u32) {
@@ -1044,6 +1187,93 @@ mod tests {
     }
 
     #[test]
+    fn high_resolution_stills_stay_on_the_static_route() {
+        let mut high_resolution_png = None;
+        for encoder in [StillEncoder::Png, StillEncoder::Webp] {
+            let bytes = high_resolution_still(encoder);
+            assert!(matches!(
+                default_probe(&bytes, Fit::Square(128)),
+                DecodedArt::NotAnimated
+            ));
+            let preview =
+                crate::relief::square_preview(&bytes, 128).expect("the real still must decode");
+            assert_eq!((preview.0, preview.1), (128, 128));
+            if matches!(encoder, StillEncoder::Png) {
+                high_resolution_png = Some(bytes);
+            }
+        }
+        let high_resolution_png = high_resolution_png.unwrap();
+        let chunk_heavy_still = png_with_leading_ancillary_chunks(&high_resolution_png, 100_000);
+        let single_frame_apng = high_resolution_single_frame_apng();
+        let chunk_heavy_single_frame =
+            png_with_leading_ancillary_chunks(&single_frame_apng, 100_000);
+        for bytes in [
+            &chunk_heavy_still,
+            &single_frame_apng,
+            &chunk_heavy_single_frame,
+        ] {
+            assert!(matches!(
+                default_probe(bytes, Fit::Square(128)),
+                DecodedArt::NotAnimated
+            ));
+            let preview =
+                crate::relief::square_preview(bytes, 128).expect("the large still must decode");
+            assert_eq!((preview.0, preview.1), (128, 128));
+        }
+    }
+
+    #[test]
+    fn chunk_heavy_apng_never_gets_misclassified_as_static() {
+        let bytes = png_with_leading_ancillary_chunks(&apng_animation(), 100_000);
+        let DecodedArt::Animated(clip) = default_probe(&bytes, Fit::Contain(64)) else {
+            panic!("an APNG after many ancillary chunks must still be decoded");
+        };
+        assert_eq!(clip.frames.len(), 3);
+
+        let mut limited = DecodeLimits::default();
+        limited.max_source_pixels = 10;
+        assert!(matches!(
+            probe_bytes_with_limits(&bytes, Fit::Contain(64), &limited, Instant::now()),
+            DecodedArt::Rejected
+        ));
+
+        let file = TempArt::new("png", &bytes);
+        let mut lowered_file_bound = DecodeLimits::default();
+        lowered_file_bound.max_file_bytes = bytes.len() as u64 - 1;
+        assert!(matches!(
+            probe_file_with_limits(file.path(), Fit::Contain(64), &lowered_file_bound),
+            DecodedArt::Rejected
+        ));
+        assert!(may_be_animated(file.path()));
+    }
+
+    #[test]
+    fn ignored_leading_actl_does_not_hide_a_later_valid_animation() {
+        for (frames, plays) in [(0u32, 0u32), (1, 0x8000_0000), (0x8000_0000, 0)] {
+            let bytes = png_with_leading_actl(&apng_animation(), frames, plays);
+            let DecodedArt::Animated(clip) = default_probe(&bytes, Fit::Contain(64)) else {
+                panic!("an ignored acTL must not hide the valid animation after it");
+            };
+            assert_eq!(clip.frames.len(), 3);
+
+            let mut limited = DecodeLimits::default();
+            limited.max_source_pixels = 10;
+            assert!(matches!(
+                probe_bytes_with_limits(&bytes, Fit::Contain(64), &limited, Instant::now()),
+                DecodedArt::Rejected
+            ));
+
+            let file = TempArt::new("png", &bytes);
+            let mut lowered_file_bound = DecodeLimits::default();
+            lowered_file_bound.max_file_bytes = bytes.len() as u64 - 1;
+            assert!(matches!(
+                probe_file_with_limits(file.path(), Fit::Contain(64), &lowered_file_bound),
+                DecodedArt::Rejected
+            ));
+        }
+    }
+
+    #[test]
     fn truncated_inputs_are_rejected_instead_of_becoming_partial_loops() {
         let gif = gif_animation();
         assert_rejected(&gif[..gif.len() / 2], Fit::Contain(64));
@@ -1132,7 +1362,10 @@ mod tests {
 
         let webp_file = TempArt::new("webp", &webp_animation());
         assert!(
-            file_looks_animated(webp_file.path()),
+            matches!(
+                file_animation_header(webp_file.path()),
+                AnimationHeader::Animated
+            ),
             "oversized WebP must be recognized from its VP8X animation flag"
         );
         assert!(matches!(

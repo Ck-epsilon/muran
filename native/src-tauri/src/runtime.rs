@@ -46,6 +46,10 @@ struct Data {
     last_listen_tick: Option<Instant>,
     sentence_loop: Option<LoopState>,
     storage_warning: Option<String>,
+    /// Exact message produced by the most recent failed settings write. A
+    /// later successful write removes only this text from `storage_warning`;
+    /// load-time recovery and cleanup warnings keep their original lifetime.
+    storage_save_warning: Option<String>,
     storage_blocked: bool,
     /// Monotonic token for folder changes. A scan started before a newer
     /// folder choice must never commit over that newer choice.
@@ -777,6 +781,7 @@ impl Runtime {
             last_listen_tick: Some(Instant::now()),
             sentence_loop: None,
             storage_warning,
+            storage_save_warning: None,
             storage_blocked,
             root_epoch: 0,
             shuffle_order: Vec::new(),
@@ -853,9 +858,22 @@ impl Runtime {
             // neither read nor move aside.
         } else if let Err(error) = data.prefs.write(&data.directory) {
             eprintln!("[muran] settings save failed: {error}");
-            data.storage_warning = Some(format!(
+            let warning = format!(
                 "{error}。当前听到的声音不受影响，但这次更改可能无法在重启后保留；请检查磁盘空间或数据目录权限。"
-            ));
+            );
+            data.storage_warning = Some(warning.clone());
+            data.storage_save_warning = Some(warning);
+        } else if let Some(save_warning) = data.storage_save_warning.take() {
+            if let Some(current) = data.storage_warning.clone() {
+                data.storage_warning = if current == save_warning {
+                    None
+                } else if let Some(rest) = current.strip_prefix(save_warning.as_str()) {
+                    let rest = rest.trim_start();
+                    (!rest.is_empty()).then(|| rest.to_string())
+                } else {
+                    Some(current)
+                };
+            }
         }
         self.inner.engine.params().set_volume(data.prefs.volume);
         self.inner.engine.params().set_muted(data.prefs.muted);
@@ -5517,5 +5535,89 @@ mod tests {
                 .is_some_and(|message| message.contains("不会写入")));
         }
         let _ = std::fs::remove_dir_all(legacy_dir);
+    }
+
+    #[test]
+    fn a_successful_save_clears_the_previous_failed_save_warning() {
+        let (dir, _) = marked_state("clear-save-warning");
+        let runtime = Runtime::new(Some(dir.clone()));
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"blocked").unwrap();
+        {
+            let mut data = runtime.lock();
+            assert!(data.storage_warning.is_none());
+            assert!(data.storage_save_warning.is_none());
+            let real_directory = data.directory.clone();
+            data.directory = blocker;
+            runtime.save(&mut data);
+            let warning = data
+                .storage_save_warning
+                .as_deref()
+                .expect("the exact failed-save text is retained");
+            let current = data
+                .storage_warning
+                .as_deref()
+                .expect("a failed save is visible");
+            assert_eq!(current, warning);
+            assert!(warning.contains("无法准备设置目录"), "{warning}");
+            append_storage_warning(&mut data, "删除后的清理暂时没有完成。");
+
+            data.directory = real_directory;
+            runtime.save(&mut data);
+            assert!(data.storage_save_warning.is_none());
+            assert_eq!(
+                data.storage_warning.as_deref(),
+                Some("删除后的清理暂时没有完成。"),
+                "a successful save removes only its stale failure text"
+            );
+        }
+        assert!(Persisted::read_checked(&dir.join("state.json")).is_ok());
+        assert_eq!(
+            runtime.snapshot().playback.storage_warning.as_deref(),
+            Some("删除后的清理暂时没有完成。")
+        );
+        let _ = runtime.shutdown();
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_successful_save_keeps_a_load_recovery_warning() {
+        let (dir, _) = marked_state("keep-load-warning");
+        std::fs::write(dir.join("state.json"), b"{ not json").unwrap();
+        let runtime = Runtime::new(Some(dir.clone()));
+        let before = runtime
+            .lock()
+            .storage_warning
+            .clone()
+            .expect("the load recovery warning");
+        assert!(before.contains("state.unreadable-"), "{before}");
+        runtime.set_glow(true, 0.33).expect("the save succeeds");
+        {
+            let data = runtime.lock();
+            assert!(data.storage_save_warning.is_none());
+            assert_eq!(data.storage_warning.as_deref(), Some(before.as_str()));
+        }
+        let _ = runtime.shutdown();
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_successful_save_keeps_a_read_only_storage_block_warning() {
+        let (dir, _) = marked_state("keep-blocked-warning");
+        let runtime = Runtime::new(Some(dir.clone()));
+        {
+            let mut data = runtime.lock();
+            data.storage_blocked = true;
+            data.storage_warning = Some("不会写入设置".into());
+            assert!(data.storage_save_warning.is_none());
+            runtime.save(&mut data);
+            assert!(data.storage_blocked);
+            assert_eq!(data.storage_warning.as_deref(), Some("不会写入设置"));
+        }
+        let _ = runtime.shutdown();
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

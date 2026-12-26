@@ -20,6 +20,11 @@ pub struct LensFocus {
     pub center: [f32; 2],
     /// 0 is identity; 1 is the fully awake pointer state.
     pub strength: f32,
+    /// Multiplier for the full texture's short-side ramp radius. A cropped
+    /// 16:10 view passes the visible short-side fraction so the lens keeps the
+    /// same apparent size over the visible artwork instead of shrinking when
+    /// the source is square or tall.
+    pub radius_scale: f32,
 }
 
 impl LensFocus {
@@ -30,8 +35,12 @@ impl LensFocus {
         let cx = (self.center[0].clamp(0.0, 1.0) * 2048.0).round() as u32;
         let cy = (self.center[1].clamp(0.0, 1.0) * 2048.0).round() as u32;
         let strength = (self.strength.clamp(0.0, 1.0) * 2048.0).round() as u32;
+        let radius = (self.radius_scale.clamp(0.0, 1.0) * 2048.0).round() as u32;
         let depth = depth.clamp(0.0, 100.0).to_bits();
-        format!("{cx}:{cy}:{strength}:{depth}:{}", intensity.to_bits())
+        format!(
+            "{cx}:{cy}:{strength}:{radius}:{depth}:{}",
+            intensity.to_bits()
+        )
     }
 }
 
@@ -53,7 +62,12 @@ pub fn lens_warp(
     intensity: f32,
 ) -> (ColorImage, LensReport) {
     let [width, height] = lit.resolution();
-    let radius = width.min(height) as f32 * PULL_RADIUS_FRACTION;
+    let radius_scale = if focus.radius_scale.is_finite() {
+        focus.radius_scale.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let radius = width.min(height) as f32 * PULL_RADIUS_FRACTION * radius_scale;
     let radius2 = radius * radius;
     let cx = focus.center[0].clamp(0.0, 1.0) * (width as f32 - 1.0);
     let cy = focus.center[1].clamp(0.0, 1.0) * (height as f32 - 1.0);
@@ -245,6 +259,7 @@ impl Gravity {
         (self.strength > 0.0).then_some(LensFocus {
             center: self.lamp,
             strength: self.strength,
+            radius_scale: 1.0,
         })
     }
 
@@ -287,6 +302,7 @@ mod tests {
             LensFocus {
                 center: [0.2, 0.8],
                 strength: 0.0,
+                radius_scale: 1.0,
             },
             65.0,
             1.0,
@@ -301,6 +317,7 @@ mod tests {
         let focus = LensFocus {
             center: [0.5, 0.5],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let (out, _) = lens_warp(&lit, focus, 0.0, 1.0);
         assert!(out.pixels()[32 * 64 + 32].r() > lit.pixels()[32 * 64 + 32].r());
@@ -314,6 +331,7 @@ mod tests {
         let focus = LensFocus {
             center: [64.0 / 127.0, 64.0 / 127.0],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let (out, report) = lens_warp(&lit, focus, 65.0, 0.0);
         assert_eq!(out.pixels()[64 * 128 + 64], lit.pixels()[64 * 128 + 64]);
@@ -330,6 +348,7 @@ mod tests {
         let focus = LensFocus {
             center: [64.0 / 127.0, 64.0 / 127.0],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let (out, _) = lens_warp(&lit, focus, 65.0, 0.0);
         let at = |x: usize, y: usize| out.pixels()[y * 128 + x];
@@ -354,6 +373,7 @@ mod tests {
         let focus = LensFocus {
             center: [40.0 / 79.0, 25.0 / 49.0],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let (out, report) = lens_warp(&lit, focus, 65.0, 0.0);
         assert_eq!(out.resolution(), [width, height]);
@@ -365,6 +385,35 @@ mod tests {
     }
 
     #[test]
+    fn radius_scale_shrinks_the_ramp_to_the_visible_short_side() {
+        let lit = gradient(128);
+        let full = LensFocus {
+            center: [0.5, 0.5],
+            strength: 1.0,
+            radius_scale: 1.0,
+        };
+        let cropped = LensFocus {
+            center: [0.5, 0.5],
+            strength: 1.0,
+            radius_scale: 0.625,
+        };
+        let (_, full_report) = lens_warp(&lit, full, 65.0, 0.0);
+        let (_, cropped_report) = lens_warp(&lit, cropped, 65.0, 0.0);
+        let expected = |scale: f32| {
+            let radius = 128.0 * PULL_RADIUS_FRACTION * scale;
+            let cx = 0.5 * 127.0;
+            (0..128)
+                .flat_map(|y| (0..128).map(move |x| (x as f32 - cx, y as f32 - cx)))
+                .filter(|(dx, dy)| dx * dx + dy * dy < radius * radius)
+                .count() as u32
+        };
+        assert_eq!(full_report.inside, expected(1.0));
+        assert_eq!(cropped_report.inside, expected(0.625));
+        assert!(cropped_report.inside < full_report.inside);
+        assert_ne!(full.cache_token(65.0, 0.5), cropped.cache_token(65.0, 0.5));
+    }
+
+    #[test]
     fn outward_samples_are_clamped_on_all_cover_edges() {
         let lit = gradient(64);
         for center in [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]] {
@@ -373,6 +422,7 @@ mod tests {
                 LensFocus {
                     center,
                     strength: 1.0,
+                    radius_scale: 1.0,
                 },
                 100.0,
                 0.0,
@@ -392,6 +442,7 @@ mod tests {
         let focus = LensFocus {
             center: [0.5, 0.5],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let (shallow, _) = lens_warp(&lit, focus, 32.5, 0.0);
         let (full, _) = lens_warp(&lit, focus, 130.0, 0.0);
@@ -505,17 +556,20 @@ mod tests {
         let focus = LensFocus {
             center: [0.6, 0.4],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let a = focus.cache_token(65.0, 0.5);
         let b = LensFocus {
             center: [0.6001, 0.4],
             strength: 1.0,
+            radius_scale: 1.0,
         }
         .cache_token(65.0, 0.5);
         assert_eq!(a, b);
         let c = LensFocus {
             center: [0.6, 0.4],
             strength: 0.99,
+            radius_scale: 1.0,
         }
         .cache_token(65.0, 0.5);
         assert_ne!(a, c);
@@ -530,6 +584,7 @@ mod tests {
         let focus = LensFocus {
             center: [0.5, 0.5],
             strength: 1.0,
+            radius_scale: 1.0,
         };
         let mut samples = Vec::with_capacity(120);
         for _ in 0..120 {

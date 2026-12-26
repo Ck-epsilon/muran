@@ -5,7 +5,7 @@ use crate::backend::runtime::Runtime;
 use crate::backend::{app_data_directory, NativeEvents};
 use crate::close_dialog::{self, DialogDecision};
 use crate::floating::FloatingOverlay;
-use crate::gravity::Gravity;
+use crate::gravity::{Gravity, LensFocus};
 use crate::instance::ActivationWatch;
 use crate::keymap::{self, InputMode, Shortcut, UiCommand};
 use crate::motion::MotionWatcher;
@@ -110,6 +110,9 @@ struct Toast {
 const ROOM_ART_TOP: f32 = 76.0;
 const ROOM_ART_MAX_HEIGHT: f32 = 532.0;
 const ROOM_ART_BOTTOM_CLEARANCE: f32 = 156.0;
+/// The listening-room artwork card is always a 16:10 landscape rectangle.
+/// Source illustrations are centre-cropped to fill it without distortion.
+const ROOM_ART_ASPECT: f32 = 16.0 / 10.0;
 const ROOM_ART_SHIFT: f32 = 12.0;
 const ROOM_INFO_GAP: f32 = 28.0;
 const ROOM_INFO_MARGIN: f32 = 24.0;
@@ -208,9 +211,10 @@ struct RoomStage {
 }
 
 /// The artwork is the room's main object, so give it the space below the
-/// chrome and above the transport. It keeps the source aspect ratio inside
-/// that band; the track caption sits beside its foot. Caption actions live
-/// in the window chrome rather than covering any illustration.
+/// chrome and above the transport. It fits the supplied aspect inside that
+/// band; the listening room always passes ROOM_ART_ASPECT (16:10). The track
+/// caption sits beside its foot. Caption actions live in the window chrome
+/// rather than covering any illustration.
 fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
     let warning_shift = if warning_height > 0.0 {
         warning_height + 8.0
@@ -231,12 +235,11 @@ fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
     } else {
         1.0
     };
-    // Fit the original proportions inside the same available band instead of
-    // cropping to a square. A wide illustration may use the reserved width,
-    // while the caption column keeps at least ROOM_INFO_MIN_WIDTH.
-    // Use the source aspect itself even at extreme ratios. Clamping here would
-    // turn a sub-pixel-thin source into a less extreme rectangle and distort
-    // it. The renderer can lay out the fractional size inside the same band.
+    // Fit the requested aspect inside the same available band instead of
+    // always taking a square. A wide card may use the reserved width while
+    // the caption column keeps at least ROOM_INFO_MIN_WIDTH. Tests exercise
+    // extreme values against this geometry helper; the listening room itself
+    // always supplies the fixed ROOM_ART_ASPECT.
     let (width, height) = if aspect >= width_limit / height_limit {
         (width_limit, width_limit / aspect)
     } else {
@@ -257,6 +260,51 @@ fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
         art,
         info_left,
         info_right,
+    }
+}
+
+/// UV rectangle for centre-covering an illustration of `aspect` on the fixed
+/// 16:10 artwork card. The source keeps its proportions and is simply clipped
+/// at opposite edges (top/bottom for tall or square art, left/right for wider
+/// art) instead of being stretched to the card.
+fn room_art_uv(aspect: f32) -> Rect {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    }
+    if aspect > ROOM_ART_ASPECT {
+        let visible = ROOM_ART_ASPECT / aspect;
+        let side = (1.0 - visible) * 0.5;
+        Rect::from_min_max(Pos2::new(side, 0.0), Pos2::new(1.0 - side, 1.0))
+    } else {
+        let visible = aspect / ROOM_ART_ASPECT;
+        let side = (1.0 - visible) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, side), Pos2::new(1.0, 1.0 - side))
+    }
+}
+
+/// Size the pointer lens in source-texture space so it covers the same
+/// apparent fraction of the visible 16:10 card as the original uncropped lens.
+fn room_art_radius_scale(aspect: f32) -> f32 {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return 1.0;
+    }
+    let uv = room_art_uv(aspect);
+    let visible_short = (uv.width() * aspect).min(uv.height());
+    (visible_short / aspect.min(1.0)).clamp(0.0, 1.0)
+}
+
+/// Gravity eases in visible-card coordinates. Convert its focus to the
+/// original texture's UV space before the lens is applied; the display later
+/// shows that same UV rectangle, so pointer and effect stay aligned.
+fn room_lens_focus(focus: LensFocus, aspect: f32) -> LensFocus {
+    let uv = room_art_uv(aspect);
+    LensFocus {
+        center: [
+            uv.left() + focus.center[0] * uv.width(),
+            uv.top() + focus.center[1] * uv.height(),
+        ],
+        strength: focus.strength,
+        radius_scale: room_art_radius_scale(aspect),
     }
 }
 
@@ -378,7 +426,6 @@ const ROOM_CAPTION_LOOP_HINT_START: &str = "点击循环这一句";
 const ROOM_CAPTION_LOOP_HINT_STOP: &str = "这一句正在循环，点击取消循环";
 
 const ROOM_FEEDBACK_EDGE_GAP: f32 = 24.0;
-const ROOM_FEEDBACK_ART_GAP: f32 = 14.0;
 const ROOM_FEEDBACK_CAPTION_GAP: f32 = 12.0;
 const ROOM_FEEDBACK_INFO_GAP: f32 = 12.0;
 const ROOM_FEEDBACK_TEXT_PADDING_X: f32 = 18.0;
@@ -478,8 +525,11 @@ fn room_feedback_text(
 
 /// Lay out the error card / recovery notice at the foot of the sleeve. Its
 /// width follows the sleeve but never reaches the caption column, and it
-/// stays above the timeline. Error copy that cannot fit in the supported
-/// window is capped with egui's ellipsis instead of covering the controls.
+/// stays above the timeline. The bottom is anchored to the transport clearance
+/// rather than the sleeve bottom: a fixed 16:10 card is shorter at the minimum
+/// window, and anchoring to its bottom would push the notice into the caption
+/// area. Error copy that cannot fit is capped with egui's ellipsis instead of
+/// covering the controls.
 fn room_feedback_layout(
     painter: &egui::Painter,
     room: Rect,
@@ -516,8 +566,7 @@ fn room_feedback_layout(
         + heading.size().y
         + ROOM_FEEDBACK_HEADING_GAP
         + action_height;
-    let bottom = (art.bottom() - ROOM_FEEDBACK_ART_GAP)
-        .min(room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP);
+    let bottom = room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP;
     let available_message = (bottom - top_limit - fixed_height).max(1.0);
     let mut message = room_feedback_text(
         painter,
@@ -2207,10 +2256,11 @@ impl MuranApp {
                     .main_dimensions(ui.ctx(), path, || crate::relief::room_from_file(path, 512))
             })
             .unwrap_or(1.0);
-        // Reserve the warning's real wrapped height and the illustration's
-        // original proportions before placing it and the caption column.
-        let stage = room_stage(rect, warning_height, art_aspect);
+        // Reserve the warning's real wrapped height and the fixed 16:10
+        // artwork card before placing it and the caption column.
+        let stage = room_stage(rect, warning_height, ROOM_ART_ASPECT);
         let art = stage.art;
+        let art_uv = room_art_uv(art_aspect);
 
         let has_art = art_path.is_some();
         let relief_on = snap.preferences.relief_enabled && snap.preferences.relief_depth > 0.0;
@@ -2264,7 +2314,10 @@ impl MuranApp {
             // pointer following when its motion query was reduced.
             self.gravity.reset();
         }
-        let lens = self.gravity.update(pointer, Instant::now());
+        let lens = self
+            .gravity
+            .update(pointer, Instant::now())
+            .map(|focus| room_lens_focus(focus, art_aspect));
         if self.gravity.is_animating() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
@@ -2303,6 +2356,7 @@ impl MuranApp {
             ) {
                 let image = egui::Image::new(egui::load::SizedTexture::new(tex, art.size()))
                     .fit_to_exact_size(art.size())
+                    .uv(art_uv)
                     .corner_radius(12.0);
                 ui.put(art, image);
             } else {
@@ -3617,6 +3671,137 @@ mod room_stage_tests {
     }
 
     #[test]
+    fn listening_room_art_card_is_always_sixteen_by_ten() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let stage = room_stage(rect, 0.0, ROOM_ART_ASPECT);
+        assert!((ROOM_ART_ASPECT - 1.6).abs() < 0.000001);
+        assert!((stage.art.width() - 708.0).abs() < 0.01);
+        assert!((stage.art.height() - 442.5).abs() < 0.01);
+        assert!((stage.art.top() - 118.75).abs() < 0.01);
+        assert!((stage.art.width() / stage.art.height() - 1.6).abs() < 0.0001);
+        assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
+        assert!((stage.info_right - stage.info_left - ROOM_INFO_MIN_WIDTH).abs() < 0.01);
+        assert!(stage.info_left > stage.art.right());
+
+        for (width, height) in [
+            (720.0, 500.0),
+            (860.0, 620.0),
+            (860.0, 760.0),
+            (940.0, 760.0),
+            (1040.0, 720.0),
+            (1180.0, 760.0),
+            (1366.0, 768.0),
+        ] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            for warning_height in [0.0_f32, 20.0, 48.0] {
+                let stage = room_stage(rect, warning_height, ROOM_ART_ASPECT);
+                inside(stage.art, rect);
+                assert!((stage.art.width() / stage.art.height() - 1.6).abs() < 0.0001);
+                assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
+                assert!(stage.art.right() < stage.info_left);
+                assert!(stage.art.bottom() < rect.height() - 130.0);
+            }
+        }
+    }
+
+    #[test]
+    fn room_art_uv_center_covers_the_sixteen_by_ten_card() {
+        let same = room_art_uv(ROOM_ART_ASPECT);
+        assert!(same.left().abs() < 0.0001 && same.right() - 1.0 < 0.0001);
+        assert!(same.top().abs() < 0.0001 && same.bottom() - 1.0 < 0.0001);
+
+        let square = room_art_uv(1.0);
+        assert!(square.left().abs() < 0.0001 && square.right() - 1.0 < 0.0001);
+        assert!((square.top() - 0.1875).abs() < 0.0001);
+        assert!((square.bottom() - 0.8125).abs() < 0.0001);
+
+        let wide = room_art_uv(16.0 / 9.0);
+        assert!((wide.left() - 0.05).abs() < 0.0001);
+        assert!((wide.right() - 0.95).abs() < 0.0001);
+        assert!(wide.top().abs() < 0.0001 && wide.bottom() - 1.0 < 0.0001);
+
+        let tall = room_art_uv(9.0 / 16.0);
+        assert!(tall.left().abs() < 0.0001 && tall.right() - 1.0 < 0.0001);
+        assert!((tall.top() - (1.0 - (9.0 / 16.0) / 1.6) / 2.0).abs() < 0.0001);
+        assert!((tall.center().y - 0.5).abs() < 0.0001);
+
+        for invalid in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            let full = room_art_uv(invalid);
+            assert!(full.left().abs() < 0.0001 && full.right() - 1.0 < 0.0001);
+            assert!(full.top().abs() < 0.0001 && full.bottom() - 1.0 < 0.0001);
+        }
+    }
+
+    #[test]
+    fn lens_focus_maps_into_the_visible_crop_with_matching_radius_scale() {
+        let square_center = room_lens_focus(
+            LensFocus {
+                center: [0.5, 0.5],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            1.0,
+        );
+        assert!((square_center.center[0] - 0.5).abs() < 0.0001);
+        assert!((square_center.center[1] - 0.5).abs() < 0.0001);
+        assert!((square_center.radius_scale - 0.625).abs() < 0.0001);
+        let square_top = room_lens_focus(
+            LensFocus {
+                center: [0.0, 0.0],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            1.0,
+        );
+        assert!((square_top.center[1] - 0.1875).abs() < 0.0001);
+        let square_bottom = room_lens_focus(
+            LensFocus {
+                center: [1.0, 1.0],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            1.0,
+        );
+        assert!((square_bottom.center[1] - 0.8125).abs() < 0.0001);
+
+        let wide = room_lens_focus(
+            LensFocus {
+                center: [0.5, 0.0],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            16.0 / 9.0,
+        );
+        assert!((wide.center[0] - 0.5).abs() < 0.0001);
+        assert!((wide.center[1] - 0.0).abs() < 0.0001);
+        assert!((wide.radius_scale - 1.0).abs() < 0.0001);
+
+        let tall = room_lens_focus(
+            LensFocus {
+                center: [0.5, 0.0],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            9.0 / 16.0,
+        );
+        let tall_top = (1.0 - (9.0 / 16.0) / 1.6) / 2.0;
+        assert!((tall.center[0] - 0.5).abs() < 0.0001);
+        assert!((tall.center[1] - tall_top).abs() < 0.0001);
+        assert!((tall.radius_scale - 0.625).abs() < 0.0001);
+
+        let four_thirds = room_lens_focus(
+            LensFocus {
+                center: [0.5, 0.0],
+                strength: 1.0,
+                radius_scale: 1.0,
+            },
+            4.0 / 3.0,
+        );
+        assert!((four_thirds.radius_scale - (4.0 / 3.0) / 1.6).abs() < 0.0001);
+        assert!((four_thirds.center[1] - 0.08333333).abs() < 0.0001);
+    }
+
+    #[test]
     fn titlebar_drag_zones_leave_every_toolbar_and_chrome_button_clickable() {
         for width in [720.0_f32, 860.0, 940.0, 1040.0, 1180.0, 1600.0] {
             let nav_start = chrome_nav_start(width);
@@ -3819,11 +4004,209 @@ mod room_stage_tests {
 }
 
 #[cfg(test)]
+mod background_inbox_tests {
+    use super::*;
+    use crate::backend::download::{TransferExtrasView, TransferInspection, TransferOptionView};
+    use crate::pages::{poll_background, InboxMessage, PagesState};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct AppTestProfile(PathBuf);
+
+    impl AppTestProfile {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "muran-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for AppTestProfile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app_without_window(profile: &Path, screen: Screen) -> MuranApp {
+        let runtime = Runtime::new(Some(profile.to_path_buf()));
+        let snapshot = runtime.snapshot();
+        let overlay_runtime = runtime.clone();
+        let sill_runtime = runtime.clone();
+        MuranApp {
+            runtime,
+            classical: ClassicalManager::new(),
+            snapshot,
+            screen,
+            art: ArtStore::default(),
+            pages: PagesState::new(),
+            toast: None,
+            welcome_recovery: WelcomeRecovery::default(),
+            update: UpdateController::for_test(false, None, Box::new(|_, _, _, _| Err(()))),
+            capture_path: None,
+            capture_delay: Duration::ZERO,
+            started: Instant::now(),
+            frames: 0,
+            capture_requested: false,
+            capture_exit: false,
+            session_id: 0,
+            pinned: false,
+            floating: FloatingOverlay::new(overlay_runtime),
+            sill: SillOverlay::new(sill_runtime),
+            window_mode: WindowMode::Main,
+            close_dialog: CloseDialog::default(),
+            shortcuts_help: ShortcutsHelp::default(),
+            window_drop: Default::default(),
+            window_shell: WindowShell::new(),
+            activation: ActivationWatch::inert_for_test(),
+            shell_started: false,
+            exiting: false,
+            shutdown_called: false,
+            capture_exit_pending: Arc::new(AtomicBool::new(false)),
+            window_warning: None,
+            gravity: Gravity::default(),
+            ripples: RippleUi::new(),
+            scrub: ScrubState::default(),
+            music_shape: MusicShape::new(),
+            motion: MotionWatcher::production(Instant::now()),
+            ripples_paused_main: false,
+            was_ripples: false,
+            #[cfg(debug_assertions)]
+            floating_probe_steps: Vec::new(),
+            #[cfg(debug_assertions)]
+            ripple_probe_pending: None,
+        }
+    }
+
+    fn option(id: &str, label: &str) -> TransferOptionView {
+        TransferOptionView {
+            id: id.into(),
+            label: label.into(),
+            format: "FLAC".into(),
+            file_count: 2,
+            total_bytes: 2048,
+            extras: TransferExtrasView {
+                images: 0,
+                subtitles: 0,
+                documents: 0,
+                total_bytes: 0,
+                skipped_subtitles: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn real_poll_background_consumes_late_inspection_without_stealing_the_current_screen() {
+        let profile = AppTestProfile::new("a22-real-path");
+        let mut app = app_without_window(profile.path(), Screen::Inbox);
+        let ctx = egui::Context::default();
+
+        {
+            let inbox = app.pages.inbox.as_mut().unwrap();
+            inbox.inspecting = true;
+            inbox.chosen = "old-choice".into();
+            inbox.start_error = Some("旧错误".into());
+        }
+        app.screen = Screen::Preferences;
+        app.pages
+            .inbox
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(InboxMessage::Inspected(Ok(TransferInspection {
+                work_id: "RJ01717220".into(),
+                title: "迟到的检查结果".into(),
+                suggested_folder: "迟到的检查结果".into(),
+                existing_folder: false,
+                options: vec![option("opt-flac", "无损"), option("opt-mp3", "轻听")],
+            })))
+            .unwrap();
+        poll_background(&mut app, &ctx);
+        assert!(
+            app.screen == Screen::Preferences,
+            "a late success must not pull the preferences page back to Inbox"
+        );
+        assert!(app.toast.is_none());
+        let inbox = app.pages.inbox.as_ref().expect("inbox survives polling");
+        assert!(!inbox.inspecting);
+        assert_eq!(inbox.chosen, "opt-flac");
+        assert_eq!(inbox.start_error, None);
+        assert_eq!(inbox.inspection.as_ref().unwrap().options.len(), 2);
+
+        app.screen = Screen::Journal;
+        app.pages.inbox.as_mut().unwrap().inspecting = true;
+        app.pages
+            .inbox
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(InboxMessage::Inspected(Ok(TransferInspection {
+                work_id: "RJ01717221".into(),
+                title: "空目录".into(),
+                suggested_folder: "空目录".into(),
+                existing_folder: false,
+                options: Vec::new(),
+            })))
+            .unwrap();
+        poll_background(&mut app, &ctx);
+        assert!(app.screen == Screen::Journal);
+        assert_eq!(
+            app.toast.as_ref().unwrap().text,
+            "这部作品的目录里没有可选音频。"
+        );
+        assert!(!app.toast.as_ref().unwrap().warm);
+        let inbox = app.pages.inbox.as_ref().unwrap();
+        assert!(!inbox.inspecting);
+        assert!(inbox.inspection.is_none());
+
+        app.screen = Screen::Library;
+        app.toast = None;
+        app.pages.inbox.as_mut().unwrap().inspecting = true;
+        app.pages
+            .inbox
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(InboxMessage::Inspected(Err("延迟超时".into())))
+            .unwrap();
+        poll_background(&mut app, &ctx);
+        assert!(app.screen == Screen::Library);
+        let toast = app
+            .toast
+            .as_ref()
+            .expect("a failed inspection reports safely");
+        assert_eq!(toast.text, "这次没能完成，请检查后稍后再试。");
+        assert!(!toast.warm);
+        assert!(!toast.text.contains("延迟超时"));
+        let inbox = app.pages.inbox.as_ref().unwrap();
+        assert!(!inbox.inspecting);
+    }
+}
+
+#[cfg(test)]
 mod playback_feedback_tests {
     use super::*;
 
     const ROOM_SIZES: [(f32, f32); 3] = [(1180.0, 760.0), (860.0, 620.0), (1366.0, 768.0)];
-    const ROOM_ASPECTS: [f32; 5] = [1.0, 16.0 / 9.0, 9.0 / 16.0, 4.0 / 3.0, 2.0 / 3.0];
+    const ROOM_ASPECTS: [f32; 6] = [
+        1.0,
+        16.0 / 10.0,
+        16.0 / 9.0,
+        9.0 / 16.0,
+        4.0 / 3.0,
+        2.0 / 3.0,
+    ];
 
     fn screen(width: f32, height: f32) -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))
@@ -4617,6 +5000,103 @@ mod playback_feedback_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn minimum_window_16_by_10_keeps_feedback_and_caption_together() {
+        let ctx = feedback_context();
+        let room = screen(720.0, 500.0);
+        let top_limit = room.top() + ROOM_ART_TOP;
+        let art = room_stage(room, 0.0, ROOM_ART_ASPECT).art;
+        let caption = caption_fixture();
+        let mut checked = 0;
+        for recovering in [true, false] {
+            let mut playback = playing_fixture();
+            if recovering {
+                playback.audio_recovering = true;
+            } else {
+                playback.error = Some("找不到这首音频，文件可能被移动或删除了。".into());
+            }
+            let feedback = feedback_frame(
+                &ctx,
+                &playback,
+                room,
+                ROOM_ART_ASPECT,
+                top_limit,
+                egui::RawInput::default(),
+            )
+            .probe
+            .expect("feedback fits in the minimum room");
+            assert!(room.contains_rect(feedback.panel));
+            assert!(
+                feedback.panel.bottom()
+                    <= room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP + 0.01
+            );
+            let bottom =
+                (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0);
+            let frame = caption_frame(
+                &ctx,
+                room,
+                art,
+                &caption,
+                &SentenceLoopView::default(),
+                bottom,
+                egui::RawInput::default(),
+            );
+            let probe = frame
+                .probe
+                .expect("caption must remain visible beside 16:10 feedback at 720x500");
+            assert!(art.expand(0.01).contains_rect(probe.bounds), "{probe:?}");
+            assert!(probe.bounds.top() >= art.top() + 10.0 - 0.01);
+            assert!(
+                probe.bounds.bottom() <= feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP + 0.01
+            );
+            assert!(!probe.bounds.intersects(feedback.panel));
+            assert_eq!(
+                probe.visible_lines, caption.lines,
+                "recovering={recovering}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+
+        let mut playback = playing_fixture();
+        playback.audio_recovering = true;
+        let feedback = feedback_frame(
+            &ctx,
+            &playback,
+            room,
+            ROOM_ART_ASPECT,
+            top_limit,
+            egui::RawInput::default(),
+        )
+        .probe
+        .expect("recovery feedback");
+        let bottom = (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0);
+        let long = Caption {
+            lines: (0..20)
+                .map(|index| format!("第{index}行是同时生效的另一条字幕。"))
+                .collect(),
+            start_ms: 12_000,
+            end_ms: 16_000,
+        };
+        let probe = caption_frame(
+            &ctx,
+            room,
+            art,
+            &long,
+            &SentenceLoopView::default(),
+            bottom,
+            egui::RawInput::default(),
+        )
+        .probe
+        .expect("overflowing captions must still show a bounded marker");
+        assert!(art.expand(0.01).contains_rect(probe.bounds));
+        assert!(!probe.visible_lines.is_empty());
+        assert!(probe
+            .visible_lines
+            .iter()
+            .any(|line| line.contains("未显示")));
     }
 
     #[test]

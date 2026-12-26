@@ -9,7 +9,7 @@ ManifestDPIAware true
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.21.4"
+  !define APP_VERSION "1.21.5"
 !endif
 !ifndef PAYLOAD_FILE
   !error "PAYLOAD_FILE must name the built native executable"

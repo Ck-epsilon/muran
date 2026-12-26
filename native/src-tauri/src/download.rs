@@ -3432,6 +3432,7 @@ mod tests {
         get_requests: AtomicUsize,
         fail_next_head: AtomicUsize,
         fail_next_get: AtomicUsize,
+        retry_after_head: Mutex<Option<String>>,
         truncate_once: AtomicUsize,
         hold_body: AtomicBool,
         pause_at: AtomicU64,
@@ -3467,6 +3468,7 @@ mod tests {
                 get_requests: AtomicUsize::new(0),
                 fail_next_head: AtomicUsize::new(0),
                 fail_next_get: AtomicUsize::new(0),
+                retry_after_head: Mutex::new(None),
                 truncate_once: AtomicUsize::new(0),
                 hold_body: AtomicBool::new(false),
                 pause_at: AtomicU64::new(0),
@@ -3566,9 +3568,16 @@ mod tests {
             } else {
                 "429 Too Many Requests"
             };
+            let retry_after = if is_head {
+                lock(&state.retry_after_head)
+                    .clone()
+                    .unwrap_or_else(|| "0".to_owned())
+            } else {
+                "0".to_owned()
+            };
             write!(
                 output,
-                "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status}\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )?;
             return Ok(());
         }
@@ -3742,6 +3751,34 @@ mod tests {
             *byte = ((index.wrapping_mul(31).wrapping_add(seed as usize * 17)) % 251) as u8;
         }
         data
+    }
+
+    fn imf_fixdate(epoch_seconds: i64) -> String {
+        let days = epoch_seconds.div_euclid(86_400);
+        let within_day = epoch_seconds.rem_euclid(86_400);
+        let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let mut year = 1970i32;
+        while days_from_civil(year + 1, 1, 1) <= days {
+            year += 1;
+        }
+        let mut month = 1i64;
+        while month < 12 && days_from_civil(year, month + 1, 1) <= days {
+            month += 1;
+        }
+        let day = days - days_from_civil(year, month, 1) + 1;
+        format!(
+            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            weekdays[days.rem_euclid(7) as usize],
+            day,
+            months[(month - 1) as usize],
+            year,
+            within_day / 3_600,
+            within_day % 3_600 / 60,
+            within_day % 60
+        )
     }
 
     fn make_plan(id: &str, folder: &str, files: &[(&str, &str, u64)]) -> TransferPlan {
@@ -4147,6 +4184,61 @@ mod tests {
         assert!(
             cdn.state.get_requests.load(Ordering::SeqCst) >= 5,
             "four ranges plus the throttled first request should have been sent"
+        );
+    }
+
+    #[test]
+    fn http_date_retry_after_delays_the_next_probe_until_the_header_time() {
+        let data = pattern(4096, 41);
+        let mut routes = HashMap::new();
+        routes.insert("/media/dated.wav".to_string(), data.clone());
+        let cdn = MockCdn::start(routes, 2048, 0);
+        let retry_at = SystemTime::now() + Duration::from_secs(4);
+        let retry_epoch = retry_at
+            .duration_since(UNIX_EPOCH)
+            .expect("deadline is after the epoch")
+            .as_secs() as i64;
+        *lock(&cdn.state.retry_after_head) = Some(imf_fixdate(retry_epoch));
+        cdn.state.fail_next_head.store(1, Ordering::SeqCst);
+        let url = cdn.url("/media/dated.wav");
+        let plan = make_plan(
+            "receive-http-date-retry",
+            "RJ00000010 Date retry",
+            &[("01_mp3/dated.wav", &url, data.len() as u64)],
+        );
+        let scratch = Scratch::new("http-date-retry");
+        let transfers = Transfers::new();
+        let started = Instant::now();
+        transfers.start(&scratch.0, plan.clone(), None).unwrap();
+        let done = wait_for(&transfers, &plan.task_id, |view| view.status == "done");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "HTTP-date retry: elapsed={elapsed:?}, head_requests={}, get_requests={}",
+            cdn.state.head_requests.load(Ordering::SeqCst),
+            cdn.state.get_requests.load(Ordering::SeqCst)
+        );
+        assert_eq!(done.done_bytes, plan.total_bytes);
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join(&plan.folder_name)
+                    .join("音频/01_mp3/dated.wav")
+            )
+            .unwrap(),
+            data
+        );
+        assert!(
+            cdn.state.head_requests.load(Ordering::SeqCst) >= 2,
+            "the dated 503 must be followed by another real HEAD"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2500),
+            "the HTTP-date retry must wait for its second, not the 350ms fallback: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "the capped retry and the tiny download must finish promptly: {elapsed:?}"
         );
     }
 

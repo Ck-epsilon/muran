@@ -2362,7 +2362,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muran-native"
-version = "1.21.4"
+version = "1.21.5"
 dependencies = [
  "base64",
  "eframe",
