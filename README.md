@@ -2,6 +2,12 @@
 
 把插画、字幕与声音留在一个安静的房间里。面向 Windows x64 的桌面聆听室：界面用 React，播放、文件读取与内容校验都在本机 Rust 进程里完成。可以从收件台选一种公开音质，把所选音频连同整部作品的公开插画、文字资料和每首至多一份匹配字幕收进当前聆听文件夹；也可以翻开 **开放古典**，把一整张开放录音请到自己的馆藏里。
 
+> **发布状态。** 下方的安装、日常使用、更新和旧 `src-tauri` 构建说明描述已经正式发布的
+> 旧 Tauri 2 应用。采用 MITNC 的原生候选还在本地验证，**其正式签名包尚未发布**；现在从
+> GitHub Releases 取得的是历史包，不具有此次候选的随附许可。原生候选的构建与发布约定见
+> [原生 Windows 打包说明](native/packaging/windows/README.md) 和
+> [原生发布工具](scripts/native-release/README.md)，正式发布前仍须完成下文列明的缺口。
+
 ## 安装与打开
 
 从 [GitHub Releases](https://github.com/Ck-epsilon/muran/releases/latest) 下载 `_<版本>_x64-setup.exe`，双击安装后从开始菜单打开 **幕间**。安装包构建时的名称以「幕间_」开头，上传到 Releases 后资产统一显示为下划线开头的名称；以 Releases 页实际附件为准。安装按当前 Windows 用户进行，不需要管理员权限；安装包内含 WebView2 离线安装器。
