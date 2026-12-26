@@ -91,10 +91,12 @@ sublicense、transfer、sell 或 knowingly provide 作品及特定派生物；�
 
 本项目采用冻结的 MITNC-1.0，而不是后续 1.1。版本差异、上游引用、许可文件字节及改动
 记录见 [许可与来源](docs/许可.md)。历史发布包没有因本候选提交而重新打包或追溯取得
-随附许可。旧 Tauri 2 应用使用 Tauri、React、rodio、Symphonia 等组件，
-[第三方组件](docs/第三方组件.md) **只盘点这套旧依赖**；原生候选实际依赖从
-`native/Cargo.toml` 与 `native/Cargo.lock` 构建（如 eframe/egui、image/gif、
-rodio/Symphonia、fontdue/tiny-skia、tray-icon、global-hotkey、windows 等），各自保留
-自己的许可。本轮原生安装器只随附 MITNC 的 `LICENSE.txt`，尚未完成原生依赖的逐项许可
-核对或第三方通知制作、随包交付，正式发布前必须补齐。开放古典资料的逐项来源与许可见
-[开放古典资料](docs/open-classical.md)。
+随附许可。原生候选从 `native/Cargo.toml` 与 `native/Cargo.lock` 构建，安装器随附
+MITNC 的 `LICENSE.txt` 以及包含 285 个锁定解析依赖、536 段原文的
+[原生第三方通知](native/THIRD_PARTY_NOTICES.txt)。
+通知的覆盖范围、缺文件包的上游来源、许可表达式核对和复现方式见
+[原生第三方通知与核对记录](docs/原生第三方通知.md)；逐包列表见
+[原生第三方组件表](docs/native-third-party-components.csv)。旧 Tauri 2 应用的
+Tauri、React、rodio、Symphonia 等历史依赖列在
+[第三方组件](docs/第三方组件.md#旧-tauri-2-应用历史依赖)，不是原生候选的清单。开放古典
+资料的逐项来源与许可见 [开放古典资料](docs/open-classical.md)。

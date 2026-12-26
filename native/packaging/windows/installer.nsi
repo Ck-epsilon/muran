@@ -17,6 +17,9 @@ ManifestDPIAware true
 !ifndef LICENSE_FILE
   !error "LICENSE_FILE must name the MITNC license text"
 !endif
+!ifndef NOTICES_FILE
+  !error "NOTICES_FILE must name the native third-party notices"
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "Muran-Native_${APP_VERSION}_x64-setup.exe"
 !endif
@@ -26,6 +29,7 @@ ManifestDPIAware true
 !define APPLICATION "$INSTDIR\muran.exe"
 !define PREVIOUS "$INSTDIR\muran.exe.previous"
 !define INCOMING "$INSTDIR\muran.update.exe"
+!define NOTICES "$INSTDIR\THIRD_PARTY_NOTICES.txt"
 !ifdef MURAN_TEST_MODE
   ; Compile-time-only smoke mode: never write the real product's uninstall
   ; registration or Start Menu entry when exercising the installer locally.
@@ -57,6 +61,9 @@ Var WantRestart
 Var UpdateMode
 Var BackedUp
 Var LicenseBackedUp
+Var LicenseCommitted
+Var NoticesBackedUp
+Var NoticesCommitted
 
 Function .onInit
   StrCpy $WaitPid ""
@@ -110,7 +117,22 @@ Function StopUpdate
     Rename "${PREVIOUS}" "${APPLICATION}"
   ${EndIf}
   Delete "${INCOMING}"
+  ${If} $NoticesCommitted == "1"
+    Delete "${NOTICES}"
+  ${EndIf}
+  ${If} $NoticesBackedUp == "1"
+    ClearErrors
+    Rename "${NOTICES}.previous" "${NOTICES}"
+  ${EndIf}
+  ${If} $LicenseCommitted == "1"
+    Delete "$INSTDIR\LICENSE.txt"
+  ${EndIf}
+  ${If} $LicenseBackedUp == "1"
+    ClearErrors
+    Rename "$INSTDIR\LICENSE.txt.previous" "$INSTDIR\LICENSE.txt"
+  ${EndIf}
   Delete "$INSTDIR\LICENSE.txt.new"
+  Delete "${NOTICES}.new"
   MessageBox MB_ICONSTOP|MB_OK "这次更新没有写入完成，原来的版本已保留。请回到幕间稍后重试。"
   Abort
 FunctionEnd
@@ -124,6 +146,10 @@ FunctionEnd
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 Section "Install"
+  StrCpy $LicenseBackedUp "0"
+  StrCpy $LicenseCommitted "0"
+  StrCpy $NoticesBackedUp "0"
+  StrCpy $NoticesCommitted "0"
   Call WaitForPreviousProcess
   CreateDirectory "$INSTDIR"
 
@@ -138,12 +164,24 @@ Section "Install"
   ; Stage the license beside the executable. The old LICENSE.txt stays in
   ; place until the executable and uninstaller have been written successfully.
   Delete "$INSTDIR\LICENSE.txt.new"
+  Delete "${NOTICES}.new"
   ClearErrors
   File "/oname=$INSTDIR\LICENSE.txt.new" "${LICENSE_FILE}"
   ${If} ${Errors}
     Delete "${INCOMING}"
     Delete "$INSTDIR\LICENSE.txt.new"
+    Delete "${NOTICES}.new"
     MessageBox MB_ICONSTOP|MB_OK "无法准备许可文件，本轮安装没有完成；原来的程序与许可没有改变。"
+    Abort
+  ${EndIf}
+
+  ClearErrors
+  File "/oname=${NOTICES}.new" "${NOTICES_FILE}"
+  ${If} ${Errors}
+    Delete "${INCOMING}"
+    Delete "$INSTDIR\LICENSE.txt.new"
+    Delete "${NOTICES}.new"
+    MessageBox MB_ICONSTOP|MB_OK "无法准备第三方通知文件，本轮安装没有完成；原来的程序、许可与第三方通知没有改变。"
     Abort
   ${EndIf}
 
@@ -153,6 +191,7 @@ Section "Install"
     ${If} ${FileExists} "${PREVIOUS}"
       Delete "${INCOMING}"
       Delete "$INSTDIR\LICENSE.txt.new"
+      Delete "${NOTICES}.new"
       MessageBox MB_ICONSTOP|MB_OK "上一版备份文件正被占用，原来的版本没有改变。"
       Abort
     ${EndIf}
@@ -161,6 +200,7 @@ Section "Install"
     ${If} ${Errors}
       Delete "${INCOMING}"
       Delete "$INSTDIR\LICENSE.txt.new"
+      Delete "${NOTICES}.new"
       MessageBox MB_ICONSTOP|MB_OK "幕间正在使用旧版本，无法安全替换。原来的版本没有改变；请关闭幕间后再试。"
       Abort
     ${EndIf}
@@ -180,11 +220,15 @@ Section "Install"
     Call StopUpdate
   ${EndIf}
 
-  ; Commit the notice only after the executable and uninstaller are in place.
-  ; An existing notice is kept as LICENSE.txt.previous for the same manual
-  ; rollback purpose as muran.exe.previous. No old notice is rewritten before
-  ; this point, and a failed commit restores it before StopUpdate.
+  ; Back up and commit the license and third-party notices only after the
+  ; executable and uninstaller are in place. Any failure before both new
+  ; files are committed enters StopUpdate, which attempts to restore both
+  ; previous files and the previous executable. A successful install keeps
+  ; both .previous files for the same manual rollback as muran.exe.previous.
   StrCpy $LicenseBackedUp "0"
+  StrCpy $LicenseCommitted "0"
+  StrCpy $NoticesBackedUp "0"
+  StrCpy $NoticesCommitted "0"
   ${If} ${FileExists} "$INSTDIR\LICENSE.txt"
     Delete "$INSTDIR\LICENSE.txt.previous"
     ${If} ${FileExists} "$INSTDIR\LICENSE.txt.previous"
@@ -199,16 +243,37 @@ Section "Install"
     ${EndIf}
     StrCpy $LicenseBackedUp "1"
   ${EndIf}
+
+  ${If} ${FileExists} "${NOTICES}"
+    Delete "${NOTICES}.previous"
+    ${If} ${FileExists} "${NOTICES}.previous"
+      Delete "${APPLICATION}"
+      Call StopUpdate
+    ${EndIf}
+    ClearErrors
+    Rename "${NOTICES}" "${NOTICES}.previous"
+    ${If} ${Errors}
+      Delete "${APPLICATION}"
+      Call StopUpdate
+    ${EndIf}
+    StrCpy $NoticesBackedUp "1"
+  ${EndIf}
+
   ClearErrors
   Rename "$INSTDIR\LICENSE.txt.new" "$INSTDIR\LICENSE.txt"
   ${If} ${Errors}
-    ${If} $LicenseBackedUp == "1"
-      ClearErrors
-      Rename "$INSTDIR\LICENSE.txt.previous" "$INSTDIR\LICENSE.txt"
-    ${EndIf}
     Delete "${APPLICATION}"
     Call StopUpdate
   ${EndIf}
+  StrCpy $LicenseCommitted "1"
+
+  ClearErrors
+  Rename "${NOTICES}.new" "${NOTICES}"
+  ${If} ${Errors}
+    Delete "${APPLICATION}"
+    Call StopUpdate
+  ${EndIf}
+  StrCpy $NoticesCommitted "1"
 
   CreateDirectory "$SMPROGRAMS"
   Delete "${SHORTCUT}"
@@ -246,8 +311,15 @@ Section "Uninstall"
   ${If} ${FileExists} "$INSTDIR\LICENSE.txt"
     MessageBox MB_ICONEXCLAMATION|MB_OK "未能删除许可文件 LICENSE.txt。请关闭占用它的程序，或手动将它移除。"
   ${EndIf}
+  ClearErrors
+  Delete "${NOTICES}"
+  ${If} ${FileExists} "${NOTICES}"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "未能删除第三方通知文件 THIRD_PARTY_NOTICES.txt。请关闭占用它的程序，或手动将它移除。"
+  ${EndIf}
   Delete "$INSTDIR\LICENSE.txt.new"
   Delete "$INSTDIR\LICENSE.txt.previous"
+  Delete "${NOTICES}.new"
+  Delete "${NOTICES}.previous"
   Delete "${SHORTCUT}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   RMDir "$INSTDIR"

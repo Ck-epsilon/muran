@@ -24,6 +24,7 @@ $native = Join-Path $RepositoryRoot 'native'
 $manifestPath = Join-Path $native 'Cargo.toml'
 $lockPath = Join-Path $native 'Cargo.lock'
 $licensePath = Join-Path $native 'LICENSE'
+$noticesPath = Join-Path $native 'THIRD_PARTY_NOTICES.txt'
 $rootLicensePath = Join-Path $RepositoryRoot 'LICENSE'
 $installerScriptPath = Join-Path $native 'packaging\windows\installer.nsi'
 $packagingReadmePath = Join-Path $native 'packaging\windows\README.md'
@@ -31,7 +32,9 @@ $verifySourcePath = Join-Path $native 'src\update\verify.rs'
 $nativeWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\native-release.yml'
 $disabledLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\legacy-tauri-release.yml.disabled'
 $activeLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\release.yml'
-foreach ($required in @($manifestPath, $lockPath, $licensePath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath, $nativeWorkflowPath, $disabledLegacyWorkflowPath)) {
+$noticesGeneratorPath = Join-Path $PSScriptRoot 'New-NativeThirdPartyNotices.ps1'
+$noticesSourcesPath = Join-Path $PSScriptRoot 'third-party-license-overrides\SOURCES.json'
+foreach ($required in @($manifestPath, $lockPath, $licensePath, $noticesPath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath, $nativeWorkflowPath, $disabledLegacyWorkflowPath, $noticesGeneratorPath, $noticesSourcesPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required native release input is missing: $required"
     }
@@ -81,6 +84,14 @@ foreach ($requiredLicenseText in @('MIT + NO CLAUDE License (MITNC-1.0)', 'SPDX-
     }
 }
 
+$noticesBytes = [IO.File]::ReadAllBytes($noticesPath)
+$adoptedNoticesSha256 = '03c0adbb94e5424e38e92ee498f787f54b32a962a1081d1e68cf25e55819de28'
+$adoptedNoticesLength = 3048673
+$noticesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($noticesBytes)).ToLowerInvariant()
+if ($noticesBytes.Length -ne $adoptedNoticesLength -or $noticesSha256 -cne $adoptedNoticesSha256) {
+    throw "The native third-party notices must be the reviewed candidate (length $adoptedNoticesLength, SHA-256 $adoptedNoticesSha256); found length $($noticesBytes.Length), SHA-256 $noticesSha256. Regenerate them with New-NativeThirdPartyNotices.ps1 and review the change."
+}
+
 $lockText = Get-Content -Raw -LiteralPath $lockPath
 $lockMatches = [regex]::Matches(
     $lockText,
@@ -127,6 +138,32 @@ if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt.previous"')) {
 if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt"')) {
     throw 'installer.nsi must remove its installed LICENSE.txt on uninstall.'
 }
+if (-not $installerScript.Contains('!define NOTICES "$INSTDIR\THIRD_PARTY_NOTICES.txt"')) {
+    throw 'installer.nsi must define the installed third-party notice path.'
+}
+if ($installerScript.Contains('File "/oname=${NOTICES}" "${NOTICES_FILE}"')) {
+    throw 'installer.nsi must stage NOTICES_FILE as THIRD_PARTY_NOTICES.txt.new; it must not overwrite the active notice before the executable succeeds.'
+}
+if (-not $installerScript.Contains('File "/oname=${NOTICES}.new" "${NOTICES_FILE}"')) {
+    throw 'installer.nsi must stage NOTICES_FILE as THIRD_PARTY_NOTICES.txt.new beside the application.'
+}
+$noticesCommitMarker = 'Rename "${NOTICES}.new" "${NOTICES}"'
+$noticesCommitIndex = $installerScript.IndexOf($noticesCommitMarker, [StringComparison]::Ordinal)
+if ($noticesCommitIndex -le $licenseCommitIndex) {
+    throw 'installer.nsi must commit staging third-party notices only after the license commit and WriteUninstaller.'
+}
+if ($installerScript.IndexOf($noticesCommitMarker, $noticesCommitIndex + 1, [StringComparison]::Ordinal) -ge 0) {
+    throw 'installer.nsi must contain exactly one committed THIRD_PARTY_NOTICES.txt.new rename.'
+}
+if (-not $installerScript.Contains('Delete "${NOTICES}.new"')) {
+    throw 'installer.nsi must remove its staged third-party notice on failure and uninstall paths.'
+}
+if (-not $installerScript.Contains('Delete "${NOTICES}.previous"')) {
+    throw 'installer.nsi must attempt to remove its previous third-party notice on uninstall.'
+}
+if (-not $installerScript.Contains('Delete "${NOTICES}"')) {
+    throw 'installer.nsi must attempt to remove the installed third-party notice on uninstall.'
+}
 
 $nativeWorkflow = (Get-Content -Raw -LiteralPath $nativeWorkflowPath).Replace("`r`n", "`n")
 if (-not $nativeWorkflow.Contains("`$licenseFile = Join-Path `$env:GITHUB_WORKSPACE 'native\LICENSE'")) {
@@ -135,6 +172,15 @@ if (-not $nativeWorkflow.Contains("`$licenseFile = Join-Path `$env:GITHUB_WORKSP
 if (-not $nativeWorkflow.Contains('"/DLICENSE_FILE=$licenseFile"')) {
     throw 'native-release.yml must pass the resolved LICENSE_FILE to makensis.'
 }
+if (-not $nativeWorkflow.Contains("`$noticesFile = Join-Path `$env:GITHUB_WORKSPACE 'native\THIRD_PARTY_NOTICES.txt'")) {
+    throw 'native-release.yml must resolve NOTICES_FILE from native\THIRD_PARTY_NOTICES.txt in the tagged checkout.'
+}
+if (-not $nativeWorkflow.Contains('"/DNOTICES_FILE=$noticesFile"')) {
+    throw 'native-release.yml must pass the resolved NOTICES_FILE to makensis.'
+}
+if (-not $nativeWorkflow.Contains('New-NativeThirdPartyNotices.ps1 -Check')) {
+    throw 'native-release.yml must recheck the generated third-party notices against locked dependencies before building.'
+}
 
 $packagingReadme = (Get-Content -Raw -LiteralPath $packagingReadmePath).Replace("`r`n", "`n")
 if (-not $packagingReadme.Contains("/DAPP_VERSION=$version")) {
@@ -142,6 +188,9 @@ if (-not $packagingReadme.Contains("/DAPP_VERSION=$version")) {
 }
 if (-not $packagingReadme.Contains('/DLICENSE_FILE=')) {
     throw 'native/packaging/windows/README.md does not document /DLICENSE_FILE.'
+}
+if (-not $packagingReadme.Contains('/DNOTICES_FILE=')) {
+    throw 'native/packaging/windows/README.md does not document /DNOTICES_FILE.'
 }
 $installerName = Get-ExpectedInstallerName $version
 if (-not $packagingReadme.Contains($installerName)) {

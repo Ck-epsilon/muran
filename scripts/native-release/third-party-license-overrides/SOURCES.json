@@ -1,0 +1,404 @@
+[
+  {
+    "name": "accesskit",
+    "version": "0.25.2",
+    "repository": "https://github.com/AccessKit/accesskit",
+    "commit": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/accesskit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "bytes": 9723
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/accesskit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "bytes": 1023
+      },
+      {
+        "name": "LICENSE.chromium",
+        "url": "https://raw.githubusercontent.com/accesskit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "bytes": 1559
+      }
+    ]
+  },
+  {
+    "name": "dasp_sample",
+    "version": "0.11.0",
+    "repository": "https://github.com/rustaudio/sample.git",
+    "commit": "97c3bb9b2363c0b46ac1633858bf1054fd02a980",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-APACHE",
+        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+        "bytes": 561
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/rustaudio/sample/97c3bb9b2363c0b46ac1633858bf1054fd02a980/LICENSE-MIT",
+        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0",
+        "bytes": 1087
+      }
+    ]
+  },
+  {
+    "name": "ecolor",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "eframe",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui/tree/main/crates/eframe",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "egui",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "egui_glow",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui/tree/main/crates/egui_glow",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "egui-winit",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui/tree/main/crates/egui-winit",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "emath",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui/tree/main/crates/emath",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "epaint",
+    "version": "0.38.1",
+    "repository": "https://github.com/emilk/egui/tree/main/crates/epaint",
+    "commit": "4c9460b644b27168d16fdadf646f4390aab2250f",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-APACHE",
+        "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "bytes": 10850
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/emilk/egui/4c9460b644b27168d16fdadf646f4390aab2250f/LICENSE-MIT",
+        "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c",
+        "bytes": 1092
+      }
+    ]
+  },
+  {
+    "name": "gl_generator",
+    "version": "0.14.0",
+    "repository": "https://github.com/brendanzab/gl-rs/",
+    "commit": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "bytes": 11358
+      }
+    ]
+  },
+  {
+    "name": "khronos_api",
+    "version": "3.1.0",
+    "repository": "https://github.com/brendanzab/gl-rs/",
+    "commit": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "bytes": 11358
+      }
+    ]
+  },
+  {
+    "name": "profiling",
+    "version": "1.0.18",
+    "repository": "https://github.com/aclysma/profiling",
+    "commit": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "files": [
+      {
+        "name": "LICENSE-APACHE",
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "bytes": 10818
+      },
+      {
+        "name": "LICENSE-MIT",
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "bytes": 1093
+      }
+    ]
+  },
+  {
+    "name": "symphonia",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-bundle-flac",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-bundle-mp3",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-codec-aac",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-codec-pcm",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-codec-vorbis",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-core",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-format-isomp4",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-format-ogg",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-format-riff",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-metadata",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  },
+  {
+    "name": "symphonia-utils-xiph",
+    "version": "0.5.5",
+    "repository": "https://github.com/pdeljanov/Symphonia",
+    "commit": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+    "files": [
+      {
+        "name": "LICENSE",
+        "url": "https://raw.githubusercontent.com/pdeljanov/Symphonia/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30",
+        "bytes": 16725
+      }
+    ]
+  }
+]
