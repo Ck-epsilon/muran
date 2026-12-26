@@ -67,7 +67,7 @@ expected old-Tauri key id `627893B4C1AF4C8E`.
 
 `native/THIRD_PARTY_NOTICES.txt` is delivered beside the executable and MITNC
 license. This candidate file has 285 package entries, 3,048,673 bytes and
-SHA-256 `03c0adbb…19de28`. `New-NativeThirdPartyNotices.ps1` runs locked
+SHA-256 `959748ac…7a3b3f`. `New-NativeThirdPartyNotices.ps1` runs locked
 `cargo metadata --filter-platform x86_64-pc-windows-msvc`, includes every
 external package in the Windows resolved graph (normal, build-time and
 alternative entries; not an assertion that each is linked), and reproduces

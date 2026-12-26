@@ -15,11 +15,11 @@
 
 ```powershell
 $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.3 `
+& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.4 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
   "/DLICENSE_FILE=E:\path\to\muran\native\LICENSE" `
   "/DNOTICES_FILE=E:\path\to\muran\native\THIRD_PARTY_NOTICES.txt" `
-  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.3_x64-setup.exe" `
+  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.4_x64-setup.exe" `
   packaging\windows\installer.nsi
 ```
 
@@ -64,7 +64,7 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 
 ## 已验证范围
 
-### 当前含第三方通知的 test-mode 候选（2026-12-26）
+### R27：1.21.3 含第三方通知的 test-mode 候选（2026-12-26）
 
 这里记录的是未签名、启用 `/DMURAN_TEST_MODE` 和 `/DAPP_VERSION=1.21.3` 的本地调试
 安装器，不是正式发行包。NSIS 3.13 以前述 `NOTICES_FILE` 指向的 **3,048,673 字节**通知
