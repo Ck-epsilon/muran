@@ -23,10 +23,12 @@ Assert-StableVersion $version
 $native = Join-Path $RepositoryRoot 'native'
 $manifestPath = Join-Path $native 'Cargo.toml'
 $lockPath = Join-Path $native 'Cargo.lock'
+$licensePath = Join-Path $native 'LICENSE'
+$rootLicensePath = Join-Path $RepositoryRoot 'LICENSE'
 $installerScriptPath = Join-Path $native 'packaging\windows\installer.nsi'
 $packagingReadmePath = Join-Path $native 'packaging\windows\README.md'
 $verifySourcePath = Join-Path $native 'src\update\verify.rs'
-foreach ($required in @($manifestPath, $lockPath, $installerScriptPath, $packagingReadmePath, $verifySourcePath)) {
+foreach ($required in @($manifestPath, $lockPath, $licensePath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required native release input is missing: $required"
     }
@@ -48,6 +50,20 @@ if ($nativePackages.Count -ne 1) {
 }
 if ($nativePackages[0].version -cne $version) {
     throw "Cargo.toml version '$($nativePackages[0].version)' does not match tag version '$version'."
+}
+if ($nativePackages[0].license_file -cne 'LICENSE') {
+    throw "muran-native Cargo metadata must declare license-file = `"LICENSE`"; found '$($nativePackages[0].license_file)'."
+}
+$licenseBytes = [IO.File]::ReadAllBytes($licensePath)
+$rootLicenseBytes = [IO.File]::ReadAllBytes($rootLicensePath)
+if ($licenseBytes.Length -ne $rootLicenseBytes.Length -or [Convert]::ToBase64String($licenseBytes) -cne [Convert]::ToBase64String($rootLicenseBytes)) {
+    throw "The repository-root LICENSE and native/LICENSE must be byte-identical."
+}
+$licenseText = [Text.Encoding]::UTF8.GetString($licenseBytes)
+foreach ($requiredLicenseText in @('MIT + NO CLAUDE License (MITNC-1.0)', 'SPDX-License-Identifier: LicenseRef-MITNC-1.0', 'Copyright (c) 2026 Ck-epsilon')) {
+    if (-not $licenseText.Contains($requiredLicenseText)) {
+        throw "The native license text is missing required marker: $requiredLicenseText"
+    }
 }
 
 $lockText = Get-Content -Raw -LiteralPath $lockPath
@@ -71,10 +87,19 @@ if ($nsiVersions.Count -ne 1) {
 if ($nsiVersions[0].Groups[1].Value -cne $version) {
     throw "installer.nsi APP_VERSION '$($nsiVersions[0].Groups[1].Value)' does not match tag version '$version'."
 }
+if (-not $installerScript.Contains('File "/oname=$INSTDIR\LICENSE.txt" "${LICENSE_FILE}"')) {
+    throw 'installer.nsi must install LICENSE_FILE as LICENSE.txt beside the application.'
+}
+if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt"')) {
+    throw 'installer.nsi must remove its installed LICENSE.txt on uninstall.'
+}
 
 $packagingReadme = (Get-Content -Raw -LiteralPath $packagingReadmePath).Replace("`r`n", "`n")
 if (-not $packagingReadme.Contains("/DAPP_VERSION=$version")) {
     throw "native/packaging/windows/README.md does not document /DAPP_VERSION=$version."
+}
+if (-not $packagingReadme.Contains('/DLICENSE_FILE=')) {
+    throw 'native/packaging/windows/README.md does not document /DLICENSE_FILE.'
 }
 $installerName = Get-ExpectedInstallerName $version
 if (-not $packagingReadme.Contains($installerName)) {

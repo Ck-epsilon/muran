@@ -13,6 +13,7 @@
 $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 & $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.3 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
+  "/DLICENSE_FILE=E:\path\to\muran\native\LICENSE" `
   "/DOUT_FILE=E:\path\to\Muran-Native_1.21.3_x64-setup.exe" `
   packaging\windows\installer.nsi
 ```
@@ -21,6 +22,10 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 构建、NSIS 打包、用受保护的旧 minisign 私钥给安装器签名、生成独立
 `latest-native.json`，并仅在资产检查通过后发布。它把原 v1.4.0 的 `latest.json` 原样
 附带到新 release，避免 GitHub 仓库级 latest 地址令旧 Tauri 客户端拿到混合更新源。
+
+`LICENSE_FILE` 必须指向仓库中的 `native/LICENSE`（MITNC-1.0）。安装器把同一原文作为
+`$INSTDIR\LICENSE.txt` 放到程序旁边，更新保留它，卸载时删除它；解压许可文件失败则
+移除本轮更新文件并保留原程序。源码根目录的 `LICENSE` 与该文件逐字节相同。
 
 ## 更新协议
 

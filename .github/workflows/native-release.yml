@@ -127,6 +127,8 @@ jobs:
           $payload = Join-Path $inputDirectory 'muran.exe'
           Copy-Item -LiteralPath native/target/release/muran-native.exe -Destination $payload
           if ((Get-Item -LiteralPath $payload).Length -le 0) { throw "The native payload is empty" }
+          $licenseFile = Join-Path $env:GITHUB_WORKSPACE 'native\LICENSE'
+          if (-not (Test-Path -LiteralPath $licenseFile -PathType Leaf)) { throw "The native license file is missing" }
 
           function Find-Makensis {
             $command = Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -155,7 +157,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "makensis.exe /VERSION failed" }
 
           $installer = Join-Path $stage $env:INSTALLER_NAME
-          & $makensis /V2 /INPUTCHARSET UTF8 "/DAPP_VERSION=$env:NATIVE_VERSION" "/DPAYLOAD_FILE=$payload" "/DOUT_FILE=$installer" native/packaging/windows/installer.nsi
+          & $makensis /V2 /INPUTCHARSET UTF8 "/DAPP_VERSION=$env:NATIVE_VERSION" "/DPAYLOAD_FILE=$payload" "/DLICENSE_FILE=$licenseFile" "/DOUT_FILE=$installer" native/packaging/windows/installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "The native NSIS installer build failed" }
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf) -or (Get-Item -LiteralPath $installer).Length -le 0) {
             throw "The NSIS installer was not created"

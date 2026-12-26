@@ -56,4 +56,15 @@ Actions 需要 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWO
 
 ## 许可
 
-应用使用 Tauri、React、rodio、Symphonia 等开源组件；主要组件及许可见 [第三方组件](docs/第三方组件.md)。
+幕间的原创源代码与项目文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，
+SPDX：`LicenseRef-MITNC-1.0`，版权人 `Ck-epsilon`。这是 **source-available** 许可，不是
+OSI 认可的开源许可。不属于 `LICENSE` 第 2 节定义的 Excluded Party 的人或实体，可以按
+许可条款免费使用、复制、修改、合并、发布、分发、再许可和销售，包括商业用途；须保留
+版权声明、许可声明和第 2 节，并不得向 Excluded Party 再许可或提供作品。被排除的是
+Anthropic, PBC、其控制关联方、代其行事者及由其运营的自动化系统，具体范围以
+[`LICENSE`](LICENSE) 原文为准。
+
+本项目采用冻结的 MITNC-1.0，而不是把排除对象改成广泛行为类别的后续 1.1。版本差异、
+上游引用及改动记录见 [许可与来源](docs/许可.md)。应用仍使用 Tauri、React、rodio、
+Symphonia 等第三方开源组件，它们保留自己的许可，详见
+[第三方组件](docs/第三方组件.md)；逐项标明来源的开放古典资料也不属于项目原创授权范围。

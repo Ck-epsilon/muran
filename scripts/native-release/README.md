@@ -33,10 +33,17 @@ leading zeroes, suffix, prerelease or build metadata. Before any build signs
 anything, `Get-NativeReleaseMetadata.ps1` checks that this version matches:
 
 - the single `muran-native` package from
-  `cargo metadata --locked --no-deps`;
+  `cargo metadata --locked --no-deps`, including its `license-file = "LICENSE"`
+  metadata;
 - the `muran-native` entry in `native/Cargo.lock`;
 - `APP_VERSION` in `native/packaging/windows/installer.nsi`;
 - the installer examples in `native/packaging/windows/README.md`.
+
+It also requires root `LICENSE` and `native/LICENSE` to be byte-identical copies
+of the adopted MITNC-1.0 text, and verifies that `installer.nsi` installs the
+license beside the application and removes that copy on uninstall. The release
+step passes `native/LICENSE` explicitly as `/DLICENSE_FILE`; no license text is
+part of the five updater bundle assets.
 
 It also checks that the vendored updater public key is the exact text embedded
 by `native/src/update/verify.rs`, is an Ed25519 minisign key, and has the

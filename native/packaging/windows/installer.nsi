@@ -14,6 +14,9 @@ ManifestDPIAware true
 !ifndef PAYLOAD_FILE
   !error "PAYLOAD_FILE must name the built native executable"
 !endif
+!ifndef LICENSE_FILE
+  !error "LICENSE_FILE must name the MITNC license text"
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "Muran-Native_${APP_VERSION}_x64-setup.exe"
 !endif
@@ -130,6 +133,15 @@ Section "Install"
     Abort
   ${EndIf}
 
+  ; Keep the license beside the executable, including after an update.
+  ClearErrors
+  File "/oname=$INSTDIR\LICENSE.txt" "${LICENSE_FILE}"
+  ${If} ${Errors}
+    Delete "${INCOMING}"
+    MessageBox MB_ICONSTOP|MB_OK "无法解压许可文件，原来的版本没有改变。"
+    Abort
+  ${EndIf}
+
   StrCpy $BackedUp "0"
   ${If} ${FileExists} "${APPLICATION}"
     Delete "${PREVIOUS}"
@@ -192,6 +204,7 @@ Section "Uninstall"
   Delete "${PREVIOUS}"
   Delete "${INCOMING}"
   Delete "${UNINSTALLER}"
+  Delete "$INSTDIR\LICENSE.txt"
   Delete "${SHORTCUT}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   RMDir "$INSTDIR"
