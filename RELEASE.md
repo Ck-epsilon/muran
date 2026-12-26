@@ -1,10 +1,12 @@
 # 发布记录：幕间原生版
 
-## 1.21.5（当前候选，RC1 已失败于推送网络，RC2 已预登记，尚未发出）
+## 1.21.5（已发布：RC1 推送网络失败，RC2 成功；2/2）
 
 ### 交付版本
 
-- 版本号：**1.21.5**；计划标签 `native-v1.21.5`（尚未推送、尚未创建 Release）。
+- 版本号：**1.21.5**；标签 `native-v1.21.5` → 提交
+  `00ae1487f9da5ac475e26db83571e42bd70d3a06`。公开 Release id `498441793`，
+  `publishedAt=2026-12-26T13:26:11Z`，`draft=false`、`prerelease=false`、仓库 latest。
 - 交付范围：Windows x64 原生版的 per-user 安装器、安装器签名及校验和、
   `latest-native.json` 原生更新源、为旧客户端保留的 `latest.json` 副本，共五个资产；
   安装器随附 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。既有 `native-v1.21.4`
@@ -47,16 +49,63 @@
   `647fe84736910aaaae55f18c2cf583bd8b761675`；安装器原始 SHA-256
   `5f5bec1204950eab78c01b0274f02f2defe19df0f22035b9d012f1688abcc6f0`。
 
+### 正式发布结果与当前实际入口
+
+- 成功工作流 run
+  [51952731018](https://github.com/Ck-epsilon/muran/actions/runs/51952731018)：
+  `headSha=00ae1487f9da5ac475e26db83571e42bd70d3a06`，`createdAt=2026-12-26T13:13:14Z`，
+  `updatedAt=2026-12-26T13:26:58Z`，`status=completed`、`conclusion=success`；
+  build/sign/draft-download-recheck/publish/latest 全步骤成功。公开 Release：
+  <https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.5>（五个资产）：
+
+  | 资产 | 字节数 | SHA-256 |
+  |---|---:|---|
+  | `Muran-Native_1.21.5_x64-setup.exe` | 10,483,746 | `6dbaee1614e4c9bc0ff71755c3ddd07ef60f22abb346d16fd6e012d951f769eb` |
+  | `Muran-Native_1.21.5_x64-setup.exe.sha256` | 100 | `bcb9ab6a2e5a02b9ae0e358368369a881d2dc90c248231617457b48c02906301` |
+  | `Muran-Native_1.21.5_x64-setup.exe.sig` | 444 | `842c2672938814ee95fe83a0326c0f25722095b437b27bd4f898e7bb1d21186d` |
+  | `latest-native.json` | 844 | `910a1229420d89c5b99da38be6c38a5ae5623e2aa47c8133d0e6ee715c29ff47` |
+  | `latest.json` | 8,106 | `e5a3e4dfc1643865d6072ad47646f662e4151c083959c8a247f6a779944df787` |
+
+  实际下载的上述五个资产通过了 `Test-NativeReleaseBundle.ps1 -Version 1.21.5 ...
+  -BundleDirectory <下载目录>` 的逐项 `VALID` 和独立公钥验签器
+  `VERIFIED installer=… bytes=10483746 version=1.21.5 key_id=627893B4C1AF4C8E`。
+  `latest-native.json` 的 version/平台/下载 URL/signature 指向该 Release；
+  `latest.json` 仍为旧客户端保留的同一份 8,106 B 文件。
+
+- 当前真实入口已用同一个公开安装器更新：2026-12-26T13:28:22.6049371Z 至
+  13:28:25.3564335Z，PID 27004，参数 `/S`，退出码 0，2,746.568 ms，无重定向。
+  HKCU 卸载登记 `DisplayVersion=1.21.5`；活动
+  `C:\Users\cxk\AppData\Local\幕间\muran.exe` 16,939,520 B，
+  SHA-256 `d2056f8526dbd096a21930b670754ea9cadde40576bb06efcc623b7f7acb6985`。
+  `muran.exe.previous` 是安装前的 1.21.4 活动 exe（16,936,960 B，
+  `b358da99799457503d02e699563367bbd55a63effd6ad0c47db731d8c7727e3f`）。
+  安装目录同时保留新的 `LICENSE.txt`（5,170 B，`b85ff5ed…90be6c`）、
+  `THIRD_PARTY_NOTICES.txt`（3,048,673 B，`d99f3aa8…bee564a`）及对应
+  `.previous` 和 `uninstall.exe`（54,183 B，`fa047c54…8015444`）。
+  安装前后真实 Roaming 两文件与 Local WebView 缓存逐文件相同、Muran 进程 0。
+- 真实开始菜单快捷方式 `…\Programs\幕间.lnk`（无参数）首启了新的活动 exe：
+  PID 32020，路径确认 `C:\Users\cxk\AppData\Local\幕间\muran.exe`，响应中，
+  exit 0，12,070.401 ms，无超时/强杀、无残留。内建捕获
+  `proof/first-run-room.png` 1770×1140，2,805,373 B，SHA-256
+  `128bfea9d8e1bcf142d273e4c75f42d238911026b113fd813bbc84b45db86d26`；
+  实际打开确认聆听室画片卡呈 16:10（不再是 1.21.4 的方形），顶部也没有旧的
+  “无法写入设置”告警。这是程序化内建截图/自动退出，不是人工键鼠、可听输出或整份
+  25 条缺陷在正式 1.21.5 上逐条重走。证据见
+  `native-repair-evidence/r26/release-1-21-5-r53/`。
+- 发布与安装后总目标中其他未验收项（物理输入、真实设备/听感、在线失败门禁等）
+  不因本次补丁发布而自动完成；不改写 1.21.4 或更早封存记录。
+
 ### RC 计数
 
-已用轮次：1 / 2（RC1 发出但 HTTPS 传输失败，未到远端、未触发工作流；RC2 已预登记，尚未发出）
+已用轮次：2 / 2（RC1 HTTPS 推送失败未到远端，未触发工作流；RC2 成功并发布）
 
 | 轮次 | 时间 | 构建命令 | 源码哈希 | 结果 | 产物与哈希 | 阻断缺陷 |
 |---|---|---|---|---|---|---|
 | RC1 | 2026-12-26 21:12 +08:00 发出（原预登记 21:04:53，c27efa0） | `git push origin refs/tags/native-v1.21.5` | `3811d1c6c18579ac5c84cf320ffb9e04cd52f064`（源码仍为 `2553e25…`） | **失败**：客户端 `Recv failure: Connection was reset`；`git ls-remote` 无远端标签，GitHub API 返回 404，无新 run；未进入云端构建 | 未生成产物；RC 计数已用 1 轮 | 网络传输失败，非代码/元数据缺陷；未开始构建 |
-| RC2 | 2026-12-26 预登记 | `git push origin refs/tags/native-v1.21.5`（经本机代理） | 标签指向包含本条 RC2 预登记的提交；源码仍为 `2553e25…` | 待发出 | 待构建 | 无 |
+| RC2 | 2026-12-26 21:13 +08:00 发出（预登记在当次提交） | `git push origin refs/tags/native-v1.21.5`（经本机代理） | 标签 `00ae1487f9da5ac475e26db83571e42bd70d3a06`；源码 `2553e25…` | **成功**：run 51952731018，13:13:14Z–13:26:58Z；13:26:11Z 发布 | 五个资产，安装器 10,483,746 B，SHA-256 `6dbaee16…1f769eb`；见上 | 无 |
 
-**当前状态：** 进行中。RC1 因 HTTPS `Connection was reset` 未到达远端，已确认远端无 `native-v1.21.5` 标签且无新工作流；RC2 已预登记，接下来用本机代理环境重试同一命令并回填结果。
+**当前状态：** 已完成本次 1.21.5 补丁发布与真实入口更新。RC 计数 2/2 已用尽；
+未发出第三轮，未移动旧标签。后续只可做只读复核、文档记录或在另一个新版本号下重新评估。
 
 ---
 
