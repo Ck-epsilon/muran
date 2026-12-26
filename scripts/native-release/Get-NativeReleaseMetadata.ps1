@@ -28,10 +28,20 @@ $rootLicensePath = Join-Path $RepositoryRoot 'LICENSE'
 $installerScriptPath = Join-Path $native 'packaging\windows\installer.nsi'
 $packagingReadmePath = Join-Path $native 'packaging\windows\README.md'
 $verifySourcePath = Join-Path $native 'src\update\verify.rs'
-foreach ($required in @($manifestPath, $lockPath, $licensePath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath)) {
+$nativeWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\native-release.yml'
+$disabledLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\legacy-tauri-release.yml.disabled'
+$activeLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\release.yml'
+foreach ($required in @($manifestPath, $lockPath, $licensePath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath, $nativeWorkflowPath, $disabledLegacyWorkflowPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required native release input is missing: $required"
     }
+}
+if (Test-Path -LiteralPath $activeLegacyWorkflowPath -PathType Leaf) {
+    throw 'Legacy Tauri release workflow is active again: .github/workflows/release.yml would publish without the adopted LICENSE; keep it disabled and publish only the native channel.'
+}
+$disabledLegacyWorkflow = (Get-Content -Raw -LiteralPath $disabledLegacyWorkflowPath).Replace("`r`n", "`n")
+if (-not $disabledLegacyWorkflow.Contains('tauri-apps/tauri-action')) {
+    throw 'The disabled legacy Tauri release workflow must be retained as .github/workflows/legacy-tauri-release.yml.disabled.'
 }
 
 $cargo = Get-Command cargo -ErrorAction Stop
@@ -58,6 +68,11 @@ $licenseBytes = [IO.File]::ReadAllBytes($licensePath)
 $rootLicenseBytes = [IO.File]::ReadAllBytes($rootLicensePath)
 if ($licenseBytes.Length -ne $rootLicenseBytes.Length -or [Convert]::ToBase64String($licenseBytes) -cne [Convert]::ToBase64String($rootLicenseBytes)) {
     throw "The repository-root LICENSE and native/LICENSE must be byte-identical."
+}
+$adoptedLicenseSha256 = 'b85ff5ed9853c418c778f9e838d7a454b1b58ead82761670ac037af08d90be6c'
+$licenseSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($licenseBytes)).ToLowerInvariant()
+if ($licenseSha256 -cne $adoptedLicenseSha256) {
+    throw "The native LICENSE must be the exact adopted MITNC-1.0 bytes (SHA-256 $adoptedLicenseSha256); found $licenseSha256."
 }
 $licenseText = [Text.Encoding]::UTF8.GetString($licenseBytes)
 foreach ($requiredLicenseText in @('MIT + NO CLAUDE License (MITNC-1.0)', 'SPDX-License-Identifier: LicenseRef-MITNC-1.0', 'Copyright (c) 2026 Ck-epsilon')) {
@@ -87,11 +102,28 @@ if ($nsiVersions.Count -ne 1) {
 if ($nsiVersions[0].Groups[1].Value -cne $version) {
     throw "installer.nsi APP_VERSION '$($nsiVersions[0].Groups[1].Value)' does not match tag version '$version'."
 }
-if (-not $installerScript.Contains('File "/oname=$INSTDIR\LICENSE.txt" "${LICENSE_FILE}"')) {
-    throw 'installer.nsi must install LICENSE_FILE as LICENSE.txt beside the application.'
+if ($installerScript.Contains('File "/oname=$INSTDIR\LICENSE.txt" "${LICENSE_FILE}"')) {
+    throw 'installer.nsi must stage LICENSE_FILE as LICENSE.txt.new; it must not overwrite the active LICENSE.txt before the executable succeeds.'
+}
+if (-not $installerScript.Contains('File "/oname=$INSTDIR\LICENSE.txt.new" "${LICENSE_FILE}"')) {
+    throw 'installer.nsi must stage LICENSE_FILE as LICENSE.txt.new beside the application.'
+}
+if (-not $installerScript.Contains('Rename "$INSTDIR\LICENSE.txt.new" "$INSTDIR\LICENSE.txt"')) {
+    throw 'installer.nsi must commit the staged LICENSE.txt.new only after the executable and uninstaller succeed.'
+}
+if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt.previous"')) {
+    throw 'installer.nsi must remove its previous LICENSE.txt backup on uninstall.'
 }
 if (-not $installerScript.Contains('Delete "$INSTDIR\LICENSE.txt"')) {
     throw 'installer.nsi must remove its installed LICENSE.txt on uninstall.'
+}
+
+$nativeWorkflow = (Get-Content -Raw -LiteralPath $nativeWorkflowPath).Replace("`r`n", "`n")
+if (-not $nativeWorkflow.Contains("`$licenseFile = Join-Path `$env:GITHUB_WORKSPACE 'native\LICENSE'")) {
+    throw 'native-release.yml must resolve LICENSE_FILE from native\LICENSE in the tagged checkout.'
+}
+if (-not $nativeWorkflow.Contains('"/DLICENSE_FILE=$licenseFile"')) {
+    throw 'native-release.yml must pass the resolved LICENSE_FILE to makensis.'
 }
 
 $packagingReadme = (Get-Content -Raw -LiteralPath $packagingReadmePath).Replace("`r`n", "`n")

@@ -23,9 +23,13 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 `latest-native.json`，并仅在资产检查通过后发布。它把原 v1.4.0 的 `latest.json` 原样
 附带到新 release，避免 GitHub 仓库级 latest 地址令旧 Tauri 客户端拿到混合更新源。
 
-`LICENSE_FILE` 必须指向仓库中的 `native/LICENSE`（MITNC-1.0）。安装器把同一原文作为
-`$INSTDIR\LICENSE.txt` 放到程序旁边，更新保留它，卸载时删除它；解压许可文件失败则
-移除本轮更新文件并保留原程序。源码根目录的 `LICENSE` 与该文件逐字节相同。
+`LICENSE_FILE` 必须指向仓库中的 `native/LICENSE`（MITNC-1.0），源码根目录的 `LICENSE`
+与该文件逐字节相同。安装器先把许可解压为旁置的 `LICENSE.txt.new`，此时不碰正在使用的
+`LICENSE.txt`；只有新 `muran.exe` 与卸载器都写出成功后，才把旧许可改名为
+`LICENSE.txt.previous`，再把新许可改名到位。提交前的失败分支移除 `.new` 和未完成的新
+程序，不改变旧许可；提交改名失败则尝试恢复旧许可并回到 `StopUpdate`。安装成功后保留
+上一份许可（与 `muran.exe.previous` 对应用作手动回滚），卸载时尝试删除
+`LICENSE.txt`、`.new` 与 `.previous`；若活动许可仍存在，卸载器会提示占用或权限问题。
 
 ## 更新协议
 

@@ -50,21 +50,41 @@ npx tauri build
 
 ## 发布
 
-公开仓库是 [Ck-epsilon/muran](https://github.com/Ck-epsilon/muran)。版本号在 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 与 `src-tauri/Cargo.lock` 中保持一致；推送 `vX.Y.Z` 标签会触发 [发布工作流](.github/workflows/release.yml)，在 Windows runner 上重新检查并构建 NSIS 安装包、更新签名与 `latest.json`，然后发布到 GitHub Releases。更新客户端读取 `/releases/latest/download/latest.json`；该地址只指向正式、非草稿、非预发布的最新版，因此回滚不能只删一个文件。
+公开仓库是 [Ck-epsilon/muran](https://github.com/Ck-epsilon/muran)。
 
-Actions 需要 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 两个仓库 Secrets。私钥只保存在仓库外的受控备份中；GitHub 不能把 Secret 读回，丢失私钥后无法给已安装用户签名新更新。更新器的公钥在 `src-tauri/tauri.conf.json` 中是公开信息，修改公钥意味着旧安装无法验证新发布，需要一次手动安装过渡。
+**旧 Tauri 2 发布通道已停用。** 原 `release.yml` 保留为
+`.github/workflows/legacy-tauri-release.yml.disabled`，GitHub Actions 不加载该文件，
+因此 `vX.Y.Z` 标签不再触发未接入 MITNC 许可的旧 Tauri 安装包构建。旧 v1.4.0 和既有
+release/tag 的内容保持原样，不重写、不追溯加包。原生发布元数据预检会拒绝活动路径
+`.github/workflows/release.yml` 再次出现。
+
+采用新许可的版本**尚未正式发布**；当前只是本地候选提交与 test-mode 验证。正式采用需
+使用新的版本号（不能复用内容已固定的既有 `native-v1.21.3` 标签），从稳定提交由
+[原生发布工作流](.github/workflows/native-release.yml) 在 `native-vX.Y.Z` 标签上构建和
+签名，并在资产检查通过后发布。该流程仍需真实 CI、受保护密钥签名包及升级验收；签名使用
+仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，私钥及
+备份由仓库外控制。本候选没有启动正式构建或发布。
 
 ## 许可
 
-幕间的原创源代码与项目文档采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，
-SPDX：`LicenseRef-MITNC-1.0`，版权人 `Ck-epsilon`。这是 **source-available** 许可，不是
-OSI 认可的开源许可。不属于 `LICENSE` 第 2 节定义的 Excluded Party 的人或实体，可以按
-许可条款免费使用、复制、修改、合并、发布、分发、再许可和销售，包括商业用途；须保留
-版权声明、许可声明和第 2 节，并不得向 Excluded Party 再许可或提供作品。被排除的是
-Anthropic, PBC、其控制关联方、代其行事者及由其运营的自动化系统，具体范围以
-[`LICENSE`](LICENSE) 原文为准。
+从采用 MITNC 的候选提交起，幕间的原创源代码与项目文档采用
+[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，SPDX：
+`LicenseRef-MITNC-1.0`，版权人 `Ck-epsilon`。这是 **source-available** 许可，不是
+OSI 认可的开源许可。许可对 `LICENSE` 第 2 节定义的 Excluded Party 保留全部权利：包括
+Anthropic, PBC 及其 successors and assigns、其控制／受控／共同控制实体，代其行事的
+officer、director、employee、contractor、agent，以及由其拥有、运营或控制并在为其利益
+运营的自动化系统。其他被许可人须遵守全部条款，包括不得向 Excluded Party
+sublicense、transfer、sell 或 knowingly provide 作品及特定派生物；仅在公开仓库或网站
+托管、发布本身不违反该节，独立第三方为自身非 Anthropic 目的用自选工具或服务使用作品
+也不因此受限。以上是范围摘要而非逐字译文，不代替 [`LICENSE`](LICENSE) 原文，也不是
+法律意见；完整定义与条件以原文为准。
 
-本项目采用冻结的 MITNC-1.0，而不是把排除对象改成广泛行为类别的后续 1.1。版本差异、
-上游引用及改动记录见 [许可与来源](docs/许可.md)。应用仍使用 Tauri、React、rodio、
-Symphonia 等第三方开源组件，它们保留自己的许可，详见
-[第三方组件](docs/第三方组件.md)；逐项标明来源的开放古典资料也不属于项目原创授权范围。
+本项目采用冻结的 MITNC-1.0，而不是后续 1.1。版本差异、上游引用、许可文件字节及改动
+记录见 [许可与来源](docs/许可.md)。历史发布包没有因本候选提交而重新打包或追溯取得
+随附许可。旧 Tauri 2 应用使用 Tauri、React、rodio、Symphonia 等组件，
+[第三方组件](docs/第三方组件.md) **只盘点这套旧依赖**；原生候选实际依赖从
+`native/Cargo.toml` 与 `native/Cargo.lock` 构建（如 eframe/egui、image/gif、
+rodio/Symphonia、fontdue/tiny-skia、tray-icon、global-hotkey、windows 等），各自保留
+自己的许可。本轮原生安装器只随附 MITNC 的 `LICENSE.txt`，尚未完成原生依赖的逐项许可
+核对或第三方通知制作、随包交付，正式发布前必须补齐。开放古典资料的逐项来源与许可见
+[开放古典资料](docs/open-classical.md)。

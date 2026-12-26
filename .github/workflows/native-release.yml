@@ -1,7 +1,8 @@
 name: Native Release
 
-# This workflow owns ONLY the native-v* channel. The old Tauri workflow and the
-# v1.4.0 release remain untouched; native-v tags do not match v*.*.*.
+# This workflow owns ONLY the native-v* channel. The legacy Tauri workflow is
+# retained as legacy-tauri-release.yml.disabled and cannot be triggered by v*
+# tags; historical v1.4.0 release/tag bytes remain untouched.
 on:
   push:
     tags:

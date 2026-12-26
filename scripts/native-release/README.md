@@ -39,11 +39,17 @@ anything, `Get-NativeReleaseMetadata.ps1` checks that this version matches:
 - `APP_VERSION` in `native/packaging/windows/installer.nsi`;
 - the installer examples in `native/packaging/windows/README.md`.
 
-It also requires root `LICENSE` and `native/LICENSE` to be byte-identical copies
-of the adopted MITNC-1.0 text, and verifies that `installer.nsi` installs the
-license beside the application and removes that copy on uninstall. The release
-step passes `native/LICENSE` explicitly as `/DLICENSE_FILE`; no license text is
-part of the five updater bundle assets.
+It also requires root `LICENSE` and `native/LICENSE` to be byte-identical and
+pins their SHA-256 to the exact adopted MITNC-1.0 bytes
+(`b85ff5ed…90be6c`). It checks that `native-release.yml` resolves
+`native\LICENSE` and passes it as `/DLICENSE_FILE`; no license text is part of
+the five updater bundle assets. It rejects an active legacy
+`.github/workflows/release.yml` and requires the old Tauri workflow to remain
+under the non-executable `.github/workflows/legacy-tauri-release.yml.disabled`
+name. The installer checks require staging as `LICENSE.txt.new`, committing
+the staged file as `LICENSE.txt` only after the payload and uninstaller, and
+removing its copies on uninstall. These are pinned static input checks, not a
+substitute for building the candidate and exercising the installer.
 
 It also checks that the vendored updater public key is the exact text embedded
 by `native/src/update/verify.rs`, is an Ed25519 minisign key, and has the

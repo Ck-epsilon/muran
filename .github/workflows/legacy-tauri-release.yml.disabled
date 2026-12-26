@@ -1,3 +1,8 @@
+# DISABLED: this legacy Tauri 2 workflow does not bundle the adopted MITNC
+# license. The .disabled suffix makes GitHub Actions ignore it, including for
+# future v* tags. Historical tags/releases keep their original files. The
+# metadata preflight rejects a new active .github/workflows/release.yml;
+# publish the licensed native build only through native-release.yml.
 name: Release
 
 on:

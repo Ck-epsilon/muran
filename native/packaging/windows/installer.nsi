@@ -56,6 +56,7 @@ Var WaitPid
 Var WantRestart
 Var UpdateMode
 Var BackedUp
+Var LicenseBackedUp
 
 Function .onInit
   StrCpy $WaitPid ""
@@ -109,6 +110,7 @@ Function StopUpdate
     Rename "${PREVIOUS}" "${APPLICATION}"
   ${EndIf}
   Delete "${INCOMING}"
+  Delete "$INSTDIR\LICENSE.txt.new"
   MessageBox MB_ICONSTOP|MB_OK "这次更新没有写入完成，原来的版本已保留。请回到幕间稍后重试。"
   Abort
 FunctionEnd
@@ -133,12 +135,15 @@ Section "Install"
     Abort
   ${EndIf}
 
-  ; Keep the license beside the executable, including after an update.
+  ; Stage the license beside the executable. The old LICENSE.txt stays in
+  ; place until the executable and uninstaller have been written successfully.
+  Delete "$INSTDIR\LICENSE.txt.new"
   ClearErrors
-  File "/oname=$INSTDIR\LICENSE.txt" "${LICENSE_FILE}"
+  File "/oname=$INSTDIR\LICENSE.txt.new" "${LICENSE_FILE}"
   ${If} ${Errors}
     Delete "${INCOMING}"
-    MessageBox MB_ICONSTOP|MB_OK "无法解压许可文件，原来的版本没有改变。"
+    Delete "$INSTDIR\LICENSE.txt.new"
+    MessageBox MB_ICONSTOP|MB_OK "无法准备许可文件，本轮安装没有完成；原来的程序与许可没有改变。"
     Abort
   ${EndIf}
 
@@ -147,6 +152,7 @@ Section "Install"
     Delete "${PREVIOUS}"
     ${If} ${FileExists} "${PREVIOUS}"
       Delete "${INCOMING}"
+      Delete "$INSTDIR\LICENSE.txt.new"
       MessageBox MB_ICONSTOP|MB_OK "上一版备份文件正被占用，原来的版本没有改变。"
       Abort
     ${EndIf}
@@ -154,6 +160,7 @@ Section "Install"
     Rename "${APPLICATION}" "${PREVIOUS}"
     ${If} ${Errors}
       Delete "${INCOMING}"
+      Delete "$INSTDIR\LICENSE.txt.new"
       MessageBox MB_ICONSTOP|MB_OK "幕间正在使用旧版本，无法安全替换。原来的版本没有改变；请关闭幕间后再试。"
       Abort
     ${EndIf}
@@ -169,6 +176,36 @@ Section "Install"
   ClearErrors
   WriteUninstaller "${UNINSTALLER}"
   ${If} ${Errors}
+    Delete "${APPLICATION}"
+    Call StopUpdate
+  ${EndIf}
+
+  ; Commit the notice only after the executable and uninstaller are in place.
+  ; An existing notice is kept as LICENSE.txt.previous for the same manual
+  ; rollback purpose as muran.exe.previous. No old notice is rewritten before
+  ; this point, and a failed commit restores it before StopUpdate.
+  StrCpy $LicenseBackedUp "0"
+  ${If} ${FileExists} "$INSTDIR\LICENSE.txt"
+    Delete "$INSTDIR\LICENSE.txt.previous"
+    ${If} ${FileExists} "$INSTDIR\LICENSE.txt.previous"
+      Delete "${APPLICATION}"
+      Call StopUpdate
+    ${EndIf}
+    ClearErrors
+    Rename "$INSTDIR\LICENSE.txt" "$INSTDIR\LICENSE.txt.previous"
+    ${If} ${Errors}
+      Delete "${APPLICATION}"
+      Call StopUpdate
+    ${EndIf}
+    StrCpy $LicenseBackedUp "1"
+  ${EndIf}
+  ClearErrors
+  Rename "$INSTDIR\LICENSE.txt.new" "$INSTDIR\LICENSE.txt"
+  ${If} ${Errors}
+    ${If} $LicenseBackedUp == "1"
+      ClearErrors
+      Rename "$INSTDIR\LICENSE.txt.previous" "$INSTDIR\LICENSE.txt"
+    ${EndIf}
     Delete "${APPLICATION}"
     Call StopUpdate
   ${EndIf}
@@ -204,7 +241,13 @@ Section "Uninstall"
   Delete "${PREVIOUS}"
   Delete "${INCOMING}"
   Delete "${UNINSTALLER}"
+  ClearErrors
   Delete "$INSTDIR\LICENSE.txt"
+  ${If} ${FileExists} "$INSTDIR\LICENSE.txt"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "未能删除许可文件 LICENSE.txt。请关闭占用它的程序，或手动将它移除。"
+  ${EndIf}
+  Delete "$INSTDIR\LICENSE.txt.new"
+  Delete "$INSTDIR\LICENSE.txt.previous"
   Delete "${SHORTCUT}"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   RMDir "$INSTDIR"
