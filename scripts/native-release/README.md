@@ -72,7 +72,7 @@ expected old-Tauri key id `627893B4C1AF4C8E`.
 ## Native third-party notices
 
 `native/THIRD_PARTY_NOTICES.txt` is delivered beside the executable and MITNC
-license. This 1.21.5 candidate file has 285 package entries, 3,048,673 bytes and
+license. The 1.21.5 file has 285 package entries, 3,048,673 bytes and
 SHA-256 `d99f3aa84ee2192131289f3c7ec3824b5363e40038a53a5eb362f5bc0bee564a`. `New-NativeThirdPartyNotices.ps1` runs locked
 `cargo metadata --filter-platform x86_64-pc-windows-msvc`, includes every
 external package in the Windows resolved graph (normal, build-time and
