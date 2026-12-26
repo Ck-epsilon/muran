@@ -81,19 +81,20 @@ Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --li
 release/tag 的内容保持原样，不重写、不追溯加包。原生发布元数据预检会拒绝活动路径
 `.github/workflows/release.yml` 再次出现。
 
-采用新许可的原生版已于 2026-12-26 正式发布为
-[`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)。
+当前原生版已于 2026-12-26 正式发布为
+[`native-v1.21.5`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.5)；
 [原生发布工作流](.github/workflows/native-release.yml) 在标签提交
-`647fe84736910aaaae55f18c2cf583bd8b761675` 上完成 run
-[51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)，构建、签名、
-回读并发布了五个资产；资产哈希、独立验签和真实 1.21.2→1.21.4 升级验收见
-[发布记录](RELEASE.md)。签名使用仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY`、
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，私钥及备份由仓库外控制。
+`00ae1487f9da5ac475e26db83571e42bd70d3a06` 上完成 run
+[51952731018](https://github.com/Ck-epsilon/muran/actions/runs/51952731018)，构建、签名、
+回读并发布了五个资产。本机真实默认入口已切换并首启 1.21.5，上一版 1.21.4 保存在
+`.previous`；1.21.5 的资产哈希和真实安装验收见[发布记录](RELEASE.md)。签名使用仓库
+Secrets `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，私钥及备份由
+仓库外控制。
 
-正式构建两轮上限已用尽：RC1 在元数据预检失败，RC2 成功；没有发出第三轮构建。发布已
-完成不等于总目标全部完成：本机真实默认入口已切换并首启 1.21.4，但未复测的失败域与
-功能对照的剩余范围仍以任务证据为准；后续文档提交不重建安装器、不移动
-`native-v1.21.4` 标签。
+1.21.5 的正式构建两轮上限已用尽：RC1 的标签推送网络失败，RC2 成功；没有发出第三轮构建。
+旧 `native-v1.21.4` 发布及其真实 1.21.2→1.21.4 升级验收保留在发布记录中，旧标签不移动。
+发布已完成不等于总目标全部完成：未复测的失败域与功能对照剩余范围仍以任务证据为准；
+后续文档提交不重建安装器。
 
 ## 许可
 
