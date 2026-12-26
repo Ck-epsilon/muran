@@ -96,6 +96,13 @@ pub struct Persisted {
     pub legacy_artworks: HashMap<String, String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub legacy_bindings: HashMap<String, String>,
+    /// One-way account of folded-path identity recovery. Older state files do
+    /// not have this field; a fresh empty value carries no migration claim.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::identity::CollisionMigrationState::is_empty"
+    )]
+    pub collision_migration: crate::identity::CollisionMigrationState,
     pub width: Option<f64>,
     pub height: Option<f64>,
     #[serde(default)]
@@ -148,6 +155,7 @@ impl Default for Persisted {
             binding_names: HashMap::new(),
             legacy_artworks: HashMap::new(),
             legacy_bindings: HashMap::new(),
+            collision_migration: crate::identity::CollisionMigrationState::default(),
             width: None,
             height: None,
             notes: Vec::new(),

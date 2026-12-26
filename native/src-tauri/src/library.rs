@@ -66,7 +66,7 @@ fn distinguishable_work_id(root: &Path, folder: &Path) -> String {
     ))
 }
 
-fn track_id(work_key: &str, work_dir: &Path, track: &Path) -> String {
+pub(crate) fn track_id(work_key: &str, work_dir: &Path, track: &Path) -> String {
     let full = normalized(track);
     let dir = normalized(work_dir);
     let prefix = dir.trim_end_matches('\\').to_string() + "\\";
@@ -88,7 +88,7 @@ fn distinguishable_track_id(work_key: &str, work_dir: &Path, track: &Path) -> St
     ))
 }
 
-fn artwork_key(work_key: &str, work_dir: &Path, artwork: &Path) -> String {
+pub(crate) fn artwork_key(work_key: &str, work_dir: &Path, artwork: &Path) -> String {
     let base = normalized(work_dir);
     let full = normalized(artwork);
     let prefix = base.trim_end_matches('\\').to_string() + "\\";
@@ -122,7 +122,7 @@ fn file_sha(path: &Path) -> Option<String> {
     Some(format!("{:x}", hash.finalize()))
 }
 
-fn normalized(path: &Path) -> String {
+pub(crate) fn normalized(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     display_path(&resolved)
 }
@@ -663,22 +663,25 @@ fn build_work(
                 .find(|p| normalized(Path::new(p)).eq_ignore_ascii_case(&candidate))
                 .cloned()
         })
+        // Only an actually present legacy artwork can satisfy the old #art
+        // fingerprint. Checking it before the automatic first-image choice is
+        // what makes that import effective when the work has any images.
+        .or_else(|| {
+            let wanted = prefs.legacy_artworks.get(&id)?;
+            images
+                .iter()
+                .find(|candidate| {
+                    let key = match identity {
+                        WorkIdentity::Legacy => artwork_key(&id, folder, candidate),
+                        WorkIdentity::Distinguishable => {
+                            distinguishable_artwork_key(&id, folder, candidate)
+                        }
+                    };
+                    &key == wanted
+                })
+                .map(|path| normalized(path))
+        })
         .or_else(|| artworks.first().cloned());
-    let selected_art = selected_art.or_else(|| {
-        let wanted = prefs.legacy_artworks.get(&id)?;
-        images
-            .iter()
-            .find(|candidate| {
-                let key = match identity {
-                    WorkIdentity::Legacy => artwork_key(&id, folder, candidate),
-                    WorkIdentity::Distinguishable => {
-                        distinguishable_artwork_key(&id, folder, candidate)
-                    }
-                };
-                &key == wanted
-            })
-            .map(|path| normalized(path))
-    });
     let mut tracks = Vec::new();
     let mut legacy_subtitle_hashes: Option<HashMap<String, PathBuf>> = None;
     let automatic = assign_subtitles(folder, &audio, &found_subtitles, organized);
@@ -852,6 +855,14 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
                     .tracks
                     .iter()
                     .any(|track| track_counts.get(track.id.as_str()).copied().unwrap_or(0) > 1)
+                // Once a folded-id collision has been recovered, keep the
+                // distinguishable id even if the other work/track is later
+                // removed. Falling back to the legacy id would reactivate its
+                // untouched historical maps over the newer v2 choices.
+                || prefs
+                    .collision_migration
+                    .handled_work_ids
+                    .contains(work.id.as_str())
         })
         .map(|(index, _)| index)
         .collect();

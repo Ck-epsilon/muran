@@ -109,6 +109,9 @@ pub struct PreferencesView {
     pub relief_depth: f32,
     pub auto_organize: bool,
     pub sentence: SentenceSettings,
+    /// Persistent account of old folded-path preferences that were recovered,
+    /// including the items that need a fresh choice by the listener.
+    pub identity_migration_notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]

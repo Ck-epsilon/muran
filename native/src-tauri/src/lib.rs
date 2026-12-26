@@ -2,6 +2,7 @@ mod audio;
 mod classical;
 mod download;
 mod events;
+mod identity;
 mod library;
 mod model;
 mod moments;

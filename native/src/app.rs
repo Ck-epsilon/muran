@@ -1301,6 +1301,9 @@ impl MuranApp {
             #[cfg(debug_assertions)]
             ripple_probe_pending: None,
         };
+        if app.snapshot.preferences.identity_migration_notice.is_some() {
+            app.notice("旧版撞名设置已整理；保留与待处理的项目见设置页。");
+        }
         #[cfg(debug_assertions)]
         if let Ok(spec) = std::env::var("MURAN_NATIVE_UPDATE_PREVIEW") {
             app.update = UpdateController::debug_preview(&spec);

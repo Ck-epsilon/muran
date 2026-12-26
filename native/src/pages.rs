@@ -7210,6 +7210,22 @@ impl MuranApp {
             self.shortcuts_help.open(ui.ctx());
         }
         let prefs = self.snapshot.preferences.clone();
+        let notice = prefs.identity_migration_notice.clone();
+        let notice_height = notice
+            .as_deref()
+            .map(|text| {
+                outer
+                    .layout(
+                        text.to_owned(),
+                        theme::ui(11.5),
+                        theme::MUTED,
+                        usable - 36.0,
+                    )
+                    .size()
+                    .y
+            })
+            .unwrap_or(0.0);
+        let content_height = 526.0 + notice.as_ref().map_or(0.0, |_| notice_height + 76.0);
         let area = Rect::from_min_max(Pos2::new(left, 202.0), Pos2::new(right, bottom - 18.0));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -7221,7 +7237,8 @@ impl MuranApp {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 ui.set_width(usable);
-                let (content, _) = ui.allocate_exact_size(Vec2::new(usable, 526.0), Sense::hover());
+                let (content, _) =
+                    ui.allocate_exact_size(Vec2::new(usable, content_height), Sense::hover());
                 let p = ui.painter().clone();
                 let x = content.left();
                 let y = content.top();
@@ -7717,6 +7734,35 @@ impl MuranApp {
                         theme::ui(10.8),
                         theme::MUTED,
                         rw - 88.0,
+                    );
+                }
+
+                if let Some(text) = notice.as_deref() {
+                    let notice_y = y + 542.0;
+                    let card = Rect::from_min_size(
+                        Pos2::new(x, notice_y),
+                        Vec2::new(usable, notice_height + 60.0),
+                    );
+                    widgets::card(
+                        &p,
+                        card,
+                        Color32::from_rgba_unmultiplied(42, 26, 22, 210),
+                        14.0,
+                    );
+                    p.text(
+                        Pos2::new(x + 18.0, notice_y + 12.0),
+                        Align2::LEFT_TOP,
+                        "旧版设置迁移",
+                        theme::display(20.0),
+                        theme::PAPER,
+                    );
+                    paragraph(
+                        &p,
+                        Pos2::new(x + 18.0, notice_y + 42.0),
+                        text,
+                        theme::ui(11.5),
+                        theme::MUTED,
+                        usable - 36.0,
                     );
                 }
             });

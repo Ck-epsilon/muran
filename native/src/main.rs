@@ -32,8 +32,8 @@ mod window_shell;
 // The shared backend sources resolve each other through `crate::<module>`.
 // Re-export the very same modules at the native crate root as well.
 pub(crate) use backend::{
-    audio, classical, download, events, library, model, moments, organize, prefs, runtime,
-    subtitles,
+    audio, classical, download, events, identity, library, model, moments, organize, prefs,
+    runtime, subtitles,
 };
 
 const DEFAULT_VIEWPORT: [f32; 2] = [1180.0, 760.0];

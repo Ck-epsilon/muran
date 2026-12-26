@@ -1,6 +1,7 @@
 use crate::audio::{AudioEngine, AudioParams, PROFILE_ASMR, PROFILE_ORIGINAL};
 use crate::download::{self, TransferInspection, TransferPlan, TransferView, Transfers};
 use crate::events::AppEvents;
+use crate::identity;
 use crate::library;
 use crate::model::{
     Annotation, Caption, LibraryView, PlayMode, PlaybackView, PreferencesView, SentenceLoopView,
@@ -436,6 +437,11 @@ fn preferences_view(prefs: &Persisted) -> PreferencesView {
         relief_enabled: prefs.relief_enabled,
         relief_depth: prefs.relief_depth,
         auto_organize: prefs.auto_organize,
+        identity_migration_notice: if prefs.collision_migration.notices.is_empty() {
+            None
+        } else {
+            Some(prefs.collision_migration.notices.join("\n"))
+        },
         sentence: SentenceSettings {
             before_ms: prefs.sentence_before_ms,
             after_ms: prefs.sentence_after_ms,
@@ -791,10 +797,11 @@ impl Runtime {
         let root = runtime.lock().prefs.root.clone().map(PathBuf::from);
         if let Some(root) = root {
             let resume = runtime.lock().prefs.clone();
+            let hold_ambiguous_resume = resume.collision_migration.resume_choice_pending;
             let _ = runtime.open_root(
                 &root,
                 Some((resume.work_id, resume.track_id, resume.position_ms)),
-                true,
+                !hold_ambiguous_resume,
             );
             // A previous process may have left received bytes behind. Their
             // manifests live beside those bytes; recovery only ever pauses
@@ -974,10 +981,11 @@ impl Runtime {
         restore: Option<(Option<String>, Option<String>, f64)>,
         autoplay: bool,
     ) -> Result<(), String> {
+        let mut autoplay = autoplay;
         let new_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let display_root = library::display_path(&new_root);
         let resuming_saved_root = restore.is_some();
-        let (mut scan_prefs, binding_cache, epoch, old_ids) = {
+        let (mut scan_prefs, binding_cache, epoch, mut old_ids) = {
             let mut data = self.lock();
             self.flush_listening(&mut data);
             data.root_epoch = data.root_epoch.wrapping_add(1);
@@ -1023,6 +1031,33 @@ impl Runtime {
             }
             match scanned {
                 Ok(mut library) => {
+                    let migration = identity::migrate_legacy_collisions(
+                        &new_root,
+                        &mut data.prefs,
+                        &library.works,
+                    );
+                    if migration.changed {
+                        match migration.resume {
+                            identity::ResumeOutcome::Remapped {
+                                work_id,
+                                track_id,
+                                position_ms,
+                            } => {
+                                if track_id.is_none() {
+                                    autoplay = false;
+                                }
+                                old_ids = Some((work_id, track_id, position_ms))
+                            }
+                            identity::ResumeOutcome::Ambiguous => {
+                                old_ids = None;
+                                autoplay = false;
+                            }
+                            identity::ResumeOutcome::Untouched => {}
+                        }
+                        scan_prefs = data.prefs.clone();
+                        drop(data);
+                        continue;
+                    }
                     merge_live_track_state(&mut library.works, &data.prefs);
                     data.prefs.root = Some(library.root.clone());
                     data.works = library.works;
@@ -1102,6 +1137,11 @@ impl Runtime {
         autoplay: bool,
         start_ms: f64,
     ) {
+        // An ambiguous old resume is held until the listener chooses or starts
+        // playback explicitly. Those actions clear this flag before loading;
+        // every other caller (launch fallback, rescan recovery, a failed
+        // decoder's retry) must not turn that hold into autoplay by accident.
+        let autoplay = autoplay && !data.prefs.collision_migration.resume_choice_pending;
         let Some(track) = data
             .works
             .get(work_index)
@@ -1383,6 +1423,7 @@ impl Runtime {
                 data.root_epoch,
             )
         };
+        let mut pending_migration_resume = None;
         for _ in 0..4 {
             let scanned = library::scan(&root, &scan_prefs, &binding_cache);
             let mut data = self.lock();
@@ -1396,11 +1437,45 @@ impl Runtime {
             }
             match scanned {
                 Ok(mut library) => {
-                    let current_work = data.works.get(data.work_index).map(|w| w.id.clone());
-                    let current_track = current_track(&data).map(|t| t.id.clone());
-                    let was_playing = data.playing;
+                    let migration =
+                        identity::migrate_legacy_collisions(&root, &mut data.prefs, &library.works);
+                    if migration.changed {
+                        if !matches!(&migration.resume, identity::ResumeOutcome::Untouched) {
+                            pending_migration_resume = Some(migration.resume);
+                        }
+                        scan_prefs = data.prefs.clone();
+                        drop(data);
+                        continue;
+                    }
+                    let mut current_work = data.works.get(data.work_index).map(|w| w.id.clone());
+                    let mut current_track = current_track(&data).map(|t| t.id.clone());
+                    let mut position = data.position_ms;
+                    let mut migration_blocked_autoplay = false;
+                    let migration_intervened = pending_migration_resume.is_some();
+                    if let Some(resume) = pending_migration_resume.take() {
+                        match resume {
+                            identity::ResumeOutcome::Remapped {
+                                work_id,
+                                track_id,
+                                position_ms,
+                            } => {
+                                if track_id.is_none() {
+                                    migration_blocked_autoplay = true;
+                                }
+                                current_work = work_id;
+                                current_track = track_id;
+                                position = position_ms;
+                            }
+                            identity::ResumeOutcome::Ambiguous => {
+                                current_work = None;
+                                current_track = None;
+                                migration_blocked_autoplay = true;
+                            }
+                            identity::ResumeOutcome::Untouched => {}
+                        }
+                    }
+                    let was_playing = data.playing && !migration_blocked_autoplay;
                     let had_error = data.error.is_some();
-                    let position = data.position_ms;
                     let same = current_work.is_some()
                         && current_track.is_some()
                         && library.works.iter().any(|w| {
@@ -1409,7 +1484,7 @@ impl Runtime {
                                     .iter()
                                     .any(|t| Some(&t.id) == current_track.as_ref())
                         });
-                    if had_error && !same {
+                    if had_error && !same && !migration_intervened {
                         // F5 is still the recovery action for the same broken
                         // track. Its file has not returned yet: keep that selection
                         // and its error visible instead of quietly starting another
@@ -1478,7 +1553,7 @@ impl Runtime {
                         data.sentence_loop = None;
                         data.error = None;
                         let (wi, ti) = (0, 0);
-                        self.load_track_locked(&mut data, wi, ti, true, 0.0);
+                        self.load_track_locked(&mut data, wi, ti, !migration_blocked_autoplay, 0.0);
                     }
                     self.save(&mut data);
                     return Ok(self.snapshot_from(&data));
@@ -1498,8 +1573,13 @@ impl Runtime {
             return Err("这部作品已经不在馆藏里".into());
         };
         if index == data.work_index && data.error.is_none() {
+            if data.prefs.collision_migration.resume_choice_pending {
+                data.prefs.collision_migration.resume_choice_pending = false;
+                self.save(&mut data);
+            }
             return Ok(());
         }
+        data.prefs.collision_migration.resume_choice_pending = false;
         let autoplay = data.playing || data.error.is_some();
         self.load_track_locked(&mut data, index, 0, autoplay, 0.0);
         if current_play_mode(&data) == PlayMode::Shuffle {
@@ -1521,6 +1601,7 @@ impl Runtime {
         if index == data.track_index && data.error.is_none() {
             return self.toggle_play_locked(&mut data);
         }
+        data.prefs.collision_migration.resume_choice_pending = false;
         let autoplay = data.playing || data.error.is_some();
         let wi = data.work_index;
         self.load_track_locked(&mut data, wi, index, autoplay, 0.0);
@@ -1542,6 +1623,7 @@ impl Runtime {
         let Some(plan) = plan_manual_step(data, delta) else {
             return Ok(());
         };
+        data.prefs.collision_migration.resume_choice_pending = false;
         self.load_track_locked(data, plan.work_index, plan.track_index, plan.autoplay, 0.0);
         if plan.fresh_round {
             // Walking onto the head of the queue starts a new shuffled round.
@@ -1592,6 +1674,7 @@ impl Runtime {
         if data.works.is_empty() {
             return Ok(());
         }
+        data.prefs.collision_migration.resume_choice_pending = false;
         if data.error.is_some() {
             self.load_track_locked(data, data.work_index, data.track_index, true, 0.0);
         } else if data.playing {
@@ -2269,6 +2352,7 @@ impl Runtime {
         else {
             return Err("这则旁注对应的曲目已经不在当前作品里。原音频和旁注都没有改变。".into());
         };
+        data.prefs.collision_migration.resume_choice_pending = false;
         self.load_track_locked(&mut data, work_index, track_index, true, note.position_ms);
         if let Some(message) = data.error.clone() {
             return Err(message);
@@ -2352,6 +2436,7 @@ impl Runtime {
                 }
             }
         }
+        data.prefs.collision_migration.resume_choice_pending = false;
         data.last_listen_tick = Some(Instant::now());
         self.save(&mut data);
         Ok(())
@@ -3414,6 +3499,412 @@ mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.resize(44 + data_len as usize, 0);
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn a_restart_migrates_colliding_preferences_once_and_does_not_guess_the_shared_resume() {
+        if skip_without_audio_endpoint() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "muran-r21-runtime-collision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let data_dir = base.join("data");
+        let first = root.join("Straße");
+        let second = root.join("STRASSE");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        for folder in [&first, &second] {
+            silent_wav(&folder.join("01.wav"), 3);
+            std::fs::write(folder.join("cover.png"), b"image fixture").unwrap();
+        }
+        let old_work = library::work_id(&root, &first);
+        let old_track = library::track_id(&old_work, &first, &first.join("01.wav"));
+        let mut prefs = Persisted::default();
+        prefs.root = Some(library::normalized(&root));
+        prefs.volume = 0.0;
+        prefs.muted = true;
+        prefs.artworks.insert(old_work.clone(), "cover.png".into());
+        prefs.offsets.insert(old_track.clone(), 420.0);
+        prefs.played.insert(old_track.clone());
+        prefs.work_id = Some(old_work.clone());
+        prefs.track_id = Some(old_track.clone());
+        prefs.position_ms = 1_234.0;
+        prefs.write(&data_dir).unwrap();
+        let before = library::scan(&root, &prefs, &data_dir.join("字幕绑定")).unwrap();
+        let first_before = before
+            .works
+            .iter()
+            .find(|work| work.title == "Straße")
+            .unwrap();
+        let second_before = before
+            .works
+            .iter()
+            .find(|work| work.title == "STRASSE")
+            .unwrap();
+        assert_ne!(first_before.id, old_work);
+        assert_ne!(second_before.id, old_work);
+
+        let runtime = Runtime::new(Some(data_dir.clone()));
+        {
+            let data = runtime.lock();
+            assert_eq!(data.works.len(), 2);
+            assert!(
+                !data.playing,
+                "a shared old track id may not auto-play an arbitrary work"
+            );
+            assert_eq!(data.position_ms, 0.0);
+            assert_eq!(data.prefs.collision_migration.notices.len(), 1);
+            assert!(data
+                .prefs
+                .collision_migration
+                .archived_resume
+                .as_ref()
+                .is_some_and(|resume| resume.work_id.as_deref() == Some(old_work.as_str())));
+            assert_eq!(
+                data.prefs
+                    .collision_migration
+                    .archived_resume
+                    .as_ref()
+                    .unwrap()
+                    .position_ms,
+                1_234.0
+            );
+            for view in &data.works {
+                assert!(view.id != old_work);
+                assert_eq!(view.tracks[0].offset_ms, 420.0);
+                assert!(view.tracks[0].played);
+                assert!(view
+                    .selected_art
+                    .as_deref()
+                    .is_some_and(|art| art.ends_with("cover.png")));
+            }
+        }
+        assert!(runtime
+            .snapshot()
+            .preferences
+            .identity_migration_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("待处理项")));
+        drop(runtime);
+        let saved = Persisted::read_checked(&data_dir.join("state.json")).unwrap();
+        assert_eq!(saved.collision_migration.notices.len(), 1);
+        assert_eq!(saved.collision_migration.handled_work_ids.len(), 1);
+        assert_eq!(saved.notes.len(), 0);
+        assert!(saved.artworks.get(&first_before.id).is_some());
+        assert!(saved.artworks.get(&second_before.id).is_some());
+        assert_eq!(saved.offsets.get(&first_before.tracks[0].id), Some(&420.0));
+        assert_eq!(saved.offsets.get(&second_before.tracks[0].id), Some(&420.0));
+
+        let reopened = Runtime::new(Some(data_dir.clone()));
+        {
+            let data = reopened.lock();
+            assert_eq!(data.works.len(), 2);
+            assert_eq!(
+                data.prefs.collision_migration.notices.len(),
+                1,
+                "the handled group is not copied a second time on restart"
+            );
+            assert_eq!(data.prefs.collision_migration.handled_work_ids.len(), 1);
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+            assert!(
+                !data.playing,
+                "the ambiguous resume must stay held after a second process launch"
+            );
+            assert!(data
+                .prefs
+                .collision_migration
+                .archived_resume
+                .as_ref()
+                .is_some_and(|resume| resume.position_ms == 1_234.0));
+        }
+        assert!(reopened
+            .snapshot()
+            .preferences
+            .identity_migration_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Straße") && notice.contains("STRASSE")));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Start with one ordinary (legacy-id) work, then introduce a second work
+    /// whose folded path shares its old identity while the app is running.
+    fn collision_rescan_runtime(
+        label: &str,
+        second_track: &str,
+    ) -> (Runtime, std::path::PathBuf, String) {
+        let base =
+            std::env::temp_dir().join(format!("muran-r21-rescan-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let data_dir = base.join("data");
+        let first = root.join("Straße");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        silent_wav(&first.join("01.wav"), 3);
+        std::fs::write(first.join("cover.png"), b"image fixture").unwrap();
+        let old_work = library::work_id(&root, &first);
+        let old_track = library::track_id(&old_work, &first, &first.join("01.wav"));
+        let mut prefs = Persisted::default();
+        prefs.root = Some(library::normalized(&root));
+        prefs.volume = 0.0;
+        prefs.muted = true;
+        prefs.artworks.insert(old_work.clone(), "cover.png".into());
+        prefs.offsets.insert(old_track.clone(), 420.0);
+        prefs.played.insert(old_track.clone());
+        prefs.work_id = Some(old_work.clone());
+        prefs.track_id = Some(old_track.clone());
+        prefs.position_ms = 1_234.0;
+        prefs.write(&data_dir).unwrap();
+
+        let runtime = Runtime::new(Some(data_dir));
+        {
+            let data = runtime.lock();
+            assert_eq!(data.works.len(), 1);
+            assert!(data.playing, "the ordinary one-work startup should play");
+            assert_eq!(data.position_ms, 1_234.0);
+        }
+        let second = root.join("STRASSE");
+        std::fs::create_dir_all(&second).unwrap();
+        silent_wav(&second.join(second_track), 3);
+        std::fs::write(second.join("cover.png"), b"image fixture").unwrap();
+        (runtime, base, old_work)
+    }
+
+    #[test]
+    fn rescan_remaps_a_uniquely_identified_resume_when_a_collision_appears() {
+        if skip_without_audio_endpoint() {
+            return;
+        }
+        let (runtime, base, old_work) = collision_rescan_runtime("unique", "02.wav");
+        let snapshot = runtime.rescan().unwrap();
+        let (expected_work_id, expected_track_id) = {
+            let data = runtime.lock();
+            assert_eq!(data.works.len(), 2);
+            assert!(data.playing, "the identified track should continue playing");
+            let view = &data.works[data.work_index];
+            assert_eq!(view.title, "Straße");
+            assert_ne!(view.id, old_work);
+            assert_eq!(data.position_ms, 1_234.0);
+            assert_eq!(data.prefs.work_id.as_deref(), Some(view.id.as_str()));
+            assert_eq!(
+                data.prefs.track_id.as_deref(),
+                Some(view.tracks[data.track_index].id.as_str())
+            );
+            assert!(data
+                .prefs
+                .collision_migration
+                .handled_work_ids
+                .contains(&old_work));
+            assert!(!data
+                .prefs
+                .collision_migration
+                .notices
+                .join("\n")
+                .contains("待处理项"));
+            (view.id.clone(), view.tracks[data.track_index].id.clone())
+        };
+        assert!(snapshot
+            .preferences
+            .identity_migration_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Straße") && notice.contains("STRASSE")));
+        drop(runtime);
+        let saved = Persisted::read_checked(&base.join("data").join("state.json")).unwrap();
+        assert_eq!(saved.collision_migration.handled_work_ids.len(), 1);
+        assert_eq!(saved.work_id.as_deref(), Some(expected_work_id.as_str()));
+        assert_eq!(saved.track_id.as_deref(), Some(expected_track_id.as_str()));
+        assert_eq!(saved.position_ms, 1_234.0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescan_leaves_a_shared_resume_paused_when_a_collision_appears() {
+        if skip_without_audio_endpoint() {
+            return;
+        }
+        let (runtime, base, old_work) = collision_rescan_runtime("ambiguous", "01.wav");
+        let snapshot = runtime.rescan().unwrap();
+        let default_work_id = {
+            let data = runtime.lock();
+            assert_eq!(data.works.len(), 2);
+            assert!(!data.playing, "a shared old track id must not pick a work");
+            assert_eq!(data.position_ms, 0.0);
+            assert_eq!(data.prefs.position_ms, 0.0);
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+            let selected = &data.works[data.work_index];
+            assert_eq!(data.prefs.work_id.as_deref(), Some(selected.id.as_str()));
+            assert_eq!(
+                data.prefs.track_id.as_deref(),
+                Some(selected.tracks[data.track_index].id.as_str())
+            );
+            assert!(data
+                .prefs
+                .collision_migration
+                .handled_work_ids
+                .contains(&old_work));
+            assert!(data
+                .prefs
+                .collision_migration
+                .notices
+                .join("\n")
+                .contains("待处理项"));
+            for view in &data.works {
+                assert_ne!(view.id, old_work);
+                assert_eq!(view.tracks[0].offset_ms, 420.0);
+                assert!(view.tracks[0].played);
+                assert!(view
+                    .selected_art
+                    .as_deref()
+                    .is_some_and(|art| art.ends_with("cover.png")));
+            }
+            selected.id.clone()
+        };
+        assert!(snapshot
+            .preferences
+            .identity_migration_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("待处理项")));
+        drop(runtime);
+        let saved = Persisted::read_checked(&base.join("data").join("state.json")).unwrap();
+        assert_eq!(saved.collision_migration.handled_work_ids.len(), 1);
+        assert!(saved.collision_migration.resume_choice_pending);
+        assert_eq!(saved.work_id.as_deref(), Some(default_work_id.as_str()));
+        assert!(saved
+            .collision_migration
+            .archived_resume
+            .as_ref()
+            .is_some_and(|resume| resume.position_ms == 1_234.0));
+
+        // Merely showing the default first entry is not a choice. A second
+        // process launch must still hold the pause until the listener acts.
+        let reopened = Runtime::new(Some(base.join("data")));
+        {
+            let data = reopened.lock();
+            assert!(!data.playing);
+            assert_eq!(data.position_ms, 0.0);
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+            assert_eq!(
+                data.prefs.work_id.as_deref(),
+                Some(default_work_id.as_str())
+            );
+        }
+        reopened.toggle_play().unwrap();
+        {
+            let data = reopened.lock();
+            assert!(data.playing);
+            assert!(!data.prefs.collision_migration.resume_choice_pending);
+        }
+        drop(reopened);
+        let chosen = Runtime::new(Some(base.join("data")));
+        {
+            let data = chosen.lock();
+            assert!(data.playing, "an explicit play choice ends the hold");
+            assert_eq!(
+                data.prefs.work_id.as_deref(),
+                Some(default_work_id.as_str())
+            );
+        }
+        drop(chosen);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_explicit_sentence_loop_play_releases_the_ambiguous_resume_hold() {
+        if skip_without_audio_endpoint() {
+            return;
+        }
+        let (runtime, base, _old_work) = collision_rescan_runtime("sentence-hold", "01.wav");
+        runtime.rescan().unwrap();
+        drop(runtime);
+        let reopened = Runtime::new(Some(base.join("data")));
+        {
+            let mut data = reopened.lock();
+            assert!(!data.playing);
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+            data.works[0].tracks[0].cues = vec![
+                Cue {
+                    start: 0.0,
+                    end: 250.0,
+                    lines: vec!["first".into()],
+                    open_ended: false,
+                },
+                Cue {
+                    start: 700.0,
+                    end: 1_100.0,
+                    lines: vec!["second".into()],
+                    open_ended: false,
+                },
+            ];
+            // Cue times are relative to the migrated 420 ms track offset.
+            data.position_ms = 520.0;
+        }
+        reopened
+            .toggle_sentence_loop()
+            .expect("the explicit loop action may start playback");
+        {
+            let data = reopened.lock();
+            assert!(data.playing);
+            assert!(data.sentence_loop.is_some());
+            assert!(!data.prefs.collision_migration.resume_choice_pending);
+        }
+        drop(reopened);
+        let after_play = Runtime::new(Some(base.join("data")));
+        assert!(
+            after_play.lock().playing,
+            "a later launch must remember that the listener explicitly started playback"
+        );
+        drop(after_play);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescan_recovery_cannot_autoplay_a_held_ambiguous_resume() {
+        if skip_without_audio_endpoint() {
+            return;
+        }
+        let (runtime, base, _old_work) = collision_rescan_runtime("rescan-hold", "01.wav");
+        runtime.rescan().unwrap();
+        {
+            let mut data = runtime.lock();
+            assert!(!data.playing);
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+            // Model a decoder that failed after the held first entry was
+            // loaded. F5 normally retries the same selection with autoplay.
+            data.error = Some("fixture decoder failure".into());
+        }
+        runtime.rescan().unwrap();
+        {
+            let data = runtime.lock();
+            assert!(!data.playing, "retrying the decoder must keep the hold");
+            assert!(data.error.is_none());
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+        }
+        {
+            let mut data = runtime.lock();
+            data.works.clear();
+            data.error = Some("fixture library temporarily unavailable".into());
+        }
+        runtime.rescan().unwrap();
+        {
+            let data = runtime.lock();
+            assert_eq!(data.works.len(), 2);
+            assert!(
+                !data.playing,
+                "reopening a failed library must keep the hold"
+            );
+            assert!(data.prefs.collision_migration.resume_choice_pending);
+        }
+        drop(runtime);
+        let reopened = Runtime::new(Some(base.join("data")));
+        assert!(!reopened.lock().playing);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A real decoder and a real (muted) audio endpoint over an isolated temp

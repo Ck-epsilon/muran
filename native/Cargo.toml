@@ -1,6 +1,6 @@
 [package]
 name = "muran-native"
-version = "1.21.2"
+version = "1.21.3"
 edition = "2021"
 description = "幕间 · 原生 Rust 聆听室"
 

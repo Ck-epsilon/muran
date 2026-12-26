@@ -11,6 +11,8 @@ pub mod classical;
 pub mod download;
 #[path = "../src-tauri/src/events.rs"]
 pub mod events;
+#[path = "../src-tauri/src/identity.rs"]
+pub mod identity;
 #[path = "../src-tauri/src/library.rs"]
 pub mod library;
 #[path = "../src-tauri/src/model.rs"]
