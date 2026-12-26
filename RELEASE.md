@@ -2,47 +2,108 @@
 
 ## 交付版本
 
-- 版本号：1.21.4
+- 版本号：1.21.4；标签 `native-v1.21.4`；标签提交
+  `647fe84736910aaaae55f18c2cf583bd8b761675`。
+- 2026-12-26 正式发布：[幕间原生版 1.21.4](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)
+  （Release id `498092875`，`draft=false`、`prerelease=false`，发布 API 时间
+  `2026-12-26T05:52:57Z`）。仓库 `releases/latest` 也指向该标签，恰有五个资产。
 - 交付范围：Windows x64 原生版的 per-user 安装器、安装器签名及校验和、`latest-native.json`
   原生更新源，以及为旧客户端保留的 `latest.json` 副本；安装器随附 adopted MITNC-1.0
   `LICENSE.txt` 与完整原生第三方通知。既有 `native-v1.21.3` 及更早的发布、标签和历史包
   不重写、不补发。
 - 交付给谁：GitHub `Ck-epsilon/muran` 的 Windows x64 原生版用户，包括从已安装原生版走
-  签名自动更新通道的用户。该候选轮到新版本号，不能复用旧的 `native-v1.21.3` 标签。
+  签名自动更新通道的用户。该版本使用新的版本号，没有复用旧的 `native-v1.21.3` 标签。
 
-## 命令
+## 正式发布结果
 
-- 正式构建（计轮次的）：把冻结提交上的 `native-v1.21.4` 标签推到
-  `https://github.com/Ck-epsilon/muran.git`；该次推送触发一次
+- [Native Release run 51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)：
+  `push`、`headSha=647fe84736910aaaae55f18c2cf583bd8b761675`，status
+  `completed`，conclusion **success**；`2026-12-26T05:38:26Z` 开始，
+  `2026-12-26T05:53:53Z` 更新。唯一 job `160473991314` 也以 success 完成。
+- 该 run 完成了锁定测试、原生构建、NSIS 打包、签名、草稿上传回读、发布回读及全部 post
+  steps。正式发布轮次到此用尽：RC1 失败，RC2 成功；**未发出第三轮构建、未再移动标签**。
+- 公开 Release 资产（`gh release download` 取得并逐项核对 API 的字节数、digest、
+  `.sha256`、`.sig` 和更新清单）：
+
+| 资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `Muran-Native_1.21.4_x64-setup.exe` | 10,481,946 | `5f5bec1204950eab78c01b0274f02f2defe19df0f22035b9d012f1688abcc6f0` |
+| `Muran-Native_1.21.4_x64-setup.exe.sha256` | 100 | `67a89e2935927c4a4235cbad5b8da462733f40e94b0df1ca9ff8d2752ee55684` |
+| `Muran-Native_1.21.4_x64-setup.exe.sig` | 444 | `8cfc6b481b474bd5094d9f1e60ab9ad4b86ecd341afe03999bc1d6e5ac00620c` |
+| `latest-native.json` | 844 | `946a659730dc464c06c679df1f2fe288c42966047abb8a46a6fcb44d13adc167` |
+| `latest.json` | 8,106 | `e5a3e4dfc1643865d6072ad47646f662e4151c083959c8a247f6a779944df787` |
+
+### 发布后校验
+
+- `.sha256` 的文本与安装器实际 SHA-256 一致。`latest-native.json` 的 version 为 1.21.4，
+  platform 为 `windows-x86_64-nsis`，url 指向本 Release 的安装器资产，signature 与 `.sig`
+  去掉首尾空白后逐字相同；legacy `latest.json` 的字节未变。
+- 独立 verifier 用仓库固定公钥、`.sig` 和安装器核对，退出 0：`VERIFIED`，安装器
+  10,481,946 字节，version 1.21.4，`key_id=627893B4C1AF4C8E`。
+- `Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/muran -BundleDirectory
+  <下载目录>` 在独立 PowerShell 子进程中退出 0，逐项 `VALID` 安装器哈希、manifest 签名与
+  legacy manifest 哈希。第一次直接点调用 `.ps1` 后外层脚本误把空 `$LASTEXITCODE` 当失败，
+  原始日志保留；以子进程退出码及输出为准。
+- 匿名跟随两个公开滚动地址
+  `releases/latest/download/latest-native.json` 与 `releases/latest/download/latest.json`
+  均得到 HTTP 200，最终资产属于 `native-v1.21.4`，字节数与 SHA-256 分别与上表一致。
+- 安装器由原生更新器的 minisign 兼容签名保护；Windows Authenticode 状态仍是
+  `NotSigned`。它不是 Authenticode 代码签名证书签发的安装包。
+
+### 正式签名包的真实安装、升级与卸载验收
+
+最终产物是 `native-repair-evidence/r26/licensed-1-21-4-r28/real-upgrade-r28/run-03/`，
+`final-summary.json` 为 `outcome=passed`，调用退出 0：
+
+- 用官方 1.21.2 安装器（`731bd001145183472621ab6d61d11a732b4e29729f0174d42498e5c2c3831c79`）
+  建立真实已安装的 1.21.2，活动 exe 为
+  `5763b767b5da3bad07a9f049986cc6ee9324133579fc9721592aeb66d41ac93b`。旧应用真实启动、
+  抓到带「新版本 1.21.4 已备好／重启更新」的横幅；点击前暂存的安装器副本与公开 1.21.4
+  安装器逐字节相同。
+- 程序化点击「重启更新」后，旧进程退出 0，随后自动重启到新的活动 exe；新 exe 为
+  16,936,960 字节，SHA-256
+  `b358da99799457503d02e699563367bbd55a63effd6ad0c47db731d8c7727e3f`。用同一公开
+  安装器做全新 control 安装得到相同 exe，也得到相同的三份随附文件：
+  - `LICENSE.txt`，5,170 字节，`b85ff5ed9853c418c778f9e838d7a454b1b58ead82761670ac037af08d90be6c`；
+  - `THIRD_PARTY_NOTICES.txt`，3,048,673 字节，`a5147dd7888414fb4a9d7abba42f1e46cbd318789416b387ac6337b59d6401ac`；
+  - `uninstall.exe`，54,183 字节，`269b01b6fa39b34f5732ffb102a9ca7c909053300d8ed5e43d57479d2143c42c`。
+- 自动更新后版本为 1.21.4（注册表与运行中活动 exe 核对），上一版 exe 保存在
+  `muran.exe.previous`。更新后的两个随附文本和卸载器与官方全新安装的对照文件逐一相同。
+- 用 control 安装里的官方 1.21.4 `uninstall.exe /S` 静默卸载，退出 0，安装目录、开始菜单
+  快捷方式与 HKCU 卸载登记均消失，隔离聆听数据指纹未变。
+- 验收后恢复原机快照；独立回读显示记录的全部基线字段（卸载登记、安装目录和文件、快捷方式、
+  roaming/local 用户数据指纹、进程列表）与验收前一致，真实默认入口仍为原 1.21.2，进程中
+  muran 数为 0。`run-01` 的缺辅助模块与 `run-02` 的 harness 空数组 `.Count` 错误是验收脚本
+  自身问题，原始失败记录保留；`run-02` 的 `outcome=failed` 不作为通过依据。修正脚本后未改
+  产品、未重跑发布，`run-03` 是正式验收记录。
+- 范围限制：这是已安装真实 1.21.2 的原机可逆验收，不是 clean-VM 或全量失败域测试；没有
+  进行 Authenticode 签名，也没有完成真实默认入口切换到 1.21.4。其他尚未覆盖的失败分支与
+  总目标的剩余范围仍以任务树和各证据报告为准。
+
+## 命令（已使用的历史记录）
+
+- 正式构建（计轮次）：把冻结提交上的 `native-v1.21.4` 标签推到
+  `https://github.com/Ck-epsilon/muran.git`，触发一次
   `.github/workflows/native-release.yml`，在其中构建、测试、签名、上传草稿、复验并发布。
-  RC1 命令是 `git push origin refs/tags/native-v1.21.4`（已用，失败）。RC2 只能把本轮
-  RC1 留下的、未生成任何发布资产的同名标签用 `--force-with-lease` 更正到新候选一次：
-  `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`。
-  已发布的旧标签不动。
-- 开发用（不计轮次）——检查：`.\scripts\native-release\Get-NativeReleaseMetadata.ps1 -Tag native-v1.21.4`；
+  RC1 用 `git push origin refs/tags/native-v1.21.4`，失败。RC2 用一次
+  `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`
+  把 RC1 留下且未生成资产的同名标签更正到候选；**两轮均已使用，不再运行这些命令**。
+  已发布的旧标签未移动。
+- 发布后只读检查：`.\scripts\native-release\Get-NativeReleaseMetadata.ps1 -Tag native-v1.21.4`；
   `.\scripts\native-release\New-NativeThirdPartyNotices.ps1 -Check`。
-- 开发用（不计轮次）——测试：在 `native\` 目录执行 `cargo test --locked update::` 与
-  `cargo test --locked --features native-updater update::`（在版本变更上做受影响模块检查；
-  CI 在正式构建前另跑两种完整锁定测试矩阵）。
-- 开发用（不计轮次）——类型检查 / lint：在 `native\` 目录执行
-  `cargo fmt --all -- --check`。
-- 开发用（不计轮次）——调试构建 / 本地运行：本轮不重新构建本地安装器。R27 曾对
-  1.21.3、旧通知字节的未签名 test-mode 安装器验证同类安装流程与通知形态，仅作为历史
-  边界参考；1.21.4 的版本和通知字节已改变，该记录不替代本轮正式签名包验收。
-- 验收：`scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/muran -BundleDirectory <下载目录>`
-  核验实际下载的五个资产；并用独立验签器核对安装器签名、签名内版本与公钥。
-- 冒烟：从已发布资产重装 1.21.4，核对版本和四个随包文件；从本机正式已安装的 1.21.2
-  走真实更新检查与签名安装，核对 active 版本、旧进程和数据保留；静默卸载核对只移除
-  安装目录。
-  结果与日志另记于 `native-repair-evidence\r26\licensed-1-21-4-r28\`。
+- 构建前测试：在 `native\` 执行 `cargo test --locked update::` 与
+  `cargo test --locked --features native-updater update::`；CI 在正式构建前另跑两种完整锁定
+  测试矩阵。格式检查为 `cargo fmt --all -- --check`。
+- 发布资产验收：
+  `scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/muran -BundleDirectory <下载目录>`，
+  以及独立验签器。实际签名包的结果见上。
 
 ## 正式构建的输入
 
-- RC2 源码基线：提交 `4f51f8fa2e012160079ee707464f451636ecb2d0`（固定字节敏感输入的 LF
-  检出，按新锁文件字节刷新通知头和固定哈希）。其后 `05ce3cb` 与 `53d313e` 仅更新发布
-  记录和说明文档（包括修正预检文档对 SOURCES.json、CSV 校验范围的过宽表述），不改
-  可执行文件、安装器脚本、许可、通知或锁文件输入。标签将指向包含这些文档的最终提交。
-- 依赖锁文件哈希：`native/Cargo.lock` SHA-256
+- 最终标签提交 `647fe84736910aaaae55f18c2cf583bd8b761675`。RC2 的字节敏感输入来自
+  `4f51f8fa2e012160079ee707464f451636ecb2d0`；其后的提交只更新发布记录和说明文档，不改
+  可执行文件、安装器脚本、许可、通知或锁文件输入。
+- `native/Cargo.lock` SHA-256
   `9f7d76cfe44eec0b46f288cf4ec76c054a43cf4846c36961af4496a3e206a204`；
   `native/THIRD_PARTY_NOTICES.txt` 为 3,048,673 字节，SHA-256
   `a5147dd7888414fb4a9d7abba42f1e46cbd318789416b387ac6337b59d6401ac`。
@@ -58,15 +119,17 @@
 
 ## RC 计数
 
-已用轮次：1 / 2（RC1 失败；RC2 已预登记，尚未发出）
+已用轮次：2 / 2（RC1 失败；RC2 成功）。没有第 3 轮。
 
 | 轮次 | 开始时间 | 构建命令 | 源码哈希 | 结果 | 产物与哈希 | 阻断缺陷 |
 |---|---|---|---|---|---|---|
 | RC1 | 2026-12-26 13:22:52 +08:00 发出；工作流 05:22:58Z 创建，05:23:54Z 结束 | `git push origin refs/tags/native-v1.21.4` | `3059c0921d806502f0504215fb7bbb2d199feaa6` | 失败：run [51902466117](https://github.com/Ck-epsilon/muran/actions/runs/51902466117)，第 7 步元数据预检 | 未生成产物；第 8–18 步全部 skipped，无 Release | Windows 检出 `core.autocrlf=true` 把 LF 的 LICENSE/通知等改成 CRLF。第 7 步期望 `b85ff5ed…90be6c`，实际得到 `6db9f8c3…301b28`；未开始编译或签名。 |
-| RC2 | 2026-12-26 13:32 +08:00 预登记；尚未发出 | `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4` | `4f51f8fa2e012160079ee707464f451636ecb2d0`（其后仅发布记录与说明文档） | 待发出 | 待构建 | 已批量修复：`.gitattributes` 固定全部字节校验输入为 LF；锁文件规范为 LF 并重生成通知头。独立只读复核未发现确定阻断，指出的文档范围表述已更正。 |
+| RC2 | 2026-12-26 13:38 +08:00 发出；run 05:38:26Z 开始，05:53:53Z 成功 | `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`（仅用一次） | 标签最终指向 `647fe84736910aaaae55f18c2cf583bd8b761675`；字节输入来自 `4f51f8fa2e012160079ee707464f451636ecb2d0` | **成功**：run [51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)，发布于 05:52:57Z | 五个公开资产，安装器 10,481,946 字节，SHA-256 `5f5bec…bcc6f0`；完整表见上 | 无。修复 `.gitattributes`/LF 字节输入与预登记文档；独立只读复核确认无遗留阻断。 |
 
 ## 当前状态
 
-进行中。RC1 已失败并用掉 1 轮；未生成可交付产物，未创建 Release 或签名。RC2 已预登记
-并通过独立只读复核（未发现确定阻断）；待最终克隆预检后按上表命令发出一次。发出前不
-宣称正式包、签名或正式许可交付已验收。
+2026-12-26 的 1.21.4 正式发布、公开资产校验、独立验签、真实 1.21.2→1.21.4 自动更新、
+随附文件与新包卸载验收均已完成；本机已恢复原 1.21.2 快照。发布轮次已用尽，不能再发布
+第三轮。该发布结论只覆盖上述正式包与其验收范围；原机的真实默认入口切换、未复测的失败
+域及总目标的其他未完成项不能由此宣称完成。后续只改文档时不得重建或移动
+`native-v1.21.4` 标签。

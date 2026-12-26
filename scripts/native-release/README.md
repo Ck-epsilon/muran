@@ -199,12 +199,25 @@ remain an unpublished draft. It never edits an already published release.
 Investigate the failed draft before deleting only that native draft by hand
 and retrying; do not touch the v1.4.0 tag or release.
 
-This candidate was prepared and exercised locally without a tag push, GitHub
-API call or real signing secret. A real tagged run still requires the
-protected secrets above, GitHub-hosted Windows network access for the locked
-Node/Rust dependencies and GitHub release permissions, an available NSIS
-compiler (the workflow uses an installed one or provisions Chocolatey's
-`nsis` package and logs `makensis /VERSION`), and a successful anonymous
-check of both rolling feed URLs after publication. Repository tag protection
-and a protected release environment are operational controls outside this
-workflow.
+The native `1.21.4` release was built and published from tag
+`native-v1.21.4` at commit `647fe84736910aaaae55f18c2cf583bd8b761675` on
+2026-12-26. GitHub Actions run `51904064919` succeeded and created the
+non-draft, non-prerelease release with five assets. The downloaded installer
+(`5f5bec1204950eab78c01b0274f02f2defe19df0f22035b9d012f1688abcc6f0`) passed the
+independent signature verifier and bundle validator; anonymous requests to
+both rolling feed URLs returned the expected asset bytes. A real installed
+1.21.2 then auto-updated to 1.21.4, the delivered exe and text files matched a
+fresh official control install, and the official uninstaller removed the
+control install without changing isolated room data. The acceptance was
+restored to the original 1.21.2 snapshot afterwards. See
+[`RELEASE.md`](../../RELEASE.md) for the exact assets, observations, and scope.
+
+The two-round release limit is exhausted: RC1 failed and RC2 succeeded. Do not
+move `native-v1.21.4` or trigger another release for documentation. These
+success-path results do not cover Authenticode, a clean VM, real default-entry
+switching, migration from the old Tauri app, or every installer failure
+branch. Protected secrets, GitHub-hosted Windows network access, release
+permissions, an available NSIS compiler (installed or provided by the
+workflow, which logs `makensis /VERSION`), repository tag protection, and a
+protected release environment remain operational prerequisites for future
+versions and are outside this workflow.

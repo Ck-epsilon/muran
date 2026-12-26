@@ -2,18 +2,27 @@
 
 把插画、字幕与声音留在一个安静的房间里。面向 Windows x64 的桌面聆听室：界面用 React，播放、文件读取与内容校验都在本机 Rust 进程里完成。可以从收件台选一种公开音质，把所选音频连同整部作品的公开插画、文字资料和每首至多一份匹配字幕收进当前聆听文件夹；也可以翻开 **开放古典**，把一整张开放录音请到自己的馆藏里。
 
-> **发布状态。** 下方的安装、日常使用、更新和旧 `src-tauri` 构建说明描述已经正式发布的
-> 旧 Tauri 2 应用。采用 MITNC 的原生候选还在本地验证，**其正式签名包尚未发布**；现在从
-> GitHub Releases 取得的是历史包，不具有此次候选的随附许可。原生候选的构建与发布约定见
-> [原生 Windows 打包说明](native/packaging/windows/README.md) 和
-> [原生发布工具](scripts/native-release/README.md)，正式发布前仍须完成下文列明的缺口。
+> **发布状态。** 2026-12-26 已正式发布 Windows x64 原生版
+> [`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)：
+> 签名安装器、校验信息、`latest-native.json` 及为旧客户端保留的 `latest.json` 共五个
+> 公开资产。原生版从该版本起随包交付 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。
+> 旧 Tauri 2 应用、v1.4.0 等历史发布及其更新源保持原样。原生版的构建和验收见
+> [原生 Windows 打包说明](native/packaging/windows/README.md)、
+> [原生发布工具](scripts/native-release/README.md) 和[发布记录](RELEASE.md)。
 
 ## 安装与打开
 
-从 [GitHub Releases](https://github.com/Ck-epsilon/muran/releases/latest) 下载 `_<版本>_x64-setup.exe`，双击安装后从开始菜单打开 **幕间**。安装包构建时的名称以「幕间_」开头，上传到 Releases 后资产统一显示为下划线开头的名称；以 Releases 页实际附件为准。安装按当前 Windows 用户进行，不需要管理员权限；安装包内含 WebView2 离线安装器。
+原生 1.21.4 的正式安装器是
+[该 Release 的](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)
+`Muran-Native_1.21.4_x64-setup.exe`。下载后双击安装，再从开始菜单打开 **幕间**。它按当前
+Windows 用户安装到 `%LOCALAPPDATA%\幕间`，沿用「幕间」卸载登记名，不需要管理员权限。
+它由原生更新器的 minisign 兼容签名保护，但没有 Windows Authenticode 证书，首次手动运行
+可能显示未知发布者。
 
-- **1.0.1 及更早的版本不能自动升级。** 请手动下载并安装一次 **1.0.2 或更新的正式版**（例如 1.4.0），之后才会通过应用内更新收到后续版本。
-- 无需账号。首次打开可选一个媒体顶层文件夹；已有新版数据会继续沿用上次的文件夹、作品、播放位置、音色、字幕偏移与已听记录。
+旧 Tauri 2 的历史资产仍可在其 release 页面取得，资产名以 `_<版本>_x64-setup.exe` 格式
+显示，不具有本次原生版的随附许可。旧 Tauri 2 的 `1.0.1` 等历史升级说明不适用于当前
+原生包；从真实旧 Tauri 2 自动迁移也没有在本轮原生包验收中验证。原生 1.21.4 已在已安装
+原生 1.21.2 上实测自动升级；原机的默认入口切换尚未完成。
 
 ## 日常使用
 
@@ -52,8 +61,9 @@ npm run build
 npx tauri build
 ```
 
-开发调试用 `npx tauri dev`。上述命令与旧 Tauri 配置只用于复现和留档，**不是本次原生候选的
-构建步骤，这样生成的旧安装器不包含本次 adopted MITNC 副本，不得作为候选发布件分发**。
+开发调试用 `npx tauri dev`。上述命令与旧 Tauri 配置只用于复现和留档，**不是已发布的
+原生 1.21.4 的构建步骤；这样生成的旧安装器不包含 adopted MITNC 副本，不得当作原生
+发布件分发**。
 Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --lib`。旧栈的本地
 安装包与更新签名位于 `src-tauri/target/release/bundle/nsis/`；本地生成旧栈更新产物前，需按
 [架构与验证](docs/架构与验证.md) 设置签名密钥环境变量。不要把私钥、密码或 `.env` 提交到仓库。
@@ -68,16 +78,22 @@ Rust 检查在 `src-tauri` 目录运行 `cargo fmt --check` 与 `cargo test --li
 release/tag 的内容保持原样，不重写、不追溯加包。原生发布元数据预检会拒绝活动路径
 `.github/workflows/release.yml` 再次出现。
 
-采用新许可的版本**尚未正式发布**；当前只是本地候选提交与 test-mode 验证。正式采用需
-使用新的版本号（不能复用内容已固定的既有 `native-v1.21.3` 标签），从稳定提交由
-[原生发布工作流](.github/workflows/native-release.yml) 在 `native-vX.Y.Z` 标签上构建和
-签名，并在资产检查通过后发布。该流程仍需真实 CI、受保护密钥签名包及升级验收；签名使用
-仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，私钥及
-备份由仓库外控制。本候选没有启动正式构建或发布。
+采用新许可的原生版已于 2026-12-26 正式发布为
+[`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)。
+[原生发布工作流](.github/workflows/native-release.yml) 在标签提交
+`647fe84736910aaaae55f18c2cf583bd8b761675` 上完成 run
+[51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)，构建、签名、
+回读并发布了五个资产；资产哈希、独立验签和真实 1.21.2→1.21.4 升级验收见
+[发布记录](RELEASE.md)。签名使用仓库 Secrets `TAURI_SIGNING_PRIVATE_KEY`、
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，私钥及备份由仓库外控制。
+
+正式构建两轮上限已用尽：RC1 在元数据预检失败，RC2 成功；没有发出第三轮构建。发布已
+完成不等于总目标全部完成：本机真实默认入口、未复测的失败域与功能对照的剩余范围仍以
+任务证据为准；后续文档提交不重建安装器、不移动 `native-v1.21.4` 标签。
 
 ## 许可
 
-从采用 MITNC 的候选提交起，幕间的原创源代码与项目文档采用
+从采用 MITNC 的提交起，幕间的原创源代码与项目文档采用
 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)，SPDX：
 `LicenseRef-MITNC-1.0`，版权人 `Ck-epsilon`。这是 **source-available** 许可，不是
 OSI 认可的开源许可。许可对 `LICENSE` 第 2 节定义的 Excluded Party 保留全部权利：包括
@@ -90,13 +106,14 @@ sublicense、transfer、sell 或 knowingly provide 作品及特定派生物；�
 法律意见；完整定义与条件以原文为准。
 
 本项目采用冻结的 MITNC-1.0，而不是后续 1.1。版本差异、上游引用、许可文件字节及改动
-记录见 [许可与来源](docs/许可.md)。历史发布包没有因本候选提交而重新打包或追溯取得
-随附许可。原生候选从 `native/Cargo.toml` 与 `native/Cargo.lock` 构建，安装器随附
+记录见 [许可与来源](docs/许可.md)。旧 Tauri 2 历史发布包没有因这次许可变更重新打包或
+追溯取得随附许可。已发布的原生 1.21.4 从 `native/Cargo.toml` 与 `native/Cargo.lock`
+构建，安装器随附
 MITNC 的 `LICENSE.txt` 以及包含 285 个锁定解析依赖、536 段原文的
 [原生第三方通知](native/THIRD_PARTY_NOTICES.txt)。
 通知的覆盖范围、缺文件包的上游来源、许可表达式核对和复现方式见
 [原生第三方通知与核对记录](docs/原生第三方通知.md)；逐包列表见
 [原生第三方组件表](docs/native-third-party-components.csv)。旧 Tauri 2 应用的
 Tauri、React、rodio、Symphonia 等历史依赖列在
-[第三方组件](docs/第三方组件.md#旧-tauri-2-应用历史依赖)，不是原生候选的清单。开放古典
+[第三方组件](docs/第三方组件.md#旧-tauri-2-应用历史依赖)，不是原生版的清单。开放古典
 资料的逐项来源与许可见 [开放古典资料](docs/open-classical.md)。
