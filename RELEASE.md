@@ -1,5 +1,64 @@
 # 发布记录：幕间原生版
 
+## 1.21.5（当前候选，RC1 已预登记，尚未发出）
+
+### 交付版本
+
+- 版本号：**1.21.5**；计划标签 `native-v1.21.5`（尚未推送、尚未创建 Release）。
+- 交付范围：Windows x64 原生版的 per-user 安装器、安装器签名及校验和、
+  `latest-native.json` 原生更新源、为旧客户端保留的 `latest.json` 副本，共五个资产；
+  安装器随附 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。既有 `native-v1.21.4`
+  及更早的 Release、标签、资产不重写、不移动。
+- 交付给谁：GitHub `Ck-epsilon/muran` 的 Windows x64 原生版用户，包括已安装
+  1.21.4 的用户。这是新补丁版本；用于交付 1.21.4 之后的四个修复，不复用旧标签。
+- 1.21.5 带入的修复：聆听室画片固定为 16:10 画框（非 16:10 源图居中裁切，
+  不拉伸；源文件不改）；写权限恢复后清除旧的“无法写入设置”保存失败告警
+  （只清除该次失败文本，保留恢复/清理告警）；大尺寸静态 PNG 画片不再被
+  动画探针误拒；动画头扫描加固。对应已复核源码来自开发集成分支的
+  `8cec193`、`e3c9427`、`85f06c6`、`bc116f7`（本候选对发布仓的对应提交是下一项）。
+
+### 构建前检查与冻结输入
+
+- 源码提交：`2553e25acabac2814a183bfab4ee042578d382b7`（对发布仓 `native/` 同步
+  上述开发改动、升位 1.21.5、更新通知与候选文档）。之后只增加本发布记录；
+  标签指向包含这条记录的提交，不再改可执行文件、安装器、许可或通知输入。
+- `native/Cargo.lock` SHA-256 `83dab6afd2a810e84c1ef92462acd5771976850897d302f59ab9f166aeeb118c`；
+  `native/THIRD_PARTY_NOTICES.txt` 3,048,673 字节，SHA-256
+  `d99f3aa84ee2192131289f3c7ec3824b5363e40038a53a5eb362f5bc0bee564a`（285 个编号条目）。
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25)、cargo 1.100.1 (3acc79c0c 2026-11-05)；
+  GitHub Actions 使用 windows-latest 与 `dtolnay/rust-toolchain@stable`。
+- 已通过开发用检查：`cargo fmt --all -- --check` 退出 0；在 `native/` 跑
+  `cargo test --locked -- --test-threads=1` 与
+  `cargo test --locked --features native-updater -- --test-threads=1`，均
+  **474 passed / 0 failed / 1 ignored**；`Get-NativeReleaseMetadata.ps1 -Tag
+  native-v1.21.5` 通过（版本 1.21.5，安装器名 `Muran-Native_1.21.5_x64-setup.exe`）；
+  `New-NativeThirdPartyNotices.ps1 -Check` 通过（285 entries，3,048,673 B）。
+- 正式构建命令（发出即计本轮）：`git push origin refs/tags/native-v1.21.5`，从本记录
+  所在提交打轻量/普通标签并推送，触发一次 `.github/workflows/native-release.yml`
+  完成锁定测试、release 构建、NSIS 打包、受保护密钥签名、草稿资产复验与发布。
+- 验收/冒烟：`scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.5
+  -Repository Ck-epsilon/muran -BundleDirectory <下载目录>` 及独立验签器；从公开
+  资产下载后用安装器更新当前实际入口，再实际启动确认画片为 16:10、旧失败告警清除。
+  结果在发布后追记于此；正式发布资产哈希以工作流和验收记录为准。
+- 回滚点：上一版 Release `native-v1.21.4`，标签提交
+  `647fe84736910aaaae55f18c2cf583bd8b761675`；安装器原始 SHA-256
+  `5f5bec1204950eab78c01b0274f02f2defe19df0f22035b9d012f1688abcc6f0`。
+
+### RC 计数
+
+已用轮次：0 / 2（RC1 已预登记，尚未发出）
+
+| 轮次 | 时间 | 构建命令 | 源码哈希 | 结果 | 产物与哈希 | 阻断缺陷 |
+|---|---|---|---|---|---|---|
+| RC1 | 2026-12-26 21:00 +08:00 预登记 | `git push origin refs/tags/native-v1.21.5` | `2553e25acabac2814a183bfab4ee042578d382b7`（其后仅发布记录提交） | 待发出 | 待构建 | 无 |
+| RC2 | | | | | | |
+
+**当前状态：** 进行中。RC1 的冻结输入、命令和验收方式已登记；等待发出与结果回填。
+
+---
+
+# 1.21.4 发布记录（历史归档，原文保留）
+
 > 时点说明：本文的正式发布与验收记录写于 R28 时点，当时真实默认入口仍为 1.21.2。
 > 2026-12-26 的后续 R29 已完成真实默认入口切换、首启与文件回读，见文末“后续状态”。
 > R28 的封存报告、证据和公开资产没有被改写。
