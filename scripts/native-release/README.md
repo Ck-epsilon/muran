@@ -13,12 +13,18 @@ bundler.
 - the complete native source snapshot under `native/`;
 - the native workflow and the pinned release tooling in this directory.
 
-The snapshot in this candidate is the exact tracked export of upstream native
-commit `fced1c571fdff31d659670c189f2c39318984036` (the R26 closure candidate).
-It includes `src-tauri/`, because the native Rust binary source-includes
-modules from there. Exported build trees, logs and other untracked files are
-not part of the snapshot. The native workflow only addresses `native/`; it
-does not read the legacy Tauri manifest at the repository root.
+The candidate snapshot under `native/` is maintained in this release repository
+as a reviewed composite, not as a byte-for-byte export of a single upstream
+commit. It started from upstream native commit
+`fced1c571fdff31d659670c189f2c39318984036` (the R26 closure candidate) and
+accumulated later reviewed changes, the MITNC license and notice inputs,
+release identity files, and release version pinning. The tagged commit and its
+Cargo.lock hash printed in the notice are the authoritative input; later
+development heads and their test sets are not claimed to reproduce this
+snapshot exactly. The snapshot includes `src-tauri/`, because the native Rust
+binary source-includes modules from there. Exported build trees, logs and other
+untracked files are not part of the snapshot. The native workflow only addresses
+`native/`; it does not read the legacy Tauri manifest at the repository root.
 
 When advancing the native snapshot, export the reviewed native commit's
 tracked files into `native/`, keep the packaging README and installer version
