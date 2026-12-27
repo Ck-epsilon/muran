@@ -6,7 +6,7 @@
 
 `installer.nsi` 是原生版的 per-user NSIS 安装器，默认沿用旧 Tauri 版的安装位置
 `%LOCALAPPDATA%\幕间\muran.exe`、卸载登记名「幕间」与应用身份，因此不会出现新旧两个
-幕间并存。聆听文件夹、手账与 `%APPDATA%\studio.muran.listening-room` 下的数据不属于
+幕间并存。聆听文件夹与 `%APPDATA%\studio.muran.listening-room` 下的数据不属于
 安装目录，升级和卸载都不删除它们。
 
 ## 构建

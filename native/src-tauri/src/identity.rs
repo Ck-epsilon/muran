@@ -10,7 +10,7 @@
 //! instead of picking an arbitrary work.
 
 use crate::library;
-use crate::model::{Annotation, JournalDay, WorkView};
+use crate::model::{Annotation, WorkView};
 use crate::prefs::Persisted;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -30,7 +30,6 @@ pub struct CollisionMigrationState {
     /// entries remain untouched at their legacy keys, so only moved records and
     /// the singular resume pointer need a separate copy.
     pub archived_notes: Vec<Annotation>,
-    pub archived_journal: Vec<JournalDay>,
     pub archived_resume: Option<ArchivedResume>,
     /// A shared resume could not be assigned. Stay paused on every launch
     /// until the listener explicitly chooses or plays something; selecting
@@ -43,7 +42,6 @@ impl CollisionMigrationState {
         self.handled_work_ids.is_empty()
             && self.notices.is_empty()
             && self.archived_notes.is_empty()
-            && self.archived_journal.is_empty()
             && self.archived_resume.is_none()
             && !self.resume_choice_pending
     }
@@ -531,60 +529,6 @@ fn apply_group(
         ));
     }
 
-    let mut journal_changes: Vec<(usize, usize, String, String)> = Vec::new();
-    let mut pending_journal = 0usize;
-    for (day_index, day) in prefs.journal.iter().enumerate() {
-        for (track_index, entry) in day.tracks.iter().enumerate() {
-            if entry.work_id != legacy_work_id {
-                continue;
-            }
-            found = true;
-            match resolve_record(
-                candidates,
-                &entry.track_id,
-                &entry.work_title,
-                &entry.track_title,
-                entry.artwork.as_deref(),
-            ) {
-                Some((candidate, track)) => journal_changes.push((
-                    day_index,
-                    track_index,
-                    candidate.id.clone(),
-                    track.id.clone(),
-                )),
-                None => pending_journal += 1,
-            }
-        }
-    }
-    for (day_index, track_index, work_id, track_id) in journal_changes.iter() {
-        let original = prefs.journal[*day_index].tracks[*track_index].clone();
-        prefs.journal[*day_index].tracks[*track_index].work_id = work_id.clone();
-        prefs.journal[*day_index].tracks[*track_index].track_id = track_id.clone();
-        let date = prefs.journal[*day_index].date.clone();
-        if let Some(day) = state
-            .archived_journal
-            .iter_mut()
-            .find(|day| day.date == date)
-        {
-            day.tracks.push(original);
-        } else {
-            state.archived_journal.push(JournalDay {
-                date,
-                tracks: vec![original],
-            });
-        }
-    }
-    if !journal_changes.is_empty() {
-        counts
-            .preserved
-            .push(format!("手账记录 {0} 条", journal_changes.len()));
-    }
-    if pending_journal > 0 {
-        counts.pending.push(format!(
-            "手账记录 {pending_journal} 条（标题/封面也不足以判断属于哪一首曲目）"
-        ));
-    }
-
     let (resume, _changed, pending) = resume_outcome(legacy_work_id, candidates, prefs, state);
     if !matches!(&resume, ResumeOutcome::Untouched) {
         found = true;
@@ -642,7 +586,7 @@ fn apply_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Annotation, JournalDay, JournalTrack, LibraryView};
+    use crate::model::{Annotation, LibraryView};
 
     fn setup(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base =
@@ -692,23 +636,6 @@ mod tests {
             note: "这条记录必须继续指向原来的作品".into(),
             day: "2026-12-24".into(),
             created_at_ms: 1_766_543_210_000,
-        }
-    }
-
-    fn journal_entry(
-        work_id: &str,
-        track_id: &str,
-        work_title: &str,
-        track_title: &str,
-    ) -> JournalTrack {
-        JournalTrack {
-            work_id: work_id.into(),
-            track_id: track_id.into(),
-            work_title: work_title.into(),
-            track_title: track_title.into(),
-            artwork: None,
-            listened_ms: 60_000,
-            position_ms: 42_000.0,
         }
     }
 
@@ -765,13 +692,6 @@ mod tests {
                 "01",
             ),
         ];
-        prefs.journal = vec![JournalDay {
-            date: "2026-12-24".into(),
-            tracks: vec![
-                journal_entry(&old_work, &old_track, "Straße", "01"),
-                journal_entry(&old_work, &old_track, "STRASSE", "01"),
-            ],
-        }];
         prefs.work_id = Some(old_work.clone());
         prefs.track_id = Some(old_track.clone());
         prefs.position_ms = 90_000.0;
@@ -804,17 +724,10 @@ mod tests {
             prefs.notes[2].work_id, old_work,
             "ambiguous notes stay visible and old"
         );
-        assert_eq!(prefs.journal[0].tracks[0].work_id, old_first);
-        assert_eq!(prefs.journal[0].tracks[1].track_id, old_second_track);
         assert_eq!(prefs.collision_migration.archived_notes.len(), 2);
         assert_eq!(
             prefs.collision_migration.archived_notes[0].work_id,
             old_work
-        );
-        assert_eq!(prefs.collision_migration.archived_journal.len(), 1);
-        assert_eq!(
-            prefs.collision_migration.archived_journal[0].tracks.len(),
-            2
         );
         assert_eq!(prefs.work_id, None);
         assert_eq!(prefs.track_id, None);
@@ -832,7 +745,6 @@ mod tests {
         assert!(notice.contains("Straße") && notice.contains("STRASSE"));
         assert!(notice.contains("待处理项"));
         assert!(notice.contains("旁注 1 条"));
-        assert!(notice.contains("手账记录 2 条"));
 
         // The actual scanner now produces the same user-visible state the old
         // shared ids intended: selected art, manual subtitle, offset, played.
@@ -928,10 +840,6 @@ mod tests {
             "Straße",
             "01",
         )];
-        prefs.journal = vec![JournalDay {
-            date: "2026-12-24".into(),
-            tracks: vec![journal_entry(&old_work, &old_first_track, "Straße", "01")],
-        }];
         let outcome = migrate_legacy_collisions(&root, &mut prefs, &before.works);
         assert!(outcome.changed);
         assert_eq!(
@@ -958,7 +866,6 @@ mod tests {
         assert!(prefs.played.contains(&old_second_track_view));
         assert!(!prefs.played.contains(&old_first_track_view));
         assert_eq!(prefs.notes[0].work_id, old_first);
-        assert_eq!(prefs.journal[0].tracks[0].work_id, old_first);
         assert!(prefs.collision_migration.notices[0].contains("没有无法归属的旧项目"));
 
         // Save the migrated state, then load it exactly as a restart does.

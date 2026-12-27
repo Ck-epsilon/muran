@@ -69,28 +69,6 @@ pub struct Annotation {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct JournalTrack {
-    pub work_id: String,
-    pub track_id: String,
-    pub work_title: String,
-    pub track_title: String,
-    /// The illustration shown while this track was heard, when there was one.
-    pub artwork: Option<String>,
-    pub listened_ms: u64,
-    pub position_ms: f64,
-}
-
-/// One local listening day. Durations count time the audio engine was actually
-/// playing, not wall-clock time since the app opened.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct JournalDay {
-    pub date: String,
-    pub tracks: Vec<JournalTrack>,
-}
-
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SentenceSettings {
@@ -107,6 +85,8 @@ pub struct PreferencesView {
     pub glow_intensity: f32,
     pub relief_enabled: bool,
     pub relief_depth: f32,
+    /// Strength of the tuned near-ear interaural stage, 0..=1.
+    pub spatial_amount: f32,
     pub auto_organize: bool,
     pub sentence: SentenceSettings,
     /// Persistent account of old folded-path preferences that were recovered,
@@ -221,7 +201,6 @@ pub struct Snapshot {
     pub library: Option<LibraryView>,
     pub root: Option<String>,
     pub notes: Vec<Annotation>,
-    pub journal: Vec<JournalDay>,
     pub preferences: PreferencesView,
 }
 

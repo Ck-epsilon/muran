@@ -10,6 +10,58 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub const SPECTRUM_BANDS: usize = 12;
+pub const WAVE_POINTS: usize = 64;
+const SPECTRUM_EDGES_HZ: [f32; SPECTRUM_BANDS + 1] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 750.0, 1_000.0, 1_500.0, 2_000.0, 3_000.0, 4_500.0, 7_000.0,
+    12_000.0,
+];
+
+/// A real-time window of the audio actually being sent to the output device.
+/// Wave points are raw signed peak samples per block (the page normalizes both
+/// lanes against one shared display reference); RMS and band values are linear
+/// full-scale units so the page can present honest relative levels. This is a
+/// display summary, not a hearing test.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioAnalysis {
+    pub left_rms: f32,
+    pub right_rms: f32,
+    pub left_peak: f32,
+    pub right_peak: f32,
+    /// `(R - L) / (R + L)`, in −1..=1.
+    pub balance: f32,
+    /// Side RMS divided by mid RMS, clamped to 0..=2.
+    pub width: f32,
+    /// L/R correlation in −1..=1.
+    pub correlation: f32,
+    pub left_hz: f32,
+    pub right_hz: f32,
+    pub left_bands: [f32; SPECTRUM_BANDS],
+    pub right_bands: [f32; SPECTRUM_BANDS],
+    pub left_wave: [f32; WAVE_POINTS],
+    pub right_wave: [f32; WAVE_POINTS],
+}
+
+impl Default for AudioAnalysis {
+    fn default() -> Self {
+        Self {
+            left_rms: 0.0,
+            right_rms: 0.0,
+            left_peak: 0.0,
+            right_peak: 0.0,
+            balance: 0.0,
+            width: 0.0,
+            correlation: 0.0,
+            left_hz: 0.0,
+            right_hz: 0.0,
+            left_bands: [0.0; SPECTRUM_BANDS],
+            right_bands: [0.0; SPECTRUM_BANDS],
+            left_wave: [0.0; WAVE_POINTS],
+            right_wave: [0.0; WAVE_POINTS],
+        }
+    }
+}
+
 /// Values shared by the sound source and the application. The audio callback is
 /// the only writer of breath; controls never rebuild or lock the playback stream.
 pub struct AudioParams {
@@ -25,6 +77,13 @@ pub struct AudioParams {
     /// the strongest spectral peak of the processed audio, in hertz (zero when
     /// silent).  A generation mismatch means no fresh estimate exists.
     shape_hz: AtomicU64,
+    /// 0..=1 strength of the near-ear interaural stage. The audio thread reads
+    /// it without taking a lock; the UI can move it while playback continues.
+    spatial: AtomicU32,
+    /// Written only with `try_lock` from the audio thread, so the callback can
+    /// never wait for a UI reader. The previous complete window is kept when
+    /// the reader happens to hold the lock at a publish tick.
+    analysis: Mutex<AudioAnalysis>,
 }
 
 pub const PROFILE_ORIGINAL: u8 = 0;
@@ -43,6 +102,8 @@ impl AudioParams {
             }),
             breath: AtomicU64::new(0),
             shape_hz: AtomicU64::new(0),
+            spatial: AtomicU32::new(0.62_f32.to_bits()),
+            analysis: Mutex::new(AudioAnalysis::default()),
         }
     }
     pub fn volume(&self) -> f32 {
@@ -84,6 +145,29 @@ impl AudioParams {
             hz
         } else {
             0.0
+        }
+    }
+    pub fn spatial(&self) -> f32 {
+        f32::from_bits(self.spatial.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+    pub fn set_spatial(&self, value: f32) {
+        if value.is_finite() {
+            self.spatial
+                .store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+    pub fn analysis(&self) -> AudioAnalysis {
+        self.analysis
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+    fn publish_analysis(&self, epoch: u32, next: AudioAnalysis) {
+        if epoch != self.breath_epoch() {
+            return;
+        }
+        if let Ok(mut slot) = self.analysis.try_lock() {
+            *slot = next;
         }
     }
     fn publish_shape(&self, epoch: u32, hz: f32) {
@@ -129,6 +213,9 @@ impl AudioParams {
                 Ok(_) => break,
                 Err(actual) => observed = actual,
             }
+        }
+        if let Ok(mut slot) = self.analysis.lock() {
+            *slot = AudioAnalysis::default();
         }
     }
 }
@@ -215,10 +302,11 @@ const TUNED_SIDE: &[Band] = &[
     },
 ];
 
-/// The near-ear profile deliberately has no mid/side stage. Binaural pans,
-/// breath moving beside one ear and tiny taps are carried by genuine
-/// inter-channel differences; they must not be mixed together or widened.
-/// The EQ keeps whispered consonants forward without lifting sibilant hiss,
+/// The near-ear profile keeps the stereo channels separate, applies a gentle
+/// side-channel air contour, then adds a small delayed, low-passed opposite-
+/// ear copy (NearFieldStage). The original inter-channel differences remain
+/// dominant; the channels are never folded into mono. The EQ keeps whispered
+/// consonants forward without lifting sibilant hiss,
 /// while the slow, stereo-linked leveler below brings quiet detail up and
 /// gently contains a sudden tap. It is a listening profile, not a denoiser:
 /// quiet breaths and room tone are not gated away.
@@ -436,6 +524,61 @@ impl Biquad {
     }
 }
 
+/// A deliberately small near-ear interaural stage, used only by the tuned
+/// listening profile. A delayed, low-passed copy of the opposite channel is
+/// mixed with each direct channel: the head-shadow style loss and sub-
+/// millisecond interaural time difference give headphones a more intimate,
+/// in-head image without replacing the stereo recording or claiming to be an
+/// individual HRTF. The amount is smoothed by the caller.
+struct NearFieldStage {
+    delay: Vec<[f64; 2]>,
+    write: usize,
+    lowpass: [f64; 2],
+    coefficient: f64,
+    spatial: f64,
+}
+
+impl NearFieldStage {
+    fn new(sample_rate: f64, spatial: f32) -> Self {
+        let rate = sample_rate.clamp(4_000.0, 192_000.0);
+        let delay_frames = ((rate * 0.00025).round() as usize).clamp(1, 256);
+        let coefficient = 1.0 - (-std::f64::consts::TAU * 1_800.0 / rate).exp();
+        Self {
+            delay: vec![[0.0, 0.0]; delay_frames],
+            write: 0,
+            lowpass: [0.0, 0.0],
+            coefficient,
+            spatial: if spatial.is_finite() {
+                spatial.clamp(0.0, 1.0) as f64
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn set_spatial(&mut self, spatial: f32) {
+        if spatial.is_finite() {
+            self.spatial = spatial.clamp(0.0, 1.0) as f64;
+        }
+    }
+
+    fn process(&mut self, frame: &mut [f64]) {
+        if frame.len() != 2 {
+            return;
+        }
+        let delayed = self.delay[self.write];
+        self.delay[self.write] = [frame[0], frame[1]];
+        self.write = (self.write + 1) % self.delay.len();
+        let a = self.coefficient;
+        self.lowpass[0] += a * (delayed[1] - self.lowpass[0]);
+        self.lowpass[1] += a * (delayed[0] - self.lowpass[1]);
+        let wet = 0.30 * self.spatial;
+        let dry = 1.0 - wet * 0.55;
+        frame[0] = frame[0] * dry + self.lowpass[0] * wet;
+        frame[1] = frame[1] * dry + self.lowpass[1] * wet;
+    }
+}
+
 /// The tuned profile is the original app's eight-band voice contour, plus its
 /// mid/side stage, preamp, and soft ceiling. Original is a true bypass.
 struct ToneChain {
@@ -444,6 +587,7 @@ struct ToneChain {
     ceiling: f64,
     filters: Vec<Vec<Biquad>>,
     side: Vec<Biquad>,
+    near_field: Option<NearFieldStage>,
     leveler: Option<WhisperLeveler>,
 }
 
@@ -456,6 +600,7 @@ impl ToneChain {
                 ceiling: 1.0,
                 filters: Vec::new(),
                 side: Vec::new(),
+                near_field: None,
                 leveler: None,
             };
         }
@@ -469,7 +614,7 @@ impl ToneChain {
                     .collect()
             })
             .collect();
-        let side = if tuned && channels == 2 {
+        let side = if channels == 2 {
             TUNED_SIDE
                 .iter()
                 .filter_map(|band| Biquad::new(*band, sample_rate))
@@ -483,7 +628,15 @@ impl ToneChain {
             ceiling: if tuned { 0.98 } else { 0.95 },
             filters,
             side,
+            near_field: (profile == PROFILE_ASMR && channels == 2)
+                .then(|| NearFieldStage::new(sample_rate, 0.62)),
             leveler: (!tuned).then(|| WhisperLeveler::new(sample_rate)),
+        }
+    }
+
+    fn set_spatial(&mut self, spatial: f32) {
+        if let Some(stage) = self.near_field.as_mut() {
+            stage.set_spatial(spatial);
         }
     }
 
@@ -500,6 +653,9 @@ impl ToneChain {
         }
         if let Some(leveler) = self.leveler.as_mut() {
             leveler.process(frame);
+        }
+        if let Some(stage) = self.near_field.as_mut() {
+            stage.process(frame);
         }
         if frame.len() == 2 && !self.side.is_empty() {
             let middle = (frame[0] + frame[1]) / 2.0;
@@ -528,17 +684,28 @@ const SHAPE_HOP: usize = 1024;
 const SHAPE_MIN_HZ: f32 = 55.0;
 const SHAPE_MAX_HZ: f32 = 2000.0;
 
-/// Strongest spectral peak of a Hann-windowed, mean-removed mono window.
-/// Silence or RMS below the floor returns zero. Broadband noise may still
-/// pass the energy threshold: this is an acoustic summary for the room's ink,
-/// not a tonal-noise classifier or polyphonic transcription.
-fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
+/// Strongest spectral peak and a 12-band energy summary of a Hann-windowed,
+/// mean-removed window. Silence returns zero. This is an acoustic display
+/// summary for the listening room, not a transcription or hearing test.
+#[derive(Clone, Debug, Default)]
+struct SpectralSummary {
+    peak_hz: f32,
+    bands: [f32; SPECTRUM_BANDS],
+}
+
+fn spectral_summary(
+    samples: &[f32],
+    sample_rate: u32,
+    min_hz: f32,
+    max_hz: f32,
+) -> SpectralSummary {
     let n = samples.len();
-    if !n.is_power_of_two() || n < 256 || sample_rate < 2_000 {
-        return 0.0;
+    let mut summary = SpectralSummary::default();
+    if !n.is_power_of_two() || !(256..=SHAPE_WINDOW).contains(&n) || sample_rate < 2_000 {
+        return summary;
     }
     if samples.iter().any(|sample| !sample.is_finite()) {
-        return 0.0;
+        return summary;
     }
     let mean = samples.iter().map(|&sample| sample as f64).sum::<f64>() / n as f64;
     let rms = (samples
@@ -551,13 +718,15 @@ fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
         / n as f64)
         .sqrt();
     if rms < 0.0005 {
-        return 0.0;
+        return summary;
     }
 
-    let mut re = vec![0.0f64; n];
-    let mut im = vec![0.0f64; n];
+    // The audio callback calls this on every analysis hop. Fixed stack
+    // scratch buffers keep that real-time path allocation-free.
+    let mut re = [0.0f64; SHAPE_WINDOW];
+    let mut im = [0.0f64; SHAPE_WINDOW];
     for (index, &sample) in samples.iter().enumerate() {
-        // Periodic Hann.  n is a power of two here.
+        // Periodic Hann. n is a power of two here.
         let window = 0.5 - 0.5 * (std::f64::consts::TAU * index as f64 / n as f64).cos();
         re[index] = (sample as f64 - mean) * window;
     }
@@ -598,16 +767,29 @@ fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
         len <<= 1;
     }
 
-    let low = ((SHAPE_MIN_HZ as f64 * n as f64 / sample_rate as f64).ceil() as usize).max(1);
-    let high =
-        ((SHAPE_MAX_HZ as f64 * n as f64 / sample_rate as f64).floor() as usize).min(n / 2 - 1);
+    let power_at = |bin: usize| re[bin] * re[bin] + im[bin] * im[bin];
+    let nyquist = n / 2 - 1;
+    for (band, pair) in summary.bands.iter_mut().zip(SPECTRUM_EDGES_HZ.windows(2)) {
+        let low = ((pair[0] as f64 * n as f64 / sample_rate as f64).ceil() as usize).max(1);
+        let high = ((pair[1] as f64 * n as f64 / sample_rate as f64).floor() as usize).min(nyquist);
+        if low > high {
+            continue;
+        }
+        let power = (low..=high).map(power_at).sum::<f64>();
+        // A full-scale sine has one-sided Hann magnitude N/4; multiplying by
+        // 4/N gives an amplitude-like 0..=1 reading for the band strip.
+        *band = (power.sqrt() * 4.0 / n as f64).clamp(0.0, 1.0) as f32;
+    }
+
+    let low = ((min_hz as f64 * n as f64 / sample_rate as f64).ceil() as usize).max(1);
+    let high = ((max_hz as f64 * n as f64 / sample_rate as f64).floor() as usize).min(nyquist);
     if low >= high {
-        return 0.0;
+        return summary;
     }
     let mut best = low;
     let mut best_power = 0.0f64;
     for bin in low..=high {
-        let power = re[bin] * re[bin] + im[bin] * im[bin];
+        let power = power_at(bin);
         if power > best_power {
             best_power = power;
             best = bin;
@@ -616,9 +798,9 @@ fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
     // Require a peak above the window's mean power. This is an energy floor,
     // not a tonal/noise classifier: broadband noise can still produce a peak.
     if best_power < n as f64 * rms * rms {
-        return 0.0;
+        return summary;
     }
-    let magnitude = |bin: usize| (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
+    let magnitude = |bin: usize| power_at(bin).sqrt();
     let (before, at, after) = (magnitude(best - 1), magnitude(best), magnitude(best + 1));
     let denominator = before - 2.0 * at + after;
     let delta = if denominator.abs() > f64::EPSILON {
@@ -627,10 +809,103 @@ fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
         0.0
     };
     let hz = (best as f64 + delta) * sample_rate as f64 / n as f64;
-    if (SHAPE_MIN_HZ as f64..=SHAPE_MAX_HZ as f64).contains(&hz) {
-        hz as f32
+    if (min_hz as f64..=max_hz as f64).contains(&hz) {
+        summary.peak_hz = hz as f32;
+    }
+    summary
+}
+
+fn dominant_frequency(samples: &[f32], sample_rate: u32) -> f32 {
+    spectral_summary(samples, sample_rate, SHAPE_MIN_HZ, SHAPE_MAX_HZ).peak_hz
+}
+
+fn stereo_analysis(left: &[f32], right: &[f32], sample_rate: u32) -> AudioAnalysis {
+    let n = left.len().min(right.len());
+    if n < 256 {
+        return AudioAnalysis::default();
+    }
+    let left = &left[..n];
+    let right = &right[..n];
+    let rms = |samples: &[f32]| {
+        (samples
+            .iter()
+            .map(|&value| (value as f64).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt() as f32
+    };
+    let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |high, &v| high.max(v.abs()));
+    let left_rms = rms(left);
+    let right_rms = rms(right);
+    let left_peak = peak(left);
+    let right_peak = peak(right);
+    let sum = left_rms + right_rms;
+    let balance = if sum > 1.0e-9 {
+        ((right_rms - left_rms) / sum).clamp(-1.0, 1.0)
     } else {
         0.0
+    };
+    let (mut left_energy, mut right_energy, mut cross) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut mid_energy, mut side_energy) = (0.0_f64, 0.0_f64);
+    for (&l, &r) in left.iter().zip(right) {
+        let (l, r) = (l as f64, r as f64);
+        left_energy += l * l;
+        right_energy += r * r;
+        cross += l * r;
+        let mid = (l + r) * 0.5;
+        let side = (l - r) * 0.5;
+        mid_energy += mid * mid;
+        side_energy += side * side;
+    }
+    let denominator = (left_energy * right_energy).sqrt();
+    let correlation = if denominator > 1.0e-12 {
+        (cross / denominator).clamp(-1.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let width = if mid_energy > 1.0e-12 {
+        (side_energy / mid_energy).sqrt().min(2.0) as f32
+    } else {
+        0.0
+    };
+    let left_summary = spectral_summary(left, sample_rate, 40.0, 12_000.0);
+    let right_summary = spectral_summary(right, sample_rate, 40.0, 12_000.0);
+    let mut left_wave = [0.0_f32; WAVE_POINTS];
+    let mut right_wave = [0.0_f32; WAVE_POINTS];
+    // One peak-preserving point per 32-frame block: a 64-point signed envelope
+    // for the display. Plain block averaging would erase high frequencies; it
+    // is still an envelope, not a full-rate oscilloscope trace.
+    let bucket = n / WAVE_POINTS;
+    for index in 0..WAVE_POINTS {
+        let start = index * bucket;
+        let end = start + bucket;
+        left_wave[index] = left[start..end]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0);
+        right_wave[index] = right[start..end]
+            .iter()
+            .copied()
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
+            .clamp(-1.0, 1.0);
+    }
+    AudioAnalysis {
+        left_rms,
+        right_rms,
+        left_peak,
+        right_peak,
+        balance,
+        width,
+        correlation,
+        left_hz: left_summary.peak_hz,
+        right_hz: right_summary.peak_hz,
+        left_bands: left_summary.bands,
+        right_bands: right_summary.bands,
+        left_wave,
+        right_wave,
     }
 }
 
@@ -656,6 +931,9 @@ struct ProcessedSource<S: Source> {
     energy: f64,
     energy_count: u32,
     shape_samples: Vec<f32>,
+    left_samples: Vec<f32>,
+    right_samples: Vec<f32>,
+    spatial_level: f32,
 }
 
 impl<S: Source> ProcessedSource<S> {
@@ -665,13 +943,16 @@ impl<S: Source> ProcessedSource<S> {
         let profile = params.profile();
         let breath_epoch = params.breath_epoch();
         let target_gain = if params.muted() { 0.0 } else { params.volume() };
+        let spatial_level = params.spatial();
+        let mut current = ToneChain::new(profile, sample_rate as f64, channels);
+        current.set_spatial(spatial_level);
         Self {
             inner,
             params,
             channels,
             sample_rate,
             profile,
-            current: ToneChain::new(profile, sample_rate as f64, channels),
+            current,
             previous: None,
             fade_total: ((sample_rate as f64 * 0.028).round() as u32).max(1),
             fade_left: 0,
@@ -687,6 +968,9 @@ impl<S: Source> ProcessedSource<S> {
             energy: 0.0,
             energy_count: 0,
             shape_samples: Vec::with_capacity(SHAPE_WINDOW),
+            left_samples: Vec::with_capacity(SHAPE_WINDOW),
+            right_samples: Vec::with_capacity(SHAPE_WINDOW),
+            spatial_level,
         }
     }
 
@@ -694,6 +978,8 @@ impl<S: Source> ProcessedSource<S> {
         let profile = self.params.profile();
         self.profile = profile;
         self.current = ToneChain::new(profile, self.sample_rate as f64, self.channels);
+        self.spatial_level = self.params.spatial();
+        self.current.set_spatial(self.spatial_level);
         self.previous = None;
         self.fade_left = 0;
         self.target_gain = if self.params.muted() {
@@ -706,6 +992,8 @@ impl<S: Source> ProcessedSource<S> {
         self.energy = 0.0;
         self.energy_count = 0;
         self.shape_samples.clear();
+        self.left_samples.clear();
+        self.right_samples.clear();
         self.output_index = self.channels;
         self.params.reset_breath();
         self.breath_epoch = self.params.breath_epoch();
@@ -733,15 +1021,22 @@ impl<S: Source> Iterator for ProcessedSource<S> {
             self.energy = 0.0;
             self.energy_count = 0;
             self.shape_samples.clear();
+            self.left_samples.clear();
+            self.right_samples.clear();
         }
         let profile = self.params.profile();
         if profile != self.profile {
-            self.previous = Some(std::mem::replace(
-                &mut self.current,
-                ToneChain::new(profile, self.sample_rate as f64, self.channels),
-            ));
+            let mut next = ToneChain::new(profile, self.sample_rate as f64, self.channels);
+            next.set_spatial(self.spatial_level);
+            self.previous = Some(std::mem::replace(&mut self.current, next));
             self.fade_left = self.fade_total;
             self.profile = profile;
+        }
+        let target_spatial = self.params.spatial();
+        self.spatial_level += (target_spatial - self.spatial_level) * self.smooth;
+        self.current.set_spatial(self.spatial_level);
+        if let Some(previous) = self.previous.as_mut() {
+            previous.set_spatial(self.spatial_level);
         }
         if let Some(previous) = self.previous.as_mut() {
             self.previous_frame.copy_from_slice(&self.input);
@@ -768,11 +1063,24 @@ impl<S: Source> Iterator for ProcessedSource<S> {
         }
         if self.channels > 0 {
             let mono = self.output.iter().sum::<f32>() / self.channels as f32;
+            let (left, right) = if self.channels >= 2 {
+                (self.output[0], self.output[1])
+            } else {
+                (mono, mono)
+            };
             self.shape_samples.push(mono);
+            self.left_samples.push(left);
+            self.right_samples.push(right);
             if self.shape_samples.len() == SHAPE_WINDOW {
                 let hz = dominant_frequency(&self.shape_samples, self.sample_rate);
                 self.params.publish_shape(self.breath_epoch, hz);
-                self.shape_samples.drain(..SHAPE_WINDOW - SHAPE_HOP);
+                let analysis =
+                    stereo_analysis(&self.left_samples, &self.right_samples, self.sample_rate);
+                self.params.publish_analysis(self.breath_epoch, analysis);
+                let drop_frames = SHAPE_WINDOW - SHAPE_HOP;
+                self.shape_samples.drain(..drop_frames);
+                self.left_samples.drain(..drop_frames);
+                self.right_samples.drain(..drop_frames);
             }
         }
         if self.previous.is_some() {
@@ -1569,14 +1877,15 @@ mod tests {
     }
 
     #[test]
-    fn asmr_profile_keeps_the_binaural_channels_separate() {
+    fn asmr_profile_uses_a_controlled_binaural_crossfeed() {
         let params = Arc::new(AudioParams::new(1.0, false, false));
         params.set_profile(PROFILE_ASMR);
+        params.set_spatial(1.0);
         let frames = 48_000;
         let data: Vec<f32> = (0..frames)
             .flat_map(|frame| {
                 let value =
-                    (2.0 * std::f32::consts::PI * 4_000.0 * frame as f32 / 48_000.0).sin() * 0.2;
+                    (2.0 * std::f32::consts::PI * 440.0 * frame as f32 / 48_000.0).sin() * 0.2;
                 [value, 0.0]
             })
             .collect();
@@ -1594,13 +1903,106 @@ mod tests {
         }
         assert!(left_energy > 0.01);
         assert!(
-            right_energy < 1.0e-16,
-            "a left-only effect must not leak or be cancelled: {right_energy}"
+            right_energy > 0.0001,
+            "crossfeed should reach the other ear"
+        );
+        assert!(
+            right_energy < left_energy * 0.30,
+            "the direct channel must stay dominant: left={left_energy} right={right_energy}"
         );
         let chain = ToneChain::new(PROFILE_ASMR, 48_000.0, 2);
-        assert!(chain.side.is_empty());
+        assert_eq!(chain.side.len(), 2);
+        assert!(chain.near_field.is_some());
         assert!(chain.leveler.is_some());
         assert_eq!(chain.filters[0].len(), ASMR.len());
+    }
+
+    #[test]
+    fn stereo_analysis_distinguishes_channels_spectrum_and_width() {
+        let sample_rate = 48_000u32;
+        let frames = 2_048usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / sample_rate as f32).sin() * 0.2)
+            .collect();
+        let right: Vec<f32> = (0..frames)
+            .map(|i| (std::f32::consts::TAU * 1_760.0 * i as f32 / sample_rate as f32).sin() * 0.1)
+            .collect();
+        let analysis = stereo_analysis(&left, &right, sample_rate);
+        assert!((analysis.left_rms - 0.1414).abs() < 0.01, "{analysis:?}");
+        assert!((analysis.right_rms - 0.0707).abs() < 0.01, "{analysis:?}");
+        assert!((analysis.left_hz - 440.0).abs() < 24.0, "{analysis:?}");
+        assert!((analysis.right_hz - 1_760.0).abs() < 24.0, "{analysis:?}");
+        assert!(
+            analysis.balance < -0.2,
+            "left should be louder: {:?}",
+            analysis.balance
+        );
+        assert!(
+            analysis.width > 0.5,
+            "different L/R content has side energy"
+        );
+        assert!(
+            analysis.correlation.abs() < 0.2,
+            "different frequencies correlate weakly"
+        );
+        let strongest = |bands: &[f32; SPECTRUM_BANDS]| {
+            bands
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+        assert_eq!(strongest(&analysis.left_bands), 3);
+        assert_eq!(strongest(&analysis.right_bands), 7);
+        assert!(analysis.left_wave.iter().any(|sample| sample.abs() > 0.1));
+        assert!(analysis.right_wave.iter().any(|sample| sample.abs() > 0.05));
+        assert!(analysis.left_bands.iter().any(|v| *v > 0.1));
+        assert!(analysis.right_bands.iter().any(|v| *v > 0.05));
+    }
+
+    #[test]
+    fn processed_source_publishes_the_latest_two_channel_analysis_window() {
+        let params = Arc::new(AudioParams::new(1.0, false, false));
+        let samples: Vec<f32> = (0..4_096)
+            .flat_map(|i| {
+                let phase = std::f32::consts::TAU * i as f32 / 48_000.0;
+                [(phase * 440.0).sin() * 0.18, (phase * 880.0).sin() * 0.09]
+            })
+            .collect();
+        let mut source = ProcessedSource::new(buffer(samples, 48_000, 2), params.clone());
+        for _ in 0..(4_096 * 2) {
+            let _ = source.next();
+        }
+        let analysis = params.analysis();
+        assert!(analysis.left_rms > 0.05, "{analysis:?}");
+        assert!(analysis.right_rms > 0.02, "{analysis:?}");
+        assert!((analysis.left_hz - 440.0).abs() < 24.0, "{analysis:?}");
+        assert!((analysis.right_hz - 880.0).abs() < 24.0, "{analysis:?}");
+        assert!(analysis.left_peak > analysis.right_peak);
+        params.reset_breath();
+        assert_eq!(params.analysis(), AudioAnalysis::default());
+    }
+
+    #[test]
+    fn near_field_stage_adds_a_delayed_opposite_ear_copy_only_when_asked() {
+        let mut stage = NearFieldStage::new(48_000.0, 1.0);
+        let mut right_energy = 0.0_f64;
+        for i in 0..4_800 {
+            let mut frame = [
+                (std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0).sin() * 0.2,
+                0.0,
+            ];
+            stage.process(&mut frame);
+            right_energy += frame[1] * frame[1];
+        }
+        assert!(right_energy > 1.0e-5, "opposite ear must receive a copy");
+        let mut silent = NearFieldStage::new(48_000.0, 0.0);
+        for _ in 0..480 {
+            let mut frame = [0.25, 0.0];
+            silent.process(&mut frame);
+            assert!(frame[1].abs() < 1.0e-12);
+        }
     }
 
     #[test]

@@ -11,6 +11,8 @@ use crate::moments;
 use crate::prefs::{self, Persisted};
 use crate::subtitles;
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,9 +43,6 @@ struct Data {
     window_mode: WindowMode,
     breath_rest: f32,
     last_save: Instant,
-    /// When the playback loop last accounted for listening time. A sleeping
-    /// computer must not turn its suspended hours into listening time.
-    last_listen_tick: Option<Instant>,
     sentence_loop: Option<LoopState>,
     storage_warning: Option<String>,
     /// Exact message produced by the most recent failed settings write. A
@@ -440,6 +439,7 @@ fn preferences_view(prefs: &Persisted) -> PreferencesView {
         glow_intensity: prefs.glow_intensity,
         relief_enabled: prefs.relief_enabled,
         relief_depth: prefs.relief_depth,
+        spatial_amount: prefs.spatial_amount,
         auto_organize: prefs.auto_organize,
         identity_migration_notice: if prefs.collision_migration.notices.is_empty() {
             None
@@ -453,6 +453,40 @@ fn preferences_view(prefs: &Persisted) -> PreferencesView {
             repeats: prefs.sentence_repeats,
         },
     }
+}
+
+/// Cheap identity for the catalogue-facing part of a snapshot. The listening
+/// UI polls playback several times a second; deep-cloning every subtitle cue
+/// on each poll would make a large library progressively more expensive.
+fn library_hash(root: &str, works: &[WorkView]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    root.hash(&mut hasher);
+    works.len().hash(&mut hasher);
+    for work in works {
+        work.id.hash(&mut hasher);
+        work.title.hash(&mut hasher);
+        work.directory.hash(&mut hasher);
+        work.selected_art.hash(&mut hasher);
+        work.artworks.hash(&mut hasher);
+        work.tracks.len().hash(&mut hasher);
+        for track in &work.tracks {
+            track.id.hash(&mut hasher);
+            track.title.hash(&mut hasher);
+            track.audio_path.hash(&mut hasher);
+            track.subtitle_name.hash(&mut hasher);
+            track.subtitle_status.hash(&mut hasher);
+            track.subtitle_error.hash(&mut hasher);
+            track.offset_ms.to_bits().hash(&mut hasher);
+            track.played.hash(&mut hasher);
+            for cue in &track.cues {
+                cue.start.to_bits().hash(&mut hasher);
+                cue.end.to_bits().hash(&mut hasher);
+                cue.lines.hash(&mut hasher);
+                cue.open_ended.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -764,6 +798,7 @@ impl Runtime {
         }
         let engine = AudioEngine::new(prefs.volume, prefs.muted, false);
         engine.params().set_profile(tone_profile(&prefs.tone));
+        engine.params().set_spatial(prefs.spatial_amount);
         let transfers = Transfers::new();
         let data = Data {
             directory: directory.clone(),
@@ -778,7 +813,6 @@ impl Runtime {
             window_mode: WindowMode::Main,
             breath_rest: 0.0,
             last_save: Instant::now(),
-            last_listen_tick: Some(Instant::now()),
             sentence_loop: None,
             storage_warning,
             storage_save_warning: None,
@@ -881,40 +915,10 @@ impl Runtime {
             .engine
             .params()
             .set_profile(tone_profile(&data.prefs.tone));
-    }
-
-    /// Convert wall-clock intervals into listening time only while the engine
-    /// is actually advancing. Paused, buffering-like loop rests and error
-    /// states contribute nothing. The upper bound prevents a suspended
-    /// computer from crediting hours in a single tick.
-    fn flush_listening(&self, data: &mut Data) {
-        let now = Instant::now();
-        let last = data.last_listen_tick.replace(now);
-        let Some(last) = last else {
-            return;
-        };
-        if !data.playing || !self.inner.engine.is_playing() || data.works.is_empty() {
-            return;
-        }
-        let elapsed = now.saturating_duration_since(last);
-        let milliseconds = (elapsed.as_secs_f64() * 1000.0).round().clamp(0.0, 500.0) as u64;
-        if milliseconds == 0 {
-            return;
-        }
-        let position = self.inner.engine.position_ms().max(0.0);
-        let position = if position.is_finite() {
-            position.min(data.duration_ms.max(0.0))
-        } else {
-            data.position_ms.max(0.0)
-        };
-        let Some(work) = data.works.get(data.work_index) else {
-            return;
-        };
-        let Some(track) = work.tracks.get(data.track_index) else {
-            return;
-        };
-        let day = moments::current_local_day();
-        moments::record_listening(&mut data.prefs, work, track, &day, milliseconds, position);
+        self.inner
+            .engine
+            .params()
+            .set_spatial(data.prefs.spatial_amount);
     }
 
     fn mark_played(data: &mut Data) {
@@ -984,7 +988,7 @@ impl Runtime {
             return;
         }
         match self.inner.engine.ensure_playing() {
-            Ok(()) => data.last_listen_tick = Some(Instant::now()),
+            Ok(()) => {}
             Err(message) => {
                 data.playing = false;
                 data.error = Some(message);
@@ -1005,7 +1009,6 @@ impl Runtime {
         let resuming_saved_root = restore.is_some();
         let (mut scan_prefs, binding_cache, epoch, mut old_ids) = {
             let mut data = self.lock();
-            self.flush_listening(&mut data);
             data.root_epoch = data.root_epoch.wrapping_add(1);
             let epoch = data.root_epoch;
             // Work/track ids are hashes of root-relative paths. They collide
@@ -1171,12 +1174,10 @@ impl Runtime {
             return;
         };
         let work_id = data.works[work_index].id.clone();
-        self.flush_listening(data);
         data.work_index = work_index;
         data.track_index = track_index;
         data.sentence_loop = None;
         data.playing = false;
-        data.last_listen_tick = Some(Instant::now());
         data.position_ms = 0.0;
         data.duration_ms = 0.0;
         data.breath_rest = 0.0;
@@ -1206,7 +1207,6 @@ impl Runtime {
                     match self.inner.engine.ensure_playing() {
                         Ok(()) => {
                             data.playing = true;
-                            data.last_listen_tick = Some(Instant::now());
                             data.prefs.played.insert(track.id.clone());
                             if let Some(t) = data
                                 .works
@@ -1245,9 +1245,46 @@ impl Runtime {
             },
             root: data.prefs.root.clone(),
             notes: data.prefs.notes.clone(),
-            journal: data.prefs.journal.clone(),
             preferences: preferences_view(&data.prefs),
         }
+    }
+
+    /// Identity of the runtime's catalogue view, or `None` when it is empty.
+    /// Callers compare this cheap token with the one from their last full
+    /// snapshot before deciding whether another deep clone is necessary.
+    pub fn library_token(&self) -> Option<u64> {
+        let data = self.lock();
+        if data.works.is_empty() {
+            return None;
+        }
+        Some(library_hash(
+            data.prefs.root.as_deref().unwrap_or_default(),
+            &data.works,
+        ))
+    }
+
+    pub fn library_view_token(library: &LibraryView) -> u64 {
+        library_hash(&library.root, &library.works)
+    }
+
+    /// Refresh the frequently changing fields in an existing snapshot without
+    /// cloning `works` or its subtitle cues. The caller first verifies that
+    /// `library_token` still equals the library already held in the snapshot.
+    pub fn refresh_live(&self, snapshot: &mut Snapshot) {
+        let data = self.lock();
+        let params = self.inner.engine.params();
+        let audio_recovering = self.inner.engine.is_recovering();
+        snapshot.playback = playback_view(&data, &params, audio_recovering);
+        snapshot.root = data.prefs.root.clone();
+        snapshot.notes = data.prefs.notes.clone();
+        snapshot.preferences = preferences_view(&data.prefs);
+    }
+
+    /// Latest window of the processed stereo output for the tuner page. It is
+    /// intentionally read directly from the engine rather than copied into
+    /// every playback snapshot: only the visualizer needs this detail.
+    pub fn audio_analysis(&self) -> crate::audio::AudioAnalysis {
+        self.inner.engine.params().analysis()
     }
 
     pub fn emit<E: AppEvents>(&self, app: &E) -> PlaybackView {
@@ -1389,7 +1426,6 @@ impl Runtime {
     fn select_folder(&self, folder: &Path) -> Result<Snapshot, String> {
         let (restore, autoplay) = {
             let mut data = self.lock();
-            self.flush_listening(&mut data);
             let waiting = data
                 .sentence_loop
                 .as_ref()
@@ -1417,7 +1453,6 @@ impl Runtime {
     pub fn rescan(&self) -> Result<Snapshot, String> {
         let (root, mut scan_prefs, binding_cache, epoch) = {
             let mut data = self.lock();
-            self.flush_listening(&mut data);
             let Some(root) = data.prefs.root.clone().map(PathBuf::from) else {
                 return Ok(self.snapshot_from(&data));
             };
@@ -1698,7 +1733,6 @@ impl Runtime {
         } else if data.playing {
             data.position_ms = self.inner.engine.position_ms();
             let breath_before_pause = self.inner.engine.params().breath();
-            self.flush_listening(data);
             self.inner.engine.pause();
             if breath_before_pause.is_finite() {
                 data.breath_rest = breath_before_pause.clamp(0.0, 1.0);
@@ -1716,14 +1750,12 @@ impl Runtime {
                 // pause); only the scheduled short rest keeps the engine
                 // silent until its deadline.
                 data.playing = true;
-                data.last_listen_tick = Some(Instant::now());
                 self.save(data);
                 return Ok(());
             }
             match self.inner.engine.play() {
                 Ok(()) => {
                     data.playing = true;
-                    data.last_listen_tick = Some(Instant::now());
                     if let Some(track) = current_track(data) {
                         let id = track.id.clone();
                         data.prefs.played.insert(id);
@@ -1759,7 +1791,6 @@ impl Runtime {
         if data.duration_ms <= 0.0 {
             return Ok(());
         }
-        self.flush_listening(&mut data);
         data.sentence_loop = None;
         let target = position_ms.clamp(0.0, (data.duration_ms - 60.0).max(0.0));
         if let Err(message) = self.inner.engine.seek(target) {
@@ -1856,7 +1887,6 @@ impl Runtime {
             },
             root: data.prefs.root.clone(),
             notes: data.prefs.notes.clone(),
-            journal: data.prefs.journal.clone(),
             preferences: preferences_view(&data.prefs),
         }
     }
@@ -2083,6 +2113,20 @@ impl Runtime {
         Ok(self.snapshot_from(&data))
     }
 
+    pub fn set_spatial_amount(&self, amount: f32) -> Result<Snapshot, String> {
+        if !amount.is_finite() {
+            return Err("颅内声场强度需要一个有效的数值".into());
+        }
+        let mut data = self.lock();
+        data.prefs.spatial_amount = amount.clamp(0.0, 1.0);
+        self.inner
+            .engine
+            .params()
+            .set_spatial(data.prefs.spatial_amount);
+        self.save(&mut data);
+        Ok(self.snapshot_from(&data))
+    }
+
     pub fn set_auto_organize(&self, enabled: bool) -> Result<Snapshot, String> {
         let mut data = self.lock();
         data.prefs.auto_organize = enabled;
@@ -2099,7 +2143,6 @@ impl Runtime {
     /// stay visible as a damaged work. Only app-owned staging is then removed.
     pub fn delete_work(&self, id: &str) -> Result<crate::model::DeleteOutcome, String> {
         let mut data = self.lock();
-        self.flush_listening(&mut data);
         let index = data
             .works
             .iter()
@@ -2199,7 +2242,6 @@ impl Runtime {
                         // Reload paused, then restore the intent and its last
                         // displayed breath without making a sound during rest.
                         data.playing = true;
-                        data.last_listen_tick = Some(Instant::now());
                         data.breath_rest = resume_breath_rest;
                     }
                     data.sentence_loop = resume_loop;
@@ -2229,7 +2271,6 @@ impl Runtime {
                 data.duration_ms = 0.0;
                 data.error = None;
                 data.breath_rest = 0.0;
-                data.last_listen_tick = Some(Instant::now());
             } else {
                 let next_work = index.min(data.works.len().saturating_sub(1));
                 self.load_track_locked(&mut data, next_work, 0, false, 0.0);
@@ -2378,24 +2419,6 @@ impl Runtime {
         Ok(self.snapshot_from(&data))
     }
 
-    pub fn delete_journal_day(&self, date: &str) -> Result<Snapshot, String> {
-        let mut data = self.lock();
-        let before = data.prefs.journal.len();
-        data.prefs.journal.retain(|day| day.date != date);
-        if data.prefs.journal.len() == before {
-            return Err("这一天的聆听记录已经不在".into());
-        }
-        self.save(&mut data);
-        Ok(self.snapshot_from(&data))
-    }
-
-    pub fn clear_journal(&self) -> Result<Snapshot, String> {
-        let mut data = self.lock();
-        data.prefs.journal.clear();
-        self.save(&mut data);
-        Ok(self.snapshot_from(&data))
-    }
-
     pub fn set_window_mode(&self, mode: &str) -> Result<(), String> {
         let mode = WindowMode::parse(mode).ok_or_else(|| "没有这个窗口状态".to_string())?;
         self.lock().window_mode = mode;
@@ -2455,7 +2478,6 @@ impl Runtime {
             }
         }
         data.prefs.collision_migration.resume_choice_pending = false;
-        data.last_listen_tick = Some(Instant::now());
         self.save(&mut data);
         Ok(())
     }
@@ -2521,7 +2543,6 @@ impl Runtime {
         let Some(window) = sentence_window(&track, target, &data.prefs, data.duration_ms) else {
             return Ok(false);
         };
-        self.flush_listening(&mut data);
         if let Err(message) = self.inner.engine.seek(window.start_ms) {
             let _ = self.inner.engine.pause();
             data.playing = false;
@@ -2538,7 +2559,6 @@ impl Runtime {
         if data.playing {
             match self.inner.engine.play() {
                 Ok(()) => {
-                    data.last_listen_tick = Some(Instant::now());
                     if data.sentence_loop.is_some() {
                         Self::mark_played(&mut data);
                     }
@@ -2603,7 +2623,6 @@ impl Runtime {
                 data.position_ms = next_window.start_ms;
                 match self.inner.engine.ensure_playing() {
                     Ok(()) => {
-                        data.last_listen_tick = Some(now);
                         data.sentence_loop = Some(LoopState {
                             cue_index: next_index,
                             pass: next_pass,
@@ -2622,12 +2641,11 @@ impl Runtime {
                 // let normal playback continue from the rear buffer edge.
                 data.sentence_loop = None;
                 match self.inner.engine.ensure_playing() {
-                    Ok(()) => data.last_listen_tick = Some(now),
+                    Ok(()) => {}
                     Err(message) => {
                         if self.inner.engine.ended() {
                             // The normal end-of-track branch below advances
                             // to the next local track.
-                            data.last_listen_tick = Some(now);
                         } else {
                             data.playing = false;
                             data.error = Some(message);
@@ -2656,7 +2674,6 @@ impl Runtime {
                     now + Duration::from_millis(data.prefs.sentence_pause_ms as u64),
                 ),
             });
-            data.last_listen_tick = Some(now);
         }
     }
 
@@ -2668,7 +2685,6 @@ impl Runtime {
         if data.works.is_empty() {
             return;
         }
-        self.flush_listening(&mut data);
         if let Err(message) = self.inner.engine.maintain_output() {
             data.playing = false;
             data.sentence_loop = None;
@@ -2733,7 +2749,6 @@ impl Runtime {
         self.inner.stopping.store(true, Ordering::SeqCst);
         self.inner.transfers.pause_for_shutdown();
         let mut data = self.lock();
-        self.flush_listening(&mut data);
         if data.playing {
             data.position_ms = self.inner.engine.position_ms();
         }
@@ -5619,5 +5634,40 @@ mod tests {
         let _ = runtime.shutdown();
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn library_token_tracks_semantic_snapshot_changes() {
+        let work = |track: TrackView, selected_art: Option<String>| WorkView {
+            id: "work".into(),
+            title: "作品".into(),
+            directory: "D:/library/work".into(),
+            tracks: vec![track],
+            artworks: vec!["a.png".into(), "b.png".into()],
+            selected_art,
+        };
+        let base = track(0.0, 1.0, false, 0.0);
+        let original = library_hash("D:/library", &[work(base.clone(), Some("a.png".into()))]);
+        assert_eq!(
+            original,
+            library_hash("D:/library", &[work(base.clone(), Some("a.png".into()))])
+        );
+
+        let mut changed_line = base.clone();
+        changed_line.cues[0].lines[0].push('！');
+        assert_ne!(
+            original,
+            library_hash("D:/library", &[work(changed_line, Some("a.png".into()))])
+        );
+        let mut changed_time = base.clone();
+        changed_time.cues[0].end += 0.25;
+        assert_ne!(
+            original,
+            library_hash("D:/library", &[work(changed_time, Some("a.png".into()))])
+        );
+        assert_ne!(
+            original,
+            library_hash("D:/library", &[work(base, Some("b.png".into()))])
+        );
     }
 }

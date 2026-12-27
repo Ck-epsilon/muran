@@ -1,37 +1,13 @@
-use crate::model::{Annotation, JournalDay, PlayMode};
+use crate::model::{Annotation, PlayMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_NOTES: usize = 500;
 pub const MAX_NOTE_CHARS: usize = 800;
-pub const MAX_JOURNAL_TRACKS: usize = 1800;
-pub const MAX_JOURNAL_DAYS: usize = 730;
 /// One limit shared by the reader and the writer. A state this build accepts
 /// and writes must not be rejected as "corrupt" on the next launch.
 pub const MAX_STATE_BYTES: usize = 32 * 1024 * 1024;
-
-/// Bound both freshly recorded and loaded journals with the same rule: drop
-/// the single oldest track first, remove a day only after its last track is
-/// gone, and never discard a newer track to make room. Reusing this for the
-/// reader and the live recorder keeps an older state from losing whole days.
-pub(crate) fn trim_journal(journal: &mut Vec<JournalDay>) {
-    if journal.len() > MAX_JOURNAL_DAYS {
-        let remove = journal.len() - MAX_JOURNAL_DAYS;
-        journal.drain(..remove);
-    }
-    let mut entries: usize = journal.iter().map(|day| day.tracks.len()).sum();
-    while entries > MAX_JOURNAL_TRACKS {
-        let Some(day_index) = journal.iter().position(|day| !day.tracks.is_empty()) else {
-            break;
-        };
-        journal[day_index].tracks.remove(0);
-        entries -= 1;
-        if journal[day_index].tracks.is_empty() {
-            journal.remove(day_index);
-        }
-    }
-}
 
 fn default_volume() -> f32 {
     0.82
@@ -50,6 +26,9 @@ fn default_relief_enabled() -> bool {
 }
 fn default_relief_depth() -> f32 {
     65.0
+}
+fn default_spatial_amount() -> f32 {
+    0.62
 }
 fn default_auto_organize() -> bool {
     true
@@ -107,8 +86,6 @@ pub struct Persisted {
     pub height: Option<f64>,
     #[serde(default)]
     pub notes: Vec<Annotation>,
-    #[serde(default)]
-    pub journal: Vec<JournalDay>,
     #[serde(default = "default_glow_enabled")]
     pub glow_enabled: bool,
     #[serde(default = "default_glow_intensity")]
@@ -119,6 +96,10 @@ pub struct Persisted {
     pub relief_enabled: bool,
     #[serde(default = "default_relief_depth")]
     pub relief_depth: f32,
+    /// Near-ear interaural stage amount, 0..=1. Older states get the tuned
+    /// default without changing their other choices.
+    #[serde(default = "default_spatial_amount")]
+    pub spatial_amount: f32,
     /// New receipts are filed into role folders unless the listener turns
     /// this off. Existing works and receipts already in progress keep their
     /// own layout: this preference only chooses the plan for a new receipt.
@@ -159,11 +140,11 @@ impl Default for Persisted {
             width: None,
             height: None,
             notes: Vec::new(),
-            journal: Vec::new(),
             glow_enabled: default_glow_enabled(),
             glow_intensity: default_glow_intensity(),
             relief_enabled: default_relief_enabled(),
             relief_depth: default_relief_depth(),
+            spatial_amount: default_spatial_amount(),
             auto_organize: default_auto_organize(),
             sentence_before_ms: default_before_ms(),
             sentence_after_ms: default_after_ms(),
@@ -216,6 +197,10 @@ impl Persisted {
             p.relief_depth = default_relief_depth();
         }
         p.relief_depth = p.relief_depth.clamp(0.0, 100.0);
+        if !p.spatial_amount.is_finite() {
+            p.spatial_amount = default_spatial_amount();
+        }
+        p.spatial_amount = p.spatial_amount.clamp(0.0, 1.0);
         p.sentence_before_ms = p.sentence_before_ms.min(2_000);
         p.sentence_after_ms = p.sentence_after_ms.min(3_000);
         p.sentence_pause_ms = p.sentence_pause_ms.min(5_000);
@@ -238,18 +223,6 @@ impl Persisted {
                 note.position_ms = 0.0;
             }
         }
-        for day in &mut p.journal {
-            for track in &mut day.tracks {
-                trim_chars(&mut track.work_title, 100);
-                trim_chars(&mut track.track_title, 100);
-                if !track.position_ms.is_finite() || track.position_ms < 0.0 {
-                    track.position_ms = 0.0;
-                }
-            }
-        }
-        p.journal
-            .retain(|day| !day.date.is_empty() && !day.tracks.is_empty());
-        trim_journal(&mut p.journal);
         p.position_ms = if p.position_ms.is_finite() {
             p.position_ms.max(0.0)
         } else {
@@ -619,156 +592,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn journal_day(date: &str, label: &str, count: usize) -> JournalDay {
-        JournalDay {
-            date: date.to_owned(),
-            tracks: (0..count)
-                .map(|index| crate::model::JournalTrack {
-                    work_id: format!("{label}-work"),
-                    track_id: format!("{label}-track-{index:04}"),
-                    work_title: "合成作品".into(),
-                    track_title: format!("合成音轨 {index:04}"),
-                    artwork: None,
-                    listened_ms: 1_000 + index as u64,
-                    position_ms: index as f64,
-                })
-                .collect(),
-        }
-    }
-
-    fn read_journal_fixture(label: &str, journal: Vec<JournalDay>) -> Vec<JournalDay> {
+    #[test]
+    fn legacy_journal_payload_is_ignored_and_never_written_again() {
         let dir = std::env::temp_dir().join(format!(
-            "muran-prefs-journal-{label}-{}",
+            "muran-prefs-removed-journal-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("state.json");
-        let persisted = Persisted {
-            journal,
-            ..Persisted::default()
-        };
-        std::fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
-        let loaded = Persisted::read_checked(&path).unwrap().journal;
-        let _ = std::fs::remove_dir_all(&dir);
-        loaded
-    }
-
-    #[test]
-    fn reading_an_over_limit_journal_evicts_one_oldest_track_without_dropping_its_day() {
-        let loaded = read_journal_fixture(
-            "across-days",
-            vec![
-                journal_day("2026-01-01", "older", 1_000),
-                journal_day("2026-01-02", "newer", 801),
-            ],
+        std::fs::write(
+            &path,
+            br#"{"volume":0.33,"notes":[],"journal":[{"date":"2026-12-20","tracks":[{"trackId":"gone","listenedMs":1234}]}],"spatialAmount":2.5}"#,
+        )
+        .unwrap();
+        let loaded = Persisted::read_checked(&path).unwrap();
+        assert_eq!(loaded.volume, 0.33);
+        assert_eq!(loaded.spatial_amount, 1.0);
+        assert_eq!(Persisted::default().spatial_amount, 0.62);
+        loaded.write(&dir).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains("journal"),
+            "removed data must not be resaved"
         );
-        assert_eq!(
-            loaded
-                .iter()
-                .map(|day| (day.date.as_str(), day.tracks.len()))
-                .collect::<Vec<_>>(),
-            vec![("2026-01-01", 999), ("2026-01-02", 801)],
-            "only the oldest entry is evicted; the older day and every newer entry stay"
-        );
-        let ids = loaded
-            .iter()
-            .flat_map(|day| day.tracks.iter().map(|track| track.track_id.clone()))
-            .collect::<Vec<_>>();
-        let expected = (1..1_000)
-            .map(|index| format!("older-track-{index:04}"))
-            .chain((0..801).map(|index| format!("newer-track-{index:04}")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            ids, expected,
-            "newer days and their entry order are preserved"
-        );
-        assert_eq!(ids.len(), MAX_JOURNAL_TRACKS);
-    }
-
-    #[test]
-    fn reading_an_over_limit_single_day_keeps_the_newest_tracks_in_order() {
-        let loaded =
-            read_journal_fixture("same-day", vec![journal_day("2026-02-03", "same", 1_803)]);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].date, "2026-02-03");
-        let ids = loaded[0]
-            .tracks
-            .iter()
-            .map(|track| track.track_id.as_str())
-            .collect::<Vec<_>>();
-        let expected = (3..1_803)
-            .map(|index| format!("same-track-{index:04}"))
-            .collect::<Vec<_>>();
-        assert_eq!(ids.len(), MAX_JOURNAL_TRACKS);
-        assert_eq!(
-            ids,
-            expected.iter().map(String::as_str).collect::<Vec<_>>(),
-            "a loaded over-limit day loses its oldest tracks, not the whole day"
-        );
-    }
-
-    #[test]
-    fn trimming_the_last_track_removes_its_empty_day_but_keeps_the_newer_day() {
-        let loaded = read_journal_fixture(
-            "emptied-day",
-            vec![
-                journal_day("2026-04-01", "boundary", 1),
-                journal_day("2026-04-02", "today", 1_800),
-            ],
-        );
-        assert_eq!(
-            loaded.len(),
-            1,
-            "the emptied oldest day must not remain as a blank"
-        );
-        assert_eq!(loaded[0].date, "2026-04-02");
-        assert_eq!(loaded[0].tracks.len(), MAX_JOURNAL_TRACKS);
-        assert_eq!(
-            loaded[0].tracks.first().unwrap().track_id,
-            "today-track-0000"
-        );
-        assert_eq!(
-            loaded[0].tracks.last().unwrap().track_id,
-            "today-track-1799"
-        );
-    }
-
-    #[test]
-    fn journals_at_the_limit_keep_every_track_and_drop_only_explicit_empty_days() {
-        let loaded = read_journal_fixture(
-            "within-limit",
-            vec![
-                journal_day("2026-05-01", "first", 900),
-                journal_day("2026-05-02", "empty", 0),
-                journal_day("2026-05-03", "last", 900),
-            ],
-        );
-        assert_eq!(
-            loaded
-                .iter()
-                .map(|day| (day.date.as_str(), day.tracks.len()))
-                .collect::<Vec<_>>(),
-            vec![("2026-05-01", 900), ("2026-05-03", 900)]
-        );
-        assert_eq!(
-            loaded[0].tracks.first().unwrap().track_id,
-            "first-track-0000"
-        );
-        assert_eq!(
-            loaded[0].tracks.last().unwrap().track_id,
-            "first-track-0899"
-        );
-        assert_eq!(
-            loaded[1].tracks.first().unwrap().track_id,
-            "last-track-0000"
-        );
-        assert_eq!(loaded[1].tracks.last().unwrap().track_id, "last-track-0899");
-    }
-
-    #[test]
-    fn an_empty_journal_reads_back_empty() {
-        assert!(read_journal_fixture("empty", Vec::new()).is_empty());
+        assert!(written.contains("spatialAmount"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

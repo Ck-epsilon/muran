@@ -445,41 +445,7 @@ fn jump_to_note(
     Ok(snapshot)
 }
 
-#[tauri::command]
-fn delete_journal_day(date: String, runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
-    runtime.delete_journal_day(&date)
-}
-
-#[tauri::command]
-fn clear_journal(runtime: State<'_, Runtime>) -> Result<Snapshot, String> {
-    runtime.clear_journal()
-}
-
-const MAX_EXPORT_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_POSTCARD_BYTES: usize = 32 * 1024 * 1024;
-
-#[tauri::command]
-fn export_journal(format: String, content: String) -> Result<bool, String> {
-    let (label, extension, filter) = match format.as_str() {
-        "md" => ("聆听手账", "md", "Markdown 文档"),
-        "json" => ("聆听手账", "json", "JSON 数据"),
-        _ => return Err("只支持导出 Markdown 或 JSON 手账".into()),
-    };
-    if content.len() > MAX_EXPORT_TEXT_BYTES {
-        return Err("手账内容超过 8 MB，本次没有导出".into());
-    }
-    let chosen = rfd::FileDialog::new()
-        .set_title("导出手账（只写入你选择的位置）")
-        .add_filter(filter, &[extension])
-        .set_file_name(format!("幕间{label}.{extension}"))
-        .save_file();
-    let Some(chosen) = chosen else {
-        return Ok(false);
-    };
-    std::fs::write(&chosen, content.as_bytes())
-        .map_err(|error| format!("没能写入所选位置：{error}"))?;
-    Ok(true)
-}
 
 fn validate_png(bytes: &[u8]) -> Result<(), String> {
     const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -913,9 +879,6 @@ pub fn run() {
             update_note,
             delete_note,
             jump_to_note,
-            delete_journal_day,
-            clear_journal,
-            export_journal,
             export_postcard,
             enter_floating,
             exit_floating,

@@ -9,8 +9,8 @@
 use eframe::egui::{Color32, ColorImage};
 use std::time::Instant;
 
-pub const PULL_RADIUS_FRACTION: f32 = 0.17;
-pub const PULL_AMOUNT: f32 = 0.42;
+pub const PULL_RADIUS_FRACTION: f32 = 0.21;
+pub const PULL_AMOUNT: f32 = 0.62;
 pub const REFERENCE_DEPTH: f32 = 65.0;
 pub const MIN_VISIBLE_PULL: f32 = 0.0005;
 
@@ -143,8 +143,8 @@ pub fn lens_warp(
                 // of R) and a faint ring around 38% of R. Screen blending is
                 // the native equivalent of the study's mix-blend-mode layer.
                 let u = (distance / radius).clamp(0.0, 1.0);
-                let pool = 0.22 * glow * (1.0 - u).powi(3);
-                let ring = 0.065 * glow * (-((u - 0.38) / 0.060).powi(2)).exp();
+                let pool = 0.34 * glow * (1.0 - u).powi(3);
+                let ring = 0.11 * glow * (-((u - 0.42) / 0.060).powi(2)).exp();
                 let over_r = ((pool + ring * 1.01) * 255.0).min(255.0);
                 let over_g = ((pool * 0.965 + ring * 0.94) * 255.0).min(255.0);
                 let over_b = ((pool * 0.84 + ring * 0.80) * 255.0).min(255.0);
@@ -261,6 +261,34 @@ impl Gravity {
             strength: self.strength,
             radius_scale: 1.0,
         })
+    }
+
+    /// Immediate pointer lens for the reduced-motion setting. It still
+    /// responds to a deliberate pointer position, but never eases, fades or
+    /// schedules follow-up frames. This is why the effect remains discoverable
+    /// when Windows client-area animations are disabled.
+    pub fn snap(&mut self, pointer: Option<[f32; 2]>) -> Option<LensFocus> {
+        self.last_frame = None;
+        match pointer {
+            Some(point) => {
+                let point = [point[0].clamp(0.0, 1.0), point[1].clamp(0.0, 1.0)];
+                self.lamp = point;
+                self.target = point;
+                self.strength = 1.0;
+                self.target_strength = 1.0;
+                Some(LensFocus {
+                    center: point,
+                    strength: 1.0,
+                    radius_scale: 1.0,
+                })
+            }
+            None => {
+                self.target = self.lamp;
+                self.strength = 0.0;
+                self.target_strength = 0.0;
+                None
+            }
+        }
     }
 
     /// While true the room asks egui for one short follow-up frame. Once the
@@ -602,5 +630,23 @@ mod tests {
             lens_warp(&lit, focus, 65.0, 0.55).1.inside,
             lens_warp(&lit, focus, 65.0, 0.55).1.edge_clamps
         );
+    }
+
+    #[test]
+    fn reduced_motion_snap_keeps_the_lens_visible_without_a_follow_up_frame() {
+        let mut gravity = Gravity::default();
+        let focus = gravity
+            .snap(Some([0.25, 0.70]))
+            .expect("reduced motion still shows the local lens under the pointer");
+        assert_eq!(focus.center, [0.25, 0.70]);
+        assert_eq!(focus.strength, 1.0);
+        assert!(!gravity.is_animating(), "no easing frames are requested");
+        let moved = gravity
+            .snap(Some([0.80, 0.20]))
+            .expect("pointer movement updates the lens directly");
+        assert_eq!(moved.center, [0.80, 0.20]);
+        assert!(!gravity.is_animating());
+        assert!(gravity.snap(None).is_none());
+        assert!(!gravity.is_animating());
     }
 }

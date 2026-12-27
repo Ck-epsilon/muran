@@ -2,7 +2,8 @@ use crate::animated::{self, AnimationClip, DecodedArt, Fit};
 use crate::gravity::{lens_warp, LensFocus, MIN_VISIBLE_PULL};
 use crate::relief;
 use eframe::egui::{self, TextureHandle, TextureId, TextureOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 /// One frame may be delayed by at most this much. If the app was occluded or
@@ -15,12 +16,15 @@ const MAX_CLOCK_STEP: Duration = Duration::from_millis(250);
 /// the current pass is always kept; at most one new animation decode starts
 /// per pass so a shelf of animated sleeves cannot block in a single frame.
 const THUMB_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+/// The catalogue must paint immediately. At most this many thumbnail decoders
+/// run at once; everything else waits in the UI queue and fills in over later
+/// frames.
+const MAX_CONCURRENT_THUMB_DECODES: usize = 2;
 
 /// Decoded sleeves are reused in memory. Entries are touched while they are
 /// painted; `end_frame` evicts untouched entries only when over budget. The
 /// main cover has the usual base/relit pair, while an original-pixels animation
 /// updates one texture in place as its clock selects each decoded frame.
-#[derive(Default)]
 pub struct ArtStore {
     main: Option<MainCover>,
     thumbs: HashMap<String, ThumbEntry>,
@@ -29,6 +33,52 @@ pub struct ArtStore {
     frame: u64,
     reduced_motion: bool,
     animation_decode_used: bool,
+    thumb_tx: Sender<ThumbDecoded>,
+    thumb_rx: Receiver<ThumbDecoded>,
+    thumb_queue: VecDeque<ThumbRequest>,
+    pending_thumbs: HashSet<String>,
+    thumb_generation: u64,
+    thumb_in_flight: usize,
+}
+
+struct ThumbRequest {
+    key: String,
+    path: String,
+    size: u32,
+    generation: u64,
+    ctx: egui::Context,
+}
+
+enum ThumbImage {
+    Static(egui::ColorImage),
+    Animated(AnimationClip),
+}
+
+struct ThumbDecoded {
+    key: String,
+    generation: u64,
+    image: Option<ThumbImage>,
+}
+
+impl Default for ArtStore {
+    fn default() -> Self {
+        let (thumb_tx, thumb_rx) = mpsc::channel();
+        Self {
+            main: None,
+            thumbs: HashMap::new(),
+            failures: HashMap::new(),
+            main_failure: None,
+            frame: 0,
+            reduced_motion: false,
+            animation_decode_used: false,
+            thumb_tx,
+            thumb_rx,
+            thumb_queue: VecDeque::new(),
+            pending_thumbs: HashSet::new(),
+            thumb_generation: 0,
+            thumb_in_flight: 0,
+        }
+    }
 }
 
 struct ThumbEntry {
@@ -174,6 +224,12 @@ impl ArtStore {
         self.failures.clear();
         self.main_failure = None;
         self.animation_decode_used = false;
+        // Results from older decoders are ignored, including ones still in
+        // flight, so a stale texture can never appear after leaving the view.
+        self.thumb_generation = self.thumb_generation.wrapping_add(1);
+        self.pending_thumbs.clear();
+        self.thumb_queue.clear();
+        self.thumb_in_flight = 0;
     }
 
     /// Advance the paint generation and keep recently used thumbnails cached.
@@ -391,6 +447,150 @@ impl ArtStore {
             }
         }
         Some(texture.unwrap_or_else(|| cover.base.clone()).id())
+    }
+
+    fn poll_thumb_decodes(&mut self, ctx: &egui::Context) {
+        loop {
+            match self.thumb_rx.try_recv() {
+                Ok(decoded) => {
+                    if decoded.generation != self.thumb_generation {
+                        continue;
+                    }
+                    self.pending_thumbs.remove(&decoded.key);
+                    self.thumb_in_flight = self.thumb_in_flight.saturating_sub(1);
+                    if self.thumbs.contains_key(&decoded.key) {
+                        continue;
+                    }
+                    let frame = self.frame;
+                    match decoded.image {
+                        Some(ThumbImage::Static(image)) => {
+                            let weight =
+                                image.pixels().len() * std::mem::size_of::<egui::Color32>();
+                            let texture = ctx.load_texture(
+                                decoded.key.clone(),
+                                image,
+                                TextureOptions::LINEAR,
+                            );
+                            self.thumbs.insert(
+                                decoded.key,
+                                ThumbEntry {
+                                    texture,
+                                    last_used: frame,
+                                    weight,
+                                    player: None,
+                                },
+                            );
+                        }
+                        Some(ThumbImage::Animated(clip)) => {
+                            let weight = clip.retained_bytes().saturating_add(
+                                clip.frame(0).pixels().len() * std::mem::size_of::<egui::Color32>(),
+                            );
+                            let texture = ctx.load_texture(
+                                format!("muran-thumb-anim-{}", decoded.key),
+                                clip.frame(0).clone(),
+                                TextureOptions::LINEAR,
+                            );
+                            let player = AnimationPlayer::new(clip, texture.clone());
+                            self.thumbs.insert(
+                                decoded.key,
+                                ThumbEntry {
+                                    texture,
+                                    last_used: frame,
+                                    weight,
+                                    player: Some(player),
+                                },
+                            );
+                        }
+                        None => {
+                            self.failures.insert(decoded.key, frame);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        self.start_queued_thumbs();
+    }
+
+    fn start_queued_thumbs(&mut self) {
+        while self.thumb_in_flight < MAX_CONCURRENT_THUMB_DECODES {
+            let Some(request) = self.thumb_queue.pop_front() else {
+                break;
+            };
+            if request.generation != self.thumb_generation {
+                continue;
+            }
+            self.thumb_in_flight += 1;
+            let tx = self.thumb_tx.clone();
+            let fallback_key = request.key.clone();
+            let generation = request.generation;
+            let spawned = std::thread::Builder::new()
+                .name("muran-thumb-decode".into())
+                .spawn(move || {
+                    let image = match animated::probe_file(&request.path, Fit::Square(request.size))
+                    {
+                        DecodedArt::Animated(clip) => Some(ThumbImage::Animated(clip)),
+                        DecodedArt::Rejected => None,
+                        DecodedArt::NotAnimated => relief::from_file(&request.path, request.size)
+                            .map(|(width, height, rgb)| {
+                                ThumbImage::Static(rgb_to_color_image(width, height, &rgb))
+                            }),
+                    };
+                    let _ = tx.send(ThumbDecoded {
+                        key: request.key,
+                        generation,
+                        image,
+                    });
+                    request.ctx.request_repaint();
+                });
+            if spawned.is_err() {
+                self.thumb_in_flight = self.thumb_in_flight.saturating_sub(1);
+                self.pending_thumbs.remove(&fallback_key);
+                self.failures.insert(fallback_key, self.frame);
+            }
+        }
+    }
+
+    /// Non-blocking thumbnail lookup for the catalogue. A cache hit returns
+    /// immediately; a miss queues one background decode and returns `None` so
+    /// the page can paint its placeholder and remain interactive.
+    pub fn thumb_async(&mut self, ctx: &egui::Context, path: &str, size: u32) -> Option<TextureId> {
+        self.poll_thumb_decodes(ctx);
+        let key = format!("{size}:{path}");
+        let frame = self.frame;
+        let reduced = self.reduced_motion;
+        let now = Instant::now();
+        if let Some(entry) = self.thumbs.get_mut(&key) {
+            entry.last_used = frame;
+            if let Some(player) = &mut entry.player {
+                if let Some(delay) = player.sync(now, reduced) {
+                    ctx.request_repaint_after(delay);
+                }
+            }
+            return Some(
+                entry
+                    .player
+                    .as_ref()
+                    .map_or(entry.texture.id(), |player| player.texture.id()),
+            );
+        }
+        if let Some(used) = self.failures.get_mut(&key) {
+            *used = frame;
+            return None;
+        }
+        if self.pending_thumbs.contains(&key) {
+            return None;
+        }
+        self.pending_thumbs.insert(key.clone());
+        self.thumb_queue.push_back(ThumbRequest {
+            key,
+            path: path.to_owned(),
+            size,
+            generation: self.thumb_generation,
+            ctx: ctx.clone(),
+        });
+        self.start_queued_thumbs();
+        None
     }
 
     /// Lazily decode a small sleeve from an installed path.
@@ -919,5 +1119,62 @@ mod tests {
         assert!(!player.clip.is_animated());
         assert_eq!(player.sync(Instant::now(), false), None);
         assert_eq!(player.index, 0);
+    }
+
+    #[test]
+    fn catalogue_thumbnail_miss_returns_immediately_and_decodes_in_the_background() {
+        let file = TempArt::new("png", &png_still());
+        let ctx = egui::Context::default();
+        let mut store = ArtStore::default();
+        let started = Instant::now();
+        let first = store.thumb_async(&ctx, file.path(), 160);
+        assert!(
+            first.is_none(),
+            "a miss paints a placeholder on the first frame"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "calling thumb_async must not synchronously decode the image"
+        );
+        assert_eq!(store.pending_thumbs.len(), 1);
+        let mut arrived = None;
+        for _ in 0..300 {
+            if let Some(id) = store.thumb_async(&ctx, file.path(), 160) {
+                arrived = Some(id);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let id = arrived.expect("background thumbnail decode should complete");
+        assert_eq!(store.thumb_async(&ctx, file.path(), 160), Some(id));
+        assert_eq!(store.pending_thumbs.len(), 0);
+        assert_eq!(store.thumb_in_flight, 0);
+    }
+
+    #[test]
+    fn request_order_is_queued_and_concurrency_is_bounded() {
+        let files: Vec<_> = (0..5).map(|_| TempArt::new("png", &png_still())).collect();
+        let ctx = egui::Context::default();
+        let mut store = ArtStore::default();
+        for file in &files {
+            assert!(store.thumb_async(&ctx, file.path(), 96).is_none());
+        }
+        assert_eq!(store.thumb_in_flight, MAX_CONCURRENT_THUMB_DECODES);
+        assert_eq!(store.thumb_queue.len(), 3);
+        assert_eq!(store.pending_thumbs.len(), 5);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let loaded = files
+                .iter()
+                .filter(|file| store.thumb_async(&ctx, file.path(), 96).is_some())
+                .count();
+            if loaded == files.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "thumbnail queue did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(store.pending_thumbs.len(), 0);
+        assert_eq!(store.thumb_in_flight, 0);
     }
 }

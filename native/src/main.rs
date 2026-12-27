@@ -25,6 +25,7 @@ mod selftest;
 mod shortcuts_help;
 mod sill;
 mod theme;
+mod tuner;
 mod update;
 mod widgets;
 mod window_shell;
@@ -65,10 +66,6 @@ fn main() -> eframe::Result {
         std::process::exit(selftest::inbox_final_verify(std::path::Path::new(
             &directory,
         )));
-    }
-    #[cfg(debug_assertions)]
-    if let Some(directory) = std::env::var_os("MURAN_NATIVE_EXPORT_PROBE") {
-        std::process::exit(selftest::export_probe(std::path::Path::new(&directory)));
     }
     #[cfg(debug_assertions)]
     if let Some(directory) = std::env::var_os("MURAN_NATIVE_POSTCARD_PROBE") {

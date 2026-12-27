@@ -207,14 +207,14 @@ pub fn icon_button(
     response
 }
 
-/// A labelled playback-order control. Shape, short text and warm emphasis all
-/// distinguish the mode; the hover/focus help spells out what comes next.
+/// An icon-only playback-order control. The drawn form distinguishes loop,
+/// single-track loop, shuffle and straight sequence without repeating a word;
+/// the hover/focus help spells out the complete meaning.
 pub fn mode_button(
     ui: &mut Ui,
     rect: Rect,
     id: impl Hash + std::fmt::Debug,
     icon: &str,
-    label: &str,
     tooltip: &str,
 ) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
@@ -246,20 +246,7 @@ pub fn mode_button(
     } else {
         theme::PAPER
     };
-    draw_icon(
-        painter,
-        icon,
-        Pos2::new(r.left() + 16.0, r.center().y),
-        14.0,
-        color,
-    );
-    painter.text(
-        Pos2::new(r.left() + 28.0, r.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        theme::ui(12.0),
-        color,
-    );
+    draw_icon(painter, icon, r.center(), 17.0, color);
     if response.has_focus() {
         painter.rect_stroke(
             r.expand(1.0),
@@ -271,6 +258,7 @@ pub fn mode_button(
     if hover && !tooltip.is_empty() {
         response.clone().on_hover_text(tooltip);
     }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     response
 }
 
@@ -369,8 +357,9 @@ pub fn draw_icon(painter: &egui::Painter, icon: &str, c: Pos2, s: f32, color: Co
             painter.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], stroke);
             painter.line_segment([c + Vec2::new(d, -d), c + Vec2::new(-d, d)], stroke);
         }
-        // The updater reuses the same down-into-tray mark as downloads; the
-        // legacy update icon is exactly this arrow and tray.
+        // Downloads and the updater share the arrow-into-tray mark; the
+        // receiving shelf uses its own open-tray icon below so the two top-bar
+        // entries never read as the same action.
         "download" | "update" => {
             painter.line_segment(
                 [c + Vec2::new(0.0, -s * 0.55), c + Vec2::new(0.0, s * 0.2)],
@@ -403,6 +392,39 @@ pub fn draw_icon(painter: &egui::Painter, icon: &str, c: Pos2, s: f32, color: Co
                 ],
                 stroke,
             ));
+        }
+        "inbox" => {
+            // An open receiving tray: two raised side walls and the U-shaped
+            // mouth lead into a flat tray floor. It deliberately has no arrow.
+            painter.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-s * 0.52, -s * 0.43),
+                    c + Vec2::new(-s * 0.37, s * 0.10),
+                    c + Vec2::new(-s * 0.24, s * 0.42),
+                    c + Vec2::new(s * 0.24, s * 0.42),
+                    c + Vec2::new(s * 0.37, s * 0.10),
+                    c + Vec2::new(s * 0.52, -s * 0.43),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-s * 0.37, s * 0.10),
+                    c + Vec2::new(-s * 0.12, s * 0.10),
+                    c + Vec2::new(-s * 0.04, s * 0.24),
+                    c + Vec2::new(s * 0.04, s * 0.24),
+                    c + Vec2::new(s * 0.12, s * 0.10),
+                    c + Vec2::new(s * 0.37, s * 0.10),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    c + Vec2::new(-s * 0.28, -s * 0.21),
+                    c + Vec2::new(s * 0.28, -s * 0.21),
+                ],
+                stroke,
+            );
         }
         "captions" => {
             let bubble = Rect::from_center_size(
@@ -563,6 +585,21 @@ pub fn draw_icon(painter: &egui::Painter, icon: &str, c: Pos2, s: f32, color: Co
                 );
             }
             painter.circle_filled(c + Vec2::new(0.0, s * 0.04), (s * 0.045).max(1.2), color);
+        }
+        "tune" => {
+            // Two opposed wave traces: the upper one is left and lower is
+            // right, matching the two-channel view on the tuning page.
+            for (side, color) in [(-1.0, color), (1.0, color)] {
+                let points: Vec<Pos2> = (0..17)
+                    .map(|index| {
+                        let t = index as f32 / 16.0;
+                        let amplitude = (t * std::f32::consts::TAU * 2.0).sin()
+                            * (std::f32::consts::PI * t).sin();
+                        c + Vec2::new((t - 0.5) * s * 1.15, side * s * 0.20 + amplitude * s * 0.17)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+            }
         }
         "nav-scores" => {
             for dx in [-s * 0.25, s * 0.25] {

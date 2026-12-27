@@ -97,7 +97,7 @@ pub enum Screen {
     Scores,
     Inbox,
     Library,
-    Journal,
+    Tuner,
     Preferences,
 }
 
@@ -110,6 +110,10 @@ struct Toast {
 const ROOM_ART_TOP: f32 = 76.0;
 const ROOM_ART_MAX_HEIGHT: f32 = 532.0;
 const ROOM_ART_BOTTOM_CLEARANCE: f32 = 156.0;
+/// The caption now lives under the artwork instead of covering its bottom.
+/// Reserve a quiet band for one/two lines and the optional loop status.
+const ROOM_CAPTION_BAND: f32 = 72.0;
+const ROOM_CAPTION_TRANSPORT_GAP: f32 = 6.0;
 /// The listening-room artwork card is always a 16:10 landscape rectangle.
 /// Source illustrations are centre-cropped to fill it without distortion.
 const ROOM_ART_ASPECT: f32 = 16.0 / 10.0;
@@ -212,9 +216,9 @@ struct RoomStage {
 
 /// The artwork is the room's main object, so give it the space below the
 /// chrome and above the transport. It fits the supplied aspect inside that
-/// band; the listening room always passes ROOM_ART_ASPECT (16:10). The track
-/// caption sits beside its foot. Caption actions live in the window chrome
-/// rather than covering any illustration.
+/// band; the listening room always passes ROOM_ART_ASPECT (16:10). A quiet
+/// strip below the sleeve is kept for the track caption, which never covers
+/// the illustration. Caption actions live in the window chrome.
 fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
     let warning_shift = if warning_height > 0.0 {
         warning_height + 8.0
@@ -222,7 +226,8 @@ fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
         0.0
     };
     let band_top = ROOM_ART_TOP + warning_shift;
-    let band_height = (rect.height() - ROOM_ART_BOTTOM_CLEARANCE - band_top).max(1.0);
+    let band_height =
+        (rect.height() - ROOM_ART_BOTTOM_CLEARANCE - band_top - ROOM_CAPTION_BAND).max(1.0);
     let height_limit = band_height.min(ROOM_ART_MAX_HEIGHT);
     // On a narrow, tall window height alone would crowd the caption column.
     // Keep at least 196 pt beside the sleeve; if width limits the sleeve,
@@ -310,7 +315,6 @@ fn room_lens_focus(focus: LensFocus, aspect: f32) -> LensFocus {
 
 const ROOM_CAPTION_SIZES: [f32; 8] = [19.0, 18.0, 17.0, 16.0, 15.0, 14.0, 13.0, 12.0];
 const ROOM_CAPTION_GAP: f32 = 5.0;
-const ROOM_CAPTION_PADDING: f32 = 58.0;
 
 struct RoomCaptionLayout {
     galleys: Vec<std::sync::Arc<egui::Galley>>,
@@ -1067,45 +1071,49 @@ struct RoomCaptionBlock {
     loop_pill: Option<Rect>,
 }
 
+const ROOM_CAPTION_ART_GAP: f32 = 12.0;
+const ROOM_CAPTION_PAD_Y: f32 = 4.0;
+
+/// Lay the subtitle below the artwork, in the reserved quiet strip. The
+/// returned box is only a transparent text hit area; no dark panel is painted
+/// behind the caption. Long stacks shrink or show an explicit omission marker
+/// so they can never run into the timeline or the error notice.
 fn room_caption_block(
     painter: &egui::Painter,
     art: Rect,
     caption: &Caption,
     loop_state: &SentenceLoopView,
-    box_bottom: f32,
+    max_bottom: f32,
 ) -> Option<RoomCaptionBlock> {
     if caption.lines.is_empty() {
         return None;
     }
-    let box_left = art.left() + 18.0;
-    let box_right = art.right() - 18.0;
-    if box_right - box_left < 24.0 {
+    let width = (art.width() + 96.0).clamp(360.0, 860.0);
+    let box_left = art.center().x - width * 0.5;
+    let box_right = art.center().x + width * 0.5;
+    let top = art.bottom() + ROOM_CAPTION_ART_GAP;
+    if max_bottom <= top {
         return None;
     }
-    let max_width = (box_right - box_left - 24.0).max(1.0);
-    let loop_galley = room_caption_loop_text(loop_state).map(|text| {
-        layout_room_caption(painter, &text, ROOM_CAPTION_LOOP_FONT_SIZE, max_width, None)
-    });
+    let loop_galley = room_caption_loop_text(loop_state)
+        .map(|text| layout_room_caption(painter, &text, ROOM_CAPTION_LOOP_FONT_SIZE, width, None));
     let loop_extra = loop_galley
         .as_ref()
         .map_or(0.0, |galley| ROOM_CAPTION_LOOP_GAP + galley.size().y);
-    let bottom = box_bottom.min(art.bottom() - 18.0);
-    let available = bottom - art.top() - 40.0 - loop_extra;
-    if available < 24.0 {
+    let available = max_bottom - top - ROOM_CAPTION_PAD_Y * 2.0 - loop_extra;
+    let smallest = ROOM_CAPTION_SIZES.last().copied().unwrap_or(12.0);
+    if available < smallest * 1.25 {
         return None;
     }
-    let text = fitted_room_caption(painter, &caption.lines, max_width, available);
+    let text = fitted_room_caption(painter, &caption.lines, width, available);
     let content_h = text.height + loop_extra;
-    let top = bottom - 30.0 - content_h;
+    let bottom = top + ROOM_CAPTION_PAD_Y * 2.0 + content_h;
     let box_rect = Rect::from_min_max(Pos2::new(box_left, top), Pos2::new(box_right, bottom));
     let loop_pill = loop_galley.as_ref().map(|galley| {
-        let text_top = box_rect.top() + 14.0 + text.height + ROOM_CAPTION_LOOP_GAP;
+        let text_top = box_rect.top() + ROOM_CAPTION_PAD_Y + text.height + ROOM_CAPTION_LOOP_GAP;
         Rect::from_center_size(
             Pos2::new(box_rect.center().x, text_top + galley.size().y * 0.5),
-            Vec2::new(
-                (galley.size().x + 24.0).min(box_rect.width()),
-                galley.size().y + 8.0,
-            ),
+            Vec2::new(galley.size().x + 18.0, galley.size().y + 6.0),
         )
     });
     Some(RoomCaptionBlock {
@@ -1116,58 +1124,44 @@ fn room_caption_block(
     })
 }
 
-fn draw_room_caption(
-    ui: &mut Ui,
-    art: Rect,
-    block: &RoomCaptionBlock,
-    loop_active: bool,
-) -> egui::Response {
+fn draw_room_caption(ui: &mut Ui, block: &RoomCaptionBlock, loop_active: bool) -> egui::Response {
     let response = ui.interact(
         block.box_rect,
         ui.scope_id().with("room-caption-loop"),
         Sense::click(),
     );
     let hovered = response.hovered();
-    let painter = ui.painter().with_clip_rect(art);
-    let fill = if hovered {
-        Color32::from_rgba_unmultiplied(21, 12, 17, 225)
-    } else {
-        Color32::from_rgba_unmultiplied(12, 7, 10, 205)
-    };
-    painter.rect_filled(block.box_rect, 10.0, fill);
-    if loop_active || hovered {
+    let painter = ui.painter();
+    // The underline/outline is the only feedback around the caption. There is
+    // deliberately no filled dark box behind the words.
+    if hovered || loop_active {
         painter.rect_stroke(
-            block.box_rect,
-            10.0,
+            block.box_rect.expand(2.0),
+            9.0,
             Stroke::new(
                 1.0,
-                alpha(theme::COPPER_BRIGHT, if hovered { 0.48 } else { 0.24 }),
+                alpha(theme::COPPER_BRIGHT, if hovered { 0.24 } else { 0.14 }),
             ),
             StrokeKind::Inside,
         );
     }
-    let mut y = block.box_rect.top() + 14.0;
+    let mut y = block.box_rect.top() + ROOM_CAPTION_PAD_Y;
     for galley in &block.text.galleys {
         let x = block.box_rect.center().x - galley.size().x * 0.5;
         painter.galley(Pos2::new(x, y), galley.clone(), theme::PAPER);
         y += galley.size().y + ROOM_CAPTION_GAP;
     }
-    if let (Some(galley), Some(pill)) = (&block.loop_galley, block.loop_pill) {
-        painter.rect_filled(
-            pill,
-            pill.height() * 0.5,
-            Color32::from_rgba_unmultiplied(59, 35, 42, 173),
-        );
+    if let (Some(galley), Some(marker)) = (&block.loop_galley, block.loop_pill) {
         painter.rect_stroke(
-            pill,
-            pill.height() * 0.5,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(238, 192, 149, 51)),
+            marker,
+            marker.height() * 0.5,
+            Stroke::new(1.0, alpha(theme::COPPER, 0.22)),
             StrokeKind::Inside,
         );
         painter.galley(
             Pos2::new(
-                pill.center().x - galley.size().x * 0.5,
-                pill.center().y - galley.size().y * 0.5,
+                marker.center().x - galley.size().x * 0.5,
+                marker.center().y - galley.size().y * 0.5,
             ),
             galley.clone(),
             Color32::from_rgb(255, 225, 195),
@@ -1231,6 +1225,8 @@ pub struct MuranApp {
     pub floating_probe_steps: Vec<u64>,
     #[cfg(debug_assertions)]
     ripple_probe_pending: Option<(u64, String)>,
+    #[cfg(debug_assertions)]
+    library_click_probe: Option<Instant>,
 }
 
 impl MuranApp {
@@ -1261,7 +1257,7 @@ impl MuranApp {
             "ripples" | "pitch" => Screen::Ripples,
             "inbox" => Screen::Inbox,
             "library" => Screen::Library,
-            "journal" => Screen::Journal,
+            "tuner" => Screen::Tuner,
             "prefs" | "preferences" => Screen::Preferences,
             _ => Screen::Room,
         };
@@ -1349,6 +1345,8 @@ impl MuranApp {
                 .collect(),
             #[cfg(debug_assertions)]
             ripple_probe_pending: None,
+            #[cfg(debug_assertions)]
+            library_click_probe: None,
         };
         if app.snapshot.preferences.identity_migration_notice.is_some() {
             app.notice("旧版撞名设置已整理；保留与待处理的项目见设置页。");
@@ -1532,15 +1530,6 @@ impl MuranApp {
                     .notes
                     .first()
                     .map(|note| crate::pages::PostcardPreview::open(note, ctx))
-            }
-            "delete-day" => {
-                self.pages.journal_confirm_day =
-                    self.snapshot.journal.first().map(|day| day.date.clone())
-            }
-            "clear-journal" => self.pages.journal_confirm_clear = true,
-            "journal-draft" => {
-                self.pages.note_draft = "鼓声退去以后，旋律像风从很远的地方回来。".to_owned();
-                self.screen = Screen::Journal;
             }
             _ => {}
         }
@@ -2049,9 +2038,9 @@ impl MuranApp {
         let tabs = [
             (Screen::Room, "nav-room", "聆听室"),
             (Screen::Scores, "nav-scores", "开放古典"),
-            (Screen::Inbox, "download", "收件台"),
+            (Screen::Inbox, "inbox", "收件台"),
             (Screen::Library, "nav-library", "馆藏"),
-            (Screen::Journal, "note", "手账"),
+            (Screen::Tuner, "tune", "调音"),
             (Screen::Preferences, "settings", "设置"),
         ];
         let mut x = chrome_nav_start(w);
@@ -2079,6 +2068,13 @@ impl MuranApp {
                 );
             }
             if resp.clicked() {
+                #[cfg(debug_assertions)]
+                if screen == Screen::Library
+                    && self.screen != Screen::Library
+                    && std::env::var_os("MURAN_NATIVE_NAV_PROBE").is_some()
+                {
+                    self.library_click_probe = Some(Instant::now());
+                }
                 self.screen = screen;
             }
             x += nav_stride;
@@ -2269,8 +2265,6 @@ impl MuranApp {
             || self.pages.note_editing.is_some()
             || self.pages.note_delete.is_some()
             || self.pages.postcard.is_some()
-            || self.pages.journal_confirm_day.is_some()
-            || self.pages.journal_confirm_clear
             || self.pages.delete_busy
             || self.shortcuts_help.is_open();
         let (focused, hover) = ui.input(|i| (i.focused, i.pointer.hover_pos()));
@@ -2293,7 +2287,7 @@ impl MuranApp {
                 .and_then(|id| work.tracks.iter().find(|track| &track.id == id))?;
             scrub::preview_caption(preview_track, target)
         });
-        let pointer = if relief_on && !modal && has_art && focused && !reduced_motion {
+        let pointer = if relief_on && !modal && has_art && focused {
             hover.filter(|p| art.contains(*p)).map(|p| {
                 [
                     (p.x - art.left()) / art.width(),
@@ -2307,18 +2301,18 @@ impl MuranApp {
         let pointer = self
             .gravity
             .fixture()
-            .filter(|_| relief_on && !modal && has_art && !reduced_motion)
+            .filter(|_| relief_on && !modal && has_art)
             .or(pointer);
-        if reduced_motion {
-            // The old page also brought the relief back to rest and stopped
-            // pointer following when its motion query was reduced.
-            self.gravity.reset();
+        // Reduced motion stops ambient animation, not the local lens itself.
+        // Snap directly under the pointer with no easing or follow-up frames;
+        // the user still gets the visible result of their own pointer action.
+        let lens = if reduced_motion {
+            self.gravity.snap(pointer)
+        } else {
+            self.gravity.update(pointer, Instant::now())
         }
-        let lens = self
-            .gravity
-            .update(pointer, Instant::now())
-            .map(|focus| room_lens_focus(focus, art_aspect));
-        if self.gravity.is_animating() {
+        .map(|focus| room_lens_focus(focus, art_aspect));
+        if !reduced_motion && self.gravity.is_animating() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
 
@@ -2400,19 +2394,20 @@ impl MuranApp {
             };
         let feedback_layout =
             room_feedback_layout(&painter, rect, art, playback, feedback_top_limit);
-        let caption_bottom = feedback_layout
-            .as_ref()
-            .map_or(art.bottom() - 18.0, |layout| {
-                (layout.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0)
-            });
-        self.captions(
-            ui,
-            art,
-            playback,
-            caption_bottom,
-            previewing,
-            preview_caption.as_ref(),
-        );
+        let normal_caption_bottom = rect.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP;
+        // A recovery/error notice takes over the space under the artwork.
+        // Showing a partial caption underneath it would make both harder to
+        // read, so the explicit notice temporarily replaces the caption.
+        if feedback_layout.is_none() {
+            self.captions(
+                ui,
+                art,
+                playback,
+                normal_caption_bottom,
+                previewing,
+                preview_caption.as_ref(),
+            );
+        }
         let left = ((w - 880.0) * 0.5).max(48.0);
         let right = w - left;
         let info_width = (stage.info_right - stage.info_left).max(1.0);
@@ -2580,32 +2575,27 @@ impl MuranApp {
         let mode = match playback.play_mode.as_str() {
             "repeat_one" => (
                 "repeat_one",
-                "单曲",
                 "播放顺序：单曲循环。本曲自然结束后从开头重播；手动上一轨、下一轨仍会切歌。点击切换。",
             ),
             "shuffle" => (
                 "shuffle",
-                "随机",
                 "播放顺序：随机播放。每轮馆藏曲目各播放一次；上一轨退回本轮来路，手动选曲会重新起一轮。点击切换。",
             ),
             "sequence" => (
                 "sequence",
-                "顺序",
                 "播放顺序：顺序播放。按馆藏顺序播到末轨后停下，停在可重播的起点；手动切轨仍可环绕。点击切换。",
             ),
             _ => (
                 "repeat",
-                "列表",
                 "播放顺序：列表循环。本曲结束后按馆藏顺序继续，末轨之后回到第一轨。点击切换。",
             ),
         };
         if widgets::mode_button(
             ui,
-            Rect::from_center_size(Pos2::new(transport_cx - 160.0, cy), Vec2::new(106.0, 28.0)),
+            Rect::from_center_size(Pos2::new(transport_cx - 160.0, cy), Vec2::new(42.0, 30.0)),
             "play-mode",
             mode.0,
             mode.1,
-            mode.2,
         )
         .clicked()
         {
@@ -2750,7 +2740,7 @@ impl MuranApp {
         ui: &mut Ui,
         art: Rect,
         playback: &PlaybackView,
-        box_bottom: f32,
+        max_bottom: f32,
         previewing: bool,
         preview_caption: Option<&Caption>,
     ) {
@@ -2769,12 +2759,12 @@ impl MuranApp {
         };
         let block = {
             let painter = ui.painter();
-            room_caption_block(painter, art, caption, &loop_state, box_bottom)
+            room_caption_block(painter, art, caption, &loop_state, max_bottom)
         };
         let Some(block) = block else {
             return;
         };
-        let clicked = draw_room_caption(ui, art, &block, loop_state.active).clicked();
+        let clicked = draw_room_caption(ui, &block, loop_state.active).clicked();
         if !previewing && clicked {
             self.toggle_room_sentence_loop();
         }
@@ -3368,8 +3358,6 @@ impl eframe::App for MuranApp {
             self.art.clear();
             self.gravity.reset();
         }
-        self.snapshot = self.runtime.snapshot();
-        self.sync_scrub();
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 
@@ -3381,6 +3369,20 @@ impl eframe::App for MuranApp {
                 ));
         }
         self.frames = self.frames.saturating_add(1);
+        #[cfg(debug_assertions)]
+        if self.screen == Screen::Room {
+            if let Ok(at_ms) = std::env::var("MURAN_NATIVE_OPEN_LIBRARY_MS") {
+                if at_ms
+                    .parse::<u64>()
+                    .is_ok_and(|at| self.started.elapsed().as_millis() as u64 >= at)
+                {
+                    if std::env::var_os("MURAN_NATIVE_NAV_PROBE").is_some() {
+                        self.library_click_probe = Some(Instant::now());
+                    }
+                    self.screen = Screen::Library;
+                }
+            }
+        }
         let reduced_motion = self.motion.reduced(Instant::now());
         self.art.set_reduced_motion(reduced_motion);
         if self.update.is_installing() {
@@ -3422,7 +3424,27 @@ impl eframe::App for MuranApp {
                 self.music_shape.debug_summary(),
             );
         }
-        self.snapshot = self.runtime.snapshot();
+        let runtime_library_token = self.runtime.library_token();
+        let local_library_token = self
+            .snapshot
+            .library
+            .as_ref()
+            .map(Runtime::library_view_token);
+        if runtime_library_token != local_library_token {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("MURAN_NATIVE_LIBRARY_TRACE").is_some() {
+                eprintln!(
+                    "[library-token] deep refresh runtime={runtime_library_token:?} local={local_library_token:?}"
+                );
+            }
+            self.snapshot = self.runtime.snapshot();
+        } else {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("MURAN_NATIVE_LIBRARY_TRACE").is_some() {
+                eprintln!("[library-token] live refresh");
+            }
+            self.runtime.refresh_live(&mut self.snapshot);
+        }
         self.sync_welcome_recovery();
         if self.screen == Screen::Ripples && !self.was_ripples {
             if self.snapshot.playback.playing && self.runtime.toggle_play().is_ok() {
@@ -3475,8 +3497,17 @@ impl eframe::App for MuranApp {
             Screen::Scores => self.scores(ui, content),
             Screen::Inbox => self.inbox(ui, content),
             Screen::Library => self.library(ui, content),
-            Screen::Journal => self.journal(ui, content),
+            Screen::Tuner => crate::tuner::page(self, ui, content),
             Screen::Preferences => self.preferences(ui, content),
+        }
+        #[cfg(debug_assertions)]
+        if active_screen == Screen::Library {
+            if let Some(started) = self.library_click_probe.take() {
+                eprintln!(
+                    "[nav-probe] click_to_library_ready_ms={:.2}",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
         if self.pages.subtitle_open && active_screen == Screen::Room {
             crate::pages::subtitle_modal(self, ui.ctx());
@@ -3550,14 +3581,17 @@ mod room_stage_tests {
     }
 
     #[test]
-    fn default_square_room_enlarges_art_and_keeps_transport_clear() {
+    fn default_square_room_uses_the_caption_band_and_keeps_transport_clear() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
         let stage = room_stage(rect, 0.0, 1.0);
-        assert!((stage.art.width() - 528.0).abs() < 0.01);
-        assert!((stage.art.height() - 528.0).abs() < 0.01);
+        assert!((stage.art.width() - 456.0).abs() < 0.01);
+        assert!((stage.art.height() - 456.0).abs() < 0.01);
         assert!((stage.art.top() - 76.0).abs() < 0.01);
         assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
-        assert!(stage.art.width() > 453.0 * 1.15);
+        assert!(
+            stage.art.bottom() + ROOM_CAPTION_ART_GAP
+                <= rect.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP
+        );
         assert!((stage.art.center().x - rect.center().x + 12.0).abs() < 0.01);
 
         let info_width = stage.info_right - stage.info_left;
@@ -3567,12 +3601,16 @@ mod room_stage_tests {
     }
 
     #[test]
-    fn minimum_window_still_fits_larger_square_art_and_caption() {
+    fn minimum_window_still_fits_square_art_and_caption() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0));
         let stage = room_stage(rect, 0.0, 1.0);
-        assert!((stage.art.width() - 248.0).abs() < 0.01);
-        assert!((stage.art.height() - 248.0).abs() < 0.01);
+        assert!((stage.art.width() - 196.0).abs() < 0.01);
+        assert!((stage.art.height() - 196.0).abs() < 0.01);
         assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
+        assert!(
+            stage.art.bottom() + ROOM_CAPTION_ART_GAP
+                <= rect.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP
+        );
         assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
     }
 
@@ -3582,7 +3620,7 @@ mod room_stage_tests {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
             let stage = room_stage(rect, 0.0, 1.0);
             assert!(stage.info_right - stage.info_left >= ROOM_INFO_MIN_WIDTH - 0.01);
-            assert!(stage.art.top() > ROOM_ART_TOP);
+            assert!(stage.art.top() >= ROOM_ART_TOP);
             assert!(stage.art.bottom() < rect.height() - 130.0 - 25.0);
         }
         let narrow = room_stage(
@@ -3600,7 +3638,9 @@ mod room_stage_tests {
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
             let stage = room_stage(rect, warning_height, 1.0);
             assert!((stage.art.top() - 76.0 - warning_height - 8.0).abs() < 0.01);
-            assert!((stage.art.bottom() - (rect.height() - 156.0)).abs() < 0.01);
+            assert!(
+                (stage.art.bottom() - (rect.height() - 156.0 - ROOM_CAPTION_BAND)).abs() < 0.01
+            );
             assert!(stage.info_right - stage.info_left >= 190.0);
         }
     }
@@ -3649,8 +3689,8 @@ mod room_stage_tests {
         assert!((wide.art.height() - 398.25).abs() < 0.01);
         assert!((wide.info_right - wide.info_left - ROOM_INFO_MIN_WIDTH).abs() < 0.01);
         let tall = room_stage(rect, 0.0, 2.0 / 3.0);
-        assert!((tall.art.height() - 528.0).abs() < 0.01);
-        assert!((tall.art.width() - 352.0).abs() < 0.01);
+        assert!((tall.art.height() - 456.0).abs() < 0.01);
+        assert!((tall.art.width() - 304.0).abs() < 0.01);
         assert!((tall.art.top() - ROOM_ART_TOP).abs() < 0.01);
     }
 
@@ -3677,7 +3717,7 @@ mod room_stage_tests {
         assert!((ROOM_ART_ASPECT - 1.6).abs() < 0.000001);
         assert!((stage.art.width() - 708.0).abs() < 0.01);
         assert!((stage.art.height() - 442.5).abs() < 0.01);
-        assert!((stage.art.top() - 118.75).abs() < 0.01);
+        assert!((stage.art.top() - 82.75).abs() < 0.01);
         assert!((stage.art.width() / stage.art.height() - 1.6).abs() < 0.0001);
         assert!(stage.art.bottom() <= rect.height() - 130.0 - 25.0);
         assert!((stage.info_right - stage.info_left - ROOM_INFO_MIN_WIDTH).abs() < 0.01);
@@ -3876,23 +3916,21 @@ mod room_stage_tests {
     }
 
     #[test]
-    fn overlapping_room_captions_shrink_to_stay_above_the_artwork_bottom() {
-        let art = room_stage(
-            Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0)),
-            0.0,
-            1.0,
-        )
-        .art;
-        let available = art.height() - ROOM_CAPTION_PADDING;
+    fn overlapping_room_captions_shrink_inside_the_caption_band() {
+        let available = ROOM_CAPTION_BAND - 2.0 * ROOM_CAPTION_PAD_Y;
         let lines: Vec<String> = (0..20)
             .map(|index| format!("第{index}行是同时生效的另一条字幕。"))
             .collect();
-        let layout = fitted_room(&lines, art.width() - 60.0, available);
-        assert_eq!(layout.galleys.len(), 20);
+        let layout = fitted_room(&lines, 708.0, available);
         assert!(layout.height <= available + 0.01);
-        let box_top = art.bottom() - 20.0 - layout.height - 28.0;
-        assert!(box_top >= art.top() + 10.0 - 0.01);
         assert!(layout.galleys[0].size().y < 26.0, "the stack must shrink");
+        assert!(
+            layout
+                .galleys
+                .last()
+                .is_some_and(|galley| galley.text().contains("未显示")),
+            "a caption band that cannot hold every line must say so"
+        );
     }
 
     #[test]
@@ -4086,6 +4124,8 @@ mod background_inbox_tests {
             floating_probe_steps: Vec::new(),
             #[cfg(debug_assertions)]
             ripple_probe_pending: None,
+            #[cfg(debug_assertions)]
+            library_click_probe: None,
         }
     }
 
@@ -4144,7 +4184,7 @@ mod background_inbox_tests {
         assert_eq!(inbox.start_error, None);
         assert_eq!(inbox.inspection.as_ref().unwrap().options.len(), 2);
 
-        app.screen = Screen::Journal;
+        app.screen = Screen::Tuner;
         app.pages.inbox.as_mut().unwrap().inspecting = true;
         app.pages
             .inbox
@@ -4160,7 +4200,7 @@ mod background_inbox_tests {
             })))
             .unwrap();
         poll_background(&mut app, &ctx);
-        assert!(app.screen == Screen::Journal);
+        assert!(app.screen == Screen::Tuner);
         assert_eq!(
             app.toast.as_ref().unwrap().text,
             "这部作品的目录里没有可选音频。"
@@ -4815,7 +4855,7 @@ mod playback_feedback_tests {
             if let Some(block) = room_caption_block(ui.painter(), art, caption, loop_state, bottom)
             {
                 probe = Some(caption_probe(&block));
-                clicked = draw_room_caption(ui, art, &block, loop_state.active).clicked();
+                clicked = draw_room_caption(ui, &block, loop_state.active).clicked();
             }
         });
         let texts = shape_texts(&output.shapes);
@@ -4886,7 +4926,7 @@ mod playback_feedback_tests {
     }
 
     #[test]
-    fn caption_hitbox_and_loop_marker_stay_inside_the_sleeve_in_supported_rooms() {
+    fn caption_hitbox_stays_below_the_sleeve_and_above_the_transport() {
         let ctx = feedback_context();
         let caption = caption_fixture();
         let states = [
@@ -4903,99 +4943,66 @@ mod playback_feedback_tests {
         ];
         for (width, height) in ROOM_SIZES {
             let room = screen(width, height);
-            let top_limit = room.top() + ROOM_ART_TOP;
+            let normal_bottom = room.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP;
             for aspect in ROOM_ASPECTS {
-                let stage = room_stage(room, 0.0, aspect);
-                let art = stage.art;
-                for recovering in [false, true] {
-                    let mut playback = playing_fixture();
-                    playback.audio_recovering = recovering;
-                    let feedback = feedback_frame(
+                let art = room_stage(room, 0.0, aspect).art;
+                for state in &states {
+                    let label = format!("{width}x{height} aspect={aspect}");
+                    let frame = caption_frame(
                         &ctx,
-                        &playback,
                         room,
-                        aspect,
-                        top_limit,
+                        art,
+                        &caption,
+                        state,
+                        normal_bottom,
                         egui::RawInput::default(),
-                    )
-                    .probe;
-                    assert_eq!(feedback.is_some(), recovering);
-                    let bottom = feedback.as_ref().map_or(art.bottom() - 18.0, |feedback| {
-                        (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0)
-                    });
-                    for state in &states {
-                        let label =
-                            format!("{width}x{height} aspect={aspect} recovery={recovering}");
-                        let frame = caption_frame(
-                            &ctx,
-                            room,
-                            art,
-                            &caption,
-                            state,
-                            bottom,
-                            egui::RawInput::default(),
-                        );
-                        let probe = frame.probe.expect("caption stays visible");
-                        assert!(
-                            art.expand(0.01).contains_rect(probe.bounds),
-                            "{label}: caption leaves the sleeve: {:?} in {:?}",
-                            probe.bounds,
-                            art
-                        );
-                        assert!(
-                            probe.bounds.top() >= art.top() + 10.0 - 0.01,
-                            "{label}: caption reaches the sleeve top"
-                        );
-                        assert!(
-                            probe.bounds.bottom() <= art.bottom() - 18.0 + 0.01,
-                            "{label}: caption reaches the sleeve bottom"
-                        );
-                        assert!(
-                            probe.bounds.right() <= stage.info_left - 1.0,
-                            "{label}: caption overlaps the title column"
-                        );
-                        assert!(
-                            probe.bounds.bottom() <= room.bottom() - 130.0,
-                            "{label}: caption overlaps the timeline"
-                        );
-                        assert!(
-                            probe.visible_lines == caption.lines,
-                            "{label}: the short test caption should remain fully visible"
-                        );
-                        if let Some(feedback) = &feedback {
+                    );
+                    let probe = frame.probe.expect("short caption fits in the quiet band");
+                    assert!(
+                        probe.bounds.top() >= art.bottom() + ROOM_CAPTION_ART_GAP - 0.01,
+                        "{label}: caption overlaps the artwork: {:?} in {:?}",
+                        probe.bounds,
+                        art
+                    );
+                    assert!(
+                        probe.bounds.bottom() <= normal_bottom + 0.01
+                            && probe.bounds.bottom() <= room.bottom() - 130.0,
+                        "{label}: caption reaches the transport/timeline"
+                    );
+                    assert!(
+                        probe.bounds.left() >= room.left() - 0.01
+                            && probe.bounds.right() <= room.right() + 0.01,
+                        "{label}: caption leaves the room horizontally"
+                    );
+                    assert!(
+                        probe.visible_lines == caption.lines,
+                        "{label}: the short test caption should remain fully visible"
+                    );
+                    let expected = room_caption_loop_text(state);
+                    assert_eq!(probe.loop_text.as_deref(), expected.as_deref(), "{label}");
+                    match &probe.pill {
+                        Some(pill) => {
+                            let expected = expected.expect("a marker has a pill");
+                            assert!(probe.bounds.expand(0.01).contains_rect(*pill), "{label}");
                             assert!(
-                                probe.bounds.bottom()
-                                    <= feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP + 0.01,
-                                "{label}: caption overlaps the recovery notice"
+                                pill.top()
+                                    >= probe.bounds.top() + ROOM_CAPTION_PAD_Y + probe.text_height
+                                        - 0.01,
+                                "{label}: marker covers caption text"
                             );
-                            assert!(!probe.bounds.intersects(feedback.panel));
+                            assert!(
+                                pill.bottom() <= probe.bounds.bottom() + 0.01,
+                                "{label}: marker leaves the caption box"
+                            );
+                            assert!(
+                                frame.texts.iter().any(|text| text == &expected),
+                                "{label}: marker was not painted"
+                            );
                         }
-                        let expected = room_caption_loop_text(state);
-                        assert_eq!(probe.loop_text.as_deref(), expected.as_deref(), "{label}");
-                        match &probe.pill {
-                            Some(pill) => {
-                                let expected = expected.expect("a marker has a pill");
-                                assert!(probe.bounds.expand(0.01).contains_rect(*pill), "{label}");
-                                assert!(art.expand(0.01).contains_rect(*pill), "{label}");
-                                assert!(
-                                    pill.top()
-                                        >= probe.bounds.top() + 14.0 + probe.text_height - 0.01,
-                                    "{label}: marker covers caption text"
-                                );
-                                assert!(
-                                    pill.bottom() <= probe.bounds.bottom() - 10.0,
-                                    "{label}: marker leaves the caption box"
-                                );
-                                assert!(
-                                    frame.texts.iter().any(|text| text == &expected),
-                                    "{label}: marker was not painted"
-                                );
-                            }
-                            None => assert!(expected.is_none(), "{label}"),
-                        }
-                        if !state.active {
-                            assert_eq!(probe.loop_height, 0.0);
-                        }
+                        None => assert!(expected.is_none(), "{label}"),
+                    }
+                    if !state.active {
+                        assert_eq!(probe.loop_height, 0.0);
                     }
                 }
             }
@@ -5003,12 +5010,13 @@ mod playback_feedback_tests {
     }
 
     #[test]
-    fn minimum_window_16_by_10_keeps_feedback_and_caption_together() {
+    fn minimum_window_keeps_feedback_and_caption_from_overlapping() {
         let ctx = feedback_context();
         let room = screen(720.0, 500.0);
         let top_limit = room.top() + ROOM_ART_TOP;
         let art = room_stage(room, 0.0, ROOM_ART_ASPECT).art;
         let caption = caption_fixture();
+        let normal_bottom = room.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP;
         let mut checked = 0;
         for recovering in [true, false] {
             let mut playback = playing_fixture();
@@ -5032,8 +5040,7 @@ mod playback_feedback_tests {
                 feedback.panel.bottom()
                     <= room.bottom() - 130.0 - ROOM_FEEDBACK_TRANSPORT_GAP + 0.01
             );
-            let bottom =
-                (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0);
+            let bottom = (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(normal_bottom);
             let frame = caption_frame(
                 &ctx,
                 room,
@@ -5043,36 +5050,34 @@ mod playback_feedback_tests {
                 bottom,
                 egui::RawInput::default(),
             );
-            let probe = frame
-                .probe
-                .expect("caption must remain visible beside 16:10 feedback at 720x500");
-            assert!(art.expand(0.01).contains_rect(probe.bounds), "{probe:?}");
-            assert!(probe.bounds.top() >= art.top() + 10.0 - 0.01);
-            assert!(
-                probe.bounds.bottom() <= feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP + 0.01
-            );
-            assert!(!probe.bounds.intersects(feedback.panel));
-            assert_eq!(
-                probe.visible_lines, caption.lines,
-                "recovering={recovering}"
-            );
+            if let Some(probe) = frame.probe {
+                assert!(probe.bounds.top() >= art.bottom() + ROOM_CAPTION_ART_GAP - 0.01);
+                assert!(probe.bounds.bottom() <= normal_bottom + 0.01);
+                assert!(!probe.bounds.intersects(feedback.panel));
+                assert_eq!(probe.visible_lines, caption.lines);
+            }
             checked += 1;
         }
         assert_eq!(checked, 2);
 
-        let mut playback = playing_fixture();
-        playback.audio_recovering = true;
-        let feedback = feedback_frame(
+        // With no notice, the quiet strip below the minimum 16:10 artwork
+        // still holds the short caption; it no longer covers the picture.
+        let short = caption_frame(
             &ctx,
-            &playback,
             room,
-            ROOM_ART_ASPECT,
-            top_limit,
+            art,
+            &caption,
+            &SentenceLoopView::default(),
+            normal_bottom,
             egui::RawInput::default(),
         )
         .probe
-        .expect("recovery feedback");
-        let bottom = (feedback.panel.top() - ROOM_FEEDBACK_CAPTION_GAP).min(art.bottom() - 18.0);
+        .expect("short caption must remain visible at 720x500 without a notice");
+        assert!(short.bounds.top() >= art.bottom() + ROOM_CAPTION_ART_GAP - 0.01);
+        assert!(short.bounds.bottom() <= normal_bottom + 0.01);
+        assert_eq!(short.visible_lines, caption.lines);
+        assert!(!short.bounds.intersects(art));
+
         let long = Caption {
             lines: (0..20)
                 .map(|index| format!("第{index}行是同时生效的另一条字幕。"))
@@ -5086,12 +5091,13 @@ mod playback_feedback_tests {
             art,
             &long,
             &SentenceLoopView::default(),
-            bottom,
+            normal_bottom,
             egui::RawInput::default(),
         )
         .probe
         .expect("overflowing captions must still show a bounded marker");
-        assert!(art.expand(0.01).contains_rect(probe.bounds));
+        assert!(probe.bounds.top() >= art.bottom() + ROOM_CAPTION_ART_GAP - 0.01);
+        assert!(probe.bounds.bottom() <= normal_bottom + 0.01);
         assert!(!probe.visible_lines.is_empty());
         assert!(probe
             .visible_lines
@@ -5105,7 +5111,7 @@ mod playback_feedback_tests {
         let room = screen(1180.0, 760.0);
         let art = room_stage(room, 0.0, 1.0).art;
         let caption = caption_fixture();
-        let bottom = art.bottom() - 18.0;
+        let bottom = room.bottom() - 130.0 - ROOM_CAPTION_TRANSPORT_GAP;
         let mut loop_state = SentenceLoopView::default();
 
         let inactive = caption_frame(
@@ -5207,9 +5213,9 @@ mod playback_feedback_tests {
                 &caption,
                 &loop_state,
                 bottom,
-                Pos2::new(art.right() + 30.0, bounds.center().y)
+                Pos2::new(bounds.right() + 30.0, bounds.center().y)
             ),
-            "the title column is outside the caption hit area"
+            "a point beside the caption is outside its hit area"
         );
 
         loop_state.active = false;

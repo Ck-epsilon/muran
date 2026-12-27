@@ -21,15 +21,6 @@ fn ticks(rt: &Runtime, events: &NativeEvents, ms: u64) {
     rt.tick(events);
 }
 
-fn listened(snapshot: &Snapshot) -> u64 {
-    snapshot
-        .journal
-        .iter()
-        .flat_map(|day| day.tracks.iter())
-        .map(|track| track.listened_ms)
-        .sum()
-}
-
 fn track<'a>(snapshot: &'a Snapshot, id: &str) -> Option<&'a TrackView> {
     snapshot
         .library
@@ -386,75 +377,6 @@ pub fn playmode_probe(directory: &Path) -> i32 {
     }
 }
 
-/// Debug-only check against a disposable copy of real app state: use the same
-/// Runtime snapshot that the Journal page renders, generate both formats and
-/// write them through the tested replacement path. Never invokes a dialog.
-pub fn export_probe(directory: &Path) -> i32 {
-    let events = NativeEvents::new(eframe::egui::Context::default());
-    let runtime = Runtime::new(Some(directory.to_path_buf()));
-    let snapshot = runtime.snapshot();
-    let now = std::time::SystemTime::now();
-    let markdown = crate::exports::journal_to_markdown(&snapshot.journal, &snapshot.notes, now);
-    let json = match crate::exports::journal_to_json(&snapshot.journal, &snapshot.notes, now) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("[export-probe] JSON generation failed: {error}");
-            runtime.shutdown();
-            return 1;
-        }
-    };
-    let output = directory.join("native-exports");
-    if let Err(error) = std::fs::create_dir_all(&output) {
-        eprintln!("[export-probe] output directory: {error}");
-        runtime.shutdown();
-        return 1;
-    }
-    let md_path = output.join("journal.md");
-    let json_path = output.join("journal.json");
-    let written = crate::exports::write_export(&md_path, &markdown)
-        .and_then(|_| crate::exports::write_export(&json_path, &json));
-    let parsed: Result<serde_json::Value, _> = serde_json::from_str(&json);
-    let value = parsed.as_ref().ok();
-    let days = value
-        .and_then(|v| v["days"].as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let tracks = value
-        .and_then(|v| v["days"].as_array())
-        .map(|a| {
-            a.iter()
-                .map(|d| d["tracks"].as_array().map(|t| t.len()).unwrap_or(0))
-                .sum::<usize>()
-        })
-        .unwrap_or(0);
-    let notes = value
-        .and_then(|v| v["days"].as_array())
-        .map(|a| {
-            a.iter()
-                .map(|d| d["notes"].as_array().map(|n| n.len()).unwrap_or(0))
-                .sum::<usize>()
-        })
-        .unwrap_or(0);
-    let ok = written.is_ok()
-        && days == snapshot.journal.len()
-        && tracks >= 1
-        && notes >= 1
-        && markdown.contains("# 幕间 · 聆听手账")
-        && value
-            .map(|v| v["format"] == "muran-listening-journal" && v["version"] == 1)
-            .unwrap_or(false);
-    println!("[export-probe] {} snapshotDays={} exportedDays={} exportedTracks={} exportedNotes={} markdownBytes={} jsonBytes={} paths={} / {}", if ok { "PASS" } else { "FAIL" }, snapshot.journal.len(), days, tracks, notes, markdown.len(), json.len(), md_path.display(), json_path.display());
-    if let Err(error) = written {
-        eprintln!("[export-probe] write failed: {error}");
-    }
-    runtime.shutdown();
-    if ok {
-        0
-    } else {
-        1
-    }
-}
-
 /// Debug-only, against a disposable copy of real app state. Exercises the
 /// production renderer on every saved note plus a no-illustration variant,
 /// writes each PNG through the atomic saver, then decodes the actual files and
@@ -634,24 +556,15 @@ pub fn run(directory: &Path) -> i32 {
     );
 
     let position_a = s0.playback.position_ms;
-    let listen_a = listened(&s0);
     ticks(&rt, &events, 2100);
     let s1 = rt.snapshot();
     let position_b = s1.playback.position_ms;
-    let listen_b = listened(&s1);
     add(
         &mut evidence,
         &mut failures,
         "real playback clock advances the position",
         position_b > position_a + 1200 && position_b < position_a + 5000,
         format!("{position_a} -> {position_b} ms over about 2.1 s"),
-    );
-    add(
-        &mut evidence,
-        &mut failures,
-        "listening time is accumulated while audio runs",
-        listen_b > listen_a + 1200,
-        format!("{listen_a} -> {listen_b} ms"),
     );
     let caption_ok = s1
         .playback
@@ -676,27 +589,23 @@ pub fn run(directory: &Path) -> i32 {
 
     rt.toggle_play().expect("pause");
     let paused = rt.snapshot();
-    let paused_listen = listened(&paused);
     ticks(&rt, &events, 700);
     let paused_after = rt.snapshot();
     add(
         &mut evidence,
         &mut failures,
-        "pause stops the clock and listening accumulation",
+        "pause stops the clock",
         !paused.playback.playing
             && !paused_after.playback.playing
             && paused_after
                 .playback
                 .position_ms
                 .abs_diff(paused.playback.position_ms)
-                < 100
-            && listened(&paused_after) <= paused_listen + 20,
+                < 100,
         format!(
-            "position {} -> {}; listened {} -> {}; playing={}",
+            "position {} -> {}; playing={}",
             paused.playback.position_ms,
             paused_after.playback.position_ms,
-            paused_listen,
-            listened(&paused_after),
             paused_after.playback.playing
         ),
     );
@@ -1026,45 +935,7 @@ pub fn run(directory: &Path) -> i32 {
             ),
         );
         synth_art = chosen_art.clone();
-        if rt.snapshot().playback.playing {
-            rt.toggle_play().expect("pause before journal edits");
-        }
-        let before_delete = rt.snapshot();
-        let remaining_seed = before_delete
-            .journal
-            .iter()
-            .any(|day| day.date == "2026-12-20");
-        let delete_day = rt
-            .delete_journal_day("2026-12-20")
-            .expect("delete one journal day");
-        let after_delete = rt.snapshot();
-        add(
-            &mut evidence,
-            &mut failures,
-            "deleting one journal day keeps the other day and all notes",
-            remaining_seed
-                && delete_day
-                    .journal
-                    .iter()
-                    .all(|day| day.date != "2026-12-20")
-                && !delete_day.journal.is_empty()
-                && delete_day.notes.len() == 3,
-            format!(
-                "datesBefore={:?} datesAfter={:?} notes={}",
-                before_delete
-                    .journal
-                    .iter()
-                    .map(|day| day.date.clone())
-                    .collect::<Vec<_>>(),
-                delete_day
-                    .journal
-                    .iter()
-                    .map(|day| day.date.clone())
-                    .collect::<Vec<_>>(),
-                delete_day.notes.len()
-            ),
-        );
-        let _ = after_delete;
+        let _ = rt.toggle_play();
     }
 
     rt.shutdown().expect("shutdown first runtime");
@@ -1103,21 +974,14 @@ pub fn run(directory: &Path) -> i32 {
     add(
         &mut evidence,
         &mut failures,
-        "edited note and removed journal day survive reload",
+        "edited note survives reload",
         restored_note
             .as_ref()
             .map(|note| note.note == "自测旁注：已修改，仍回到这一句。")
-            .unwrap_or(false)
-            && reloaded.journal.iter().all(|day| day.date != "2026-12-20")
-            && reloaded.journal.iter().any(|day| day.date == "2026-12-21"),
+            .unwrap_or(false),
         format!(
-            "note={:?} dates={:?}",
-            restored_note.as_ref().map(|note| note.note.clone()),
-            reloaded
-                .journal
-                .iter()
-                .map(|day| day.date.clone())
-                .collect::<Vec<_>>()
+            "note={:?}",
+            restored_note.as_ref().map(|note| note.note.clone())
         ),
     );
     add(
@@ -1229,33 +1093,7 @@ pub fn run(directory: &Path) -> i32 {
         after_delete.notes.iter().all(|note| note.id != new_id) && after_delete.notes.len() == 2,
         format!("count={}", after_delete.notes.len()),
     );
-    if rt.snapshot().playback.playing {
-        rt.toggle_play().expect("pause before clearing journal");
-    }
-    let cleared = rt.clear_journal().expect("clear journal");
-    add(
-        &mut evidence,
-        &mut failures,
-        "clear journal empties diary entries but not notes",
-        cleared.journal.is_empty() && cleared.notes.len() == 2,
-        format!(
-            "days={} notes={}",
-            cleared.journal.len(),
-            cleared.notes.len()
-        ),
-    );
-    rt.shutdown().expect("shutdown third runtime");
-    drop(rt);
-
-    let mut rt = Runtime::new(Some(directory.clone()));
     let final_snapshot = rt.snapshot();
-    add(
-        &mut evidence,
-        &mut failures,
-        "cleared journal stays empty after reload",
-        final_snapshot.journal.is_empty(),
-        format!("days={}", final_snapshot.journal.len()),
-    );
     if final_snapshot.playback.playing {
         rt.toggle_play().expect("pause before deletion");
     }
@@ -1616,24 +1454,19 @@ pub fn network(directory: &Path) -> i32 {
                 let _ = rt.toggle_play();
             }
             let before = rt.snapshot();
-            let before_listened = listened(&before);
             ticks(&rt, &events, 1700);
             let playing = rt.snapshot();
-            let after_listened = listened(&playing);
             playback_ok = playing.playback.playing
                 && playing.playback.error.is_none()
                 && playing.playback.position_ms > before.playback.position_ms + 900
-                && playing.playback.duration_ms > 400_000
-                && after_listened > before_listened + 900;
+                && playing.playback.duration_ms > 400_000;
             playback_detail = format!(
-                "track={:?} position={} -> {} duration={} error={:?} listened={} -> {}",
+                "track={:?} position={} -> {} duration={} error={:?}",
                 before.playback.track_id,
                 before.playback.position_ms,
                 playing.playback.position_ms,
                 playing.playback.duration_ms,
                 playing.playback.error,
-                before_listened,
-                after_listened
             );
             if playing.playback.playing {
                 let _ = rt.toggle_play();

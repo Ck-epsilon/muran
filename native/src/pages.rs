@@ -18,6 +18,28 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+#[cfg(debug_assertions)]
+struct LibraryPageProbe(Instant);
+
+#[cfg(debug_assertions)]
+impl LibraryPageProbe {
+    fn start() -> Option<Self> {
+        std::env::var_os("MURAN_NATIVE_LIBRARY_TRACE")
+            .is_some()
+            .then(|| Self(Instant::now()))
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for LibraryPageProbe {
+    fn drop(&mut self) {
+        eprintln!(
+            "[library-page] render_ms={:.2}",
+            self.0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 /// Map a completed transfer's catalogue folder to the library's stable work
 /// id. The two identifiers intentionally differ: the receiver names a folder,
 /// while the library addresses its canonical directory by content hash.
@@ -266,40 +288,6 @@ fn note_edit_save_enabled(draft: &str) -> bool {
 fn consume_note_submit_shortcut(ui: &mut Ui, response: &Response) -> bool {
     response.has_focus()
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
-}
-
-fn journal_note_text(note: &crate::backend::model::Annotation) -> &str {
-    if !note.note.is_empty() {
-        &note.note
-    } else if !note.line.is_empty() {
-        &note.line
-    } else {
-        &note.track_title
-    }
-}
-
-fn journal_day_notes<'a>(
-    notes: &'a [crate::backend::model::Annotation],
-    date: &str,
-) -> Vec<&'a crate::backend::model::Annotation> {
-    // Keep snapshot order: the legacy panel filters by local day without
-    // sorting. The global notes shelf has its own separate list.
-    notes.iter().filter(|note| note.day == date).collect()
-}
-
-fn journal_stop_label(position_ms: f64) -> String {
-    // Match the legacy formatTime: clamp at zero, floor milliseconds to whole
-    // seconds, and drop below one second. This is the stored resting place of
-    // the track, not its listened duration or the current engine position.
-    let seconds = position_ms.max(0.0).floor() as u64 / 1000;
-    let hours = seconds / 3600;
-    let minutes = (seconds % 3600) / 60;
-    let seconds = seconds % 60;
-    if hours > 0 {
-        format!("停在 {hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("停在 {minutes}:{seconds:02}")
-    }
 }
 
 /// The shared receiver and its older shell have their own diagnostic copy.
@@ -1788,7 +1776,7 @@ mod tests {
         };
         valid.dropped_files.push(dropped_file(&url));
         assert_eq!(
-            untouched.absorb_window_transfer(Screen::Journal, true, true, &valid),
+            untouched.absorb_window_transfer(Screen::Tuner, true, true, &valid),
             Some(TRANSFER_NOT_INBOX_NOTICE)
         );
         assert!(!untouched.inspect_pending && untouched.input.is_empty());
@@ -2076,7 +2064,7 @@ mod tests {
 
         let valid = seen_plain("https://asmr.one/work/RJ01717220");
         assert_eq!(
-            inbox.absorb_ole_events(Screen::Journal, true, true, &valid),
+            inbox.absorb_ole_events(Screen::Tuner, true, true, &valid),
             Some(TRANSFER_NOT_INBOX_NOTICE)
         );
         assert!(!inbox.inspect_pending && inbox.input.is_empty());
@@ -2308,37 +2296,6 @@ mod tests {
             created_at_ms: 1,
         }
     }
-
-    #[test]
-    fn journal_day_notes_keep_snapshot_order_and_fall_back_through_cache_title() {
-        let notes = vec![
-            annotation_fixture("written", "day-a", "写下的旁注", "字幕甲", "曲甲", 1.0),
-            annotation_fixture("other-day", "day-b", "不应出现", "", "曲乙", 2.0),
-            annotation_fixture("cached-line", "day-a", "", "当时的字幕", "曲丙", 3.0),
-            annotation_fixture("title", "day-a", "", "", "只余曲名", 4.0),
-            annotation_fixture("space-is-content", "day-a", " ", "字幕", "曲丁", 5.0),
-        ];
-        let day_a = journal_day_notes(&notes, "day-a");
-        let ids: Vec<_> = day_a.iter().map(|note| note.id.as_str()).collect();
-        assert_eq!(ids, ["written", "cached-line", "title", "space-is-content"]);
-        assert_eq!(journal_note_text(day_a[0]), "写下的旁注");
-        assert_eq!(journal_note_text(day_a[1]), "当时的字幕");
-        assert_eq!(journal_note_text(day_a[2]), "只余曲名");
-        // JavaScript `note.note || ...` treats a nonempty whitespace string
-        // as present; the native backend trims new writes to an empty string.
-        assert_eq!(journal_note_text(day_a[3]), " ");
-        assert!(journal_day_notes(&notes, "no-such-day").is_empty());
-        assert_eq!(journal_note_text(&notes[1]), "不应出现");
-    }
-
-    #[test]
-    fn journal_stop_label_uses_stored_position_clamped_and_floored_like_legacy() {
-        assert_eq!(journal_stop_label(0.0), "停在 0:00");
-        assert_eq!(journal_stop_label(-5000.0), "停在 0:00");
-        assert_eq!(journal_stop_label(61_999.9), "停在 1:01");
-        assert_eq!(journal_stop_label(3_723_004.0), "停在 1:02:03");
-        assert_eq!(journal_stop_label(f64::NAN), "停在 0:00");
-    }
 }
 
 pub struct InboxState {
@@ -2517,11 +2474,10 @@ pub struct PagesState {
     pub note_editing: Option<(String, String)>,
     pub note_delete: Option<String>,
     pub postcard: Option<PostcardPreview>,
-    pub journal_confirm_day: Option<String>,
-    pub journal_confirm_clear: bool,
     pub prefs_glow_pending: Option<f32>,
     pub prefs_relief_pending: Option<f32>,
     pub prefs_sentence_pending: Option<(u32, u32, u32, u32)>,
+    pub tuner_spatial_pending: Option<f32>,
     pub subtitle_open: bool,
     pub subtitle_notice: Option<String>,
     pub note_modal_error: Option<String>,
@@ -2561,11 +2517,10 @@ impl PagesState {
             note_editing: None,
             note_delete: None,
             postcard: None,
-            journal_confirm_day: None,
-            journal_confirm_clear: false,
             prefs_glow_pending: None,
             prefs_relief_pending: None,
             prefs_sentence_pending: None,
+            tuner_spatial_pending: None,
             subtitle_open: false,
             subtitle_notice: None,
             note_modal_error: None,
@@ -2579,8 +2534,6 @@ impl PagesState {
             || self.note_editing.is_some()
             || self.note_delete.is_some()
             || self.postcard.is_some()
-            || self.journal_confirm_day.is_some()
-            || self.journal_confirm_clear
     }
 }
 
@@ -3665,202 +3618,6 @@ pub(crate) fn notes_modals(app: &mut MuranApp, ctx: &egui::Context) {
             }
         }
         return;
-    }
-    if let Some(date) = app.pages.journal_confirm_day.clone() {
-        let Some(day) = app
-            .snapshot
-            .journal
-            .iter()
-            .find(|day| day.date == date)
-            .cloned()
-        else {
-            app.pages.journal_confirm_day = None;
-            return;
-        };
-        let mut dismiss = false;
-        let mut confirm = false;
-        let total: u64 = day.tracks.iter().map(|t| t.listened_ms).sum();
-        let frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(36, 22, 29))
-            .stroke(Stroke::new(
-                1.0,
-                alpha(Color32::from_rgb(214, 132, 116), 0.50),
-            ))
-            .corner_radius(18.0)
-            .inner_margin(26);
-        let response = egui::Modal::new(egui::Id::new("muran-delete-journal-day"))
-            .frame(frame)
-            .backdrop_color(Color32::from_rgba_unmultiplied(8, 4, 8, 184))
-            .show(ctx, |ui| {
-                ui.set_width(466.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(466.0, 250.0), Sense::hover());
-                let p = ui.painter().clone();
-                let (x, y, w) = (rect.left(), rect.top(), rect.width());
-                p.text(
-                    Pos2::new(x, y + 24.0),
-                    Align2::LEFT_TOP,
-                    "删除当天日记？",
-                    theme::display(29.0),
-                    theme::PAPER,
-                );
-                p.text(
-                    Pos2::new(x, y + 77.0),
-                    Align2::LEFT_TOP,
-                    &day.date,
-                    theme::display(24.0),
-                    theme::COPPER_BRIGHT,
-                );
-                paragraph(
-                    &p,
-                    Pos2::new(x, y + 113.0),
-                    &format!(
-                        "当天 {} 条声音，共 {}。删除后无法恢复；仅删这份日记，音频与旁注不受影响。",
-                        day.tracks.len(),
-                        theme::fmt_time(total)
-                    ),
-                    theme::ui(12.0),
-                    theme::MUTED,
-                    w,
-                );
-                let cancel =
-                    Rect::from_min_size(Pos2::new(x + w - 213.0, y + 198.0), Vec2::new(88.0, 40.0));
-                let erase = Rect::from_min_size(
-                    Pos2::new(x + w - 115.0, y + 198.0),
-                    Vec2::new(115.0, 40.0),
-                );
-                if widgets::button(
-                    ui,
-                    cancel,
-                    "journal-day-cancel",
-                    "取消",
-                    ButtonKind::Ghost,
-                    true,
-                )
-                .clicked()
-                {
-                    dismiss = true;
-                }
-                if widgets::button(
-                    ui,
-                    erase,
-                    "journal-day-confirm",
-                    "删除当天",
-                    ButtonKind::Danger,
-                    true,
-                )
-                .clicked()
-                {
-                    confirm = true;
-                }
-            });
-        if response.should_close() || dismiss {
-            app.pages.journal_confirm_day = None;
-        }
-        if confirm {
-            match app.runtime.delete_journal_day(&date) {
-                Ok(snapshot) => {
-                    app.snapshot = snapshot;
-                    app.pages.journal_confirm_day = None;
-                    app.notice("当天日记已删除。");
-                }
-                Err(error) => {
-                    app.pages.journal_confirm_day = None;
-                    app.error(error);
-                }
-            }
-        }
-        return;
-    }
-    if app.pages.journal_confirm_clear {
-        let mut dismiss = false;
-        let mut confirm = false;
-        let days = app.snapshot.journal.len();
-        let tracks: usize = app.snapshot.journal.iter().map(|d| d.tracks.len()).sum();
-        let frame = egui::Frame::NONE
-            .fill(Color32::from_rgb(36, 22, 29))
-            .stroke(Stroke::new(
-                1.0,
-                alpha(Color32::from_rgb(214, 132, 116), 0.50),
-            ))
-            .corner_radius(18.0)
-            .inner_margin(26);
-        let response = egui::Modal::new(egui::Id::new("muran-clear-journal"))
-            .frame(frame)
-            .backdrop_color(Color32::from_rgba_unmultiplied(8, 4, 8, 184))
-            .show(ctx, |ui| {
-                ui.set_width(466.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(466.0, 250.0), Sense::hover());
-                let p = ui.painter().clone();
-                let (x, y, w) = (rect.left(), rect.top(), rect.width());
-                p.text(
-                    Pos2::new(x, y + 24.0),
-                    Align2::LEFT_TOP,
-                    "清空聆听日记？",
-                    theme::display(29.0),
-                    theme::PAPER,
-                );
-                p.text(
-                    Pos2::new(x, y + 77.0),
-                    Align2::LEFT_TOP,
-                    format!("{days} 天  ·  {tracks} 条聆听记录"),
-                    theme::ui(13.0),
-                    theme::COPPER_BRIGHT,
-                );
-                paragraph(
-                    &p,
-                    Pos2::new(x, y + 113.0),
-                    "无法恢复。只清空聆听日记，音乐、封面、旁注和设置均保留。",
-                    theme::ui(12.0),
-                    theme::MUTED,
-                    w,
-                );
-                let cancel =
-                    Rect::from_min_size(Pos2::new(x + w - 213.0, y + 198.0), Vec2::new(88.0, 40.0));
-                let erase = Rect::from_min_size(
-                    Pos2::new(x + w - 115.0, y + 198.0),
-                    Vec2::new(115.0, 40.0),
-                );
-                if widgets::button(
-                    ui,
-                    cancel,
-                    "journal-clear-cancel",
-                    "取消",
-                    ButtonKind::Ghost,
-                    true,
-                )
-                .clicked()
-                {
-                    dismiss = true;
-                }
-                if widgets::button(
-                    ui,
-                    erase,
-                    "journal-clear-confirm",
-                    "清空日记",
-                    ButtonKind::Danger,
-                    true,
-                )
-                .clicked()
-                {
-                    confirm = true;
-                }
-            });
-        if response.should_close() || dismiss {
-            app.pages.journal_confirm_clear = false;
-        }
-        if confirm {
-            match app.runtime.clear_journal() {
-                Ok(snapshot) => {
-                    app.snapshot = snapshot;
-                    app.pages.journal_confirm_clear = false;
-                    app.notice("聆听日记已清空，旁注保留。");
-                }
-                Err(error) => {
-                    app.pages.journal_confirm_clear = false;
-                    app.error(error);
-                }
-            }
-        }
     }
     postcard_modal(app, ctx);
 }
@@ -5749,6 +5506,22 @@ impl MuranApp {
         }
     }
     pub(crate) fn library(&mut self, ui: &mut Ui, rect: Rect) {
+        #[cfg(debug_assertions)]
+        let _page_probe = LibraryPageProbe::start();
+        #[cfg(debug_assertions)]
+        let stage_started = Instant::now();
+        #[cfg(debug_assertions)]
+        macro_rules! library_stage {
+            ($label:expr) => {
+                if std::env::var_os("MURAN_NATIVE_LIBRARY_TRACE").is_some() {
+                    eprintln!(
+                        "[library-stage] {} {:.2}",
+                        $label,
+                        stage_started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            };
+        }
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
         let layout = library_layout(rect);
@@ -5806,6 +5579,8 @@ impl MuranApp {
             }
             return;
         };
+        #[cfg(debug_assertions)]
+        library_stage!("clone");
         let root = library.root.clone();
         let tracks: usize = library.works.iter().map(|w| w.tracks.len()).sum();
         widgets::clipped_text(
@@ -5909,6 +5684,8 @@ impl MuranApp {
             }
             return;
         }
+        #[cfg(debug_assertions)]
+        library_stage!("buttons");
         let selected_id = self
             .pages
             .expanded_work
@@ -5943,6 +5720,8 @@ impl MuranApp {
             theme::COPPER,
         );
         let rail_top = top + 25.0;
+        #[cfg(debug_assertions)]
+        library_stage!("rail-enter");
         let rail_area = Rect::from_min_max(Pos2::new(left, rail_top), rail.max);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -5956,6 +5735,10 @@ impl MuranApp {
                 ui.set_width(rail_w);
                 for work in &library.works {
                     let (row, _) = ui.allocate_exact_size(Vec2::new(rail_w, 86.0), Sense::hover());
+                    if !ui.is_rect_visible(row) {
+                        ui.add_space(8.0);
+                        continue;
+                    }
                     let resp = ui.interact(
                         row,
                         ui.scope_id().with(("library-work", work.id.as_str())),
@@ -5995,7 +5778,7 @@ impl MuranApp {
                     let art = work.selected_art.as_ref().or_else(|| work.artworks.first());
                     if let Some(path) = art {
                         let tex = if ui.is_rect_visible(thumb) {
-                            self.art.thumb(ui.ctx(), path, 160)
+                            self.art.thumb_async(ui.ctx(), path, 160)
                         } else {
                             None
                         };
@@ -6077,9 +5860,13 @@ impl MuranApp {
                     ui.add_space(8.0);
                 }
             });
+        #[cfg(debug_assertions)]
+        library_stage!("rail");
         let Some(work) = library.works.iter().find(|w| w.id == selected_id) else {
             return;
         };
+        #[cfg(debug_assertions)]
+        library_stage!("selected-work");
         widgets::card(
             &painter,
             detail,
@@ -6099,7 +5886,7 @@ impl MuranApp {
         theme::shadow(&painter, cover, 10.0, 24.0, 0.45);
         if let Some(path) = selected_art_path.as_ref() {
             let tex = if ui.is_rect_visible(cover) {
-                self.art.thumb(ui.ctx(), path, 384)
+                self.art.thumb_async(ui.ctx(), path, 384)
             } else {
                 None
             };
@@ -6140,6 +5927,8 @@ impl MuranApp {
             StrokeKind::Inside,
         );
         let info_x = cover.right() + if dense { 16.0 } else { 26.0 };
+        #[cfg(debug_assertions)]
+        library_stage!("cover");
         let info_right = detail.right() - detail_pad;
         let info_w = (info_right - info_x).max(1.0);
         let mut y = detail.top() + detail_pad;
@@ -6204,7 +5993,7 @@ impl MuranApp {
                     Sense::click(),
                 );
                 let tex = if ui.is_rect_visible(r) {
-                    self.art.thumb(ui.ctx(), path, 128)
+                    self.art.thumb_async(ui.ctx(), path, 128)
                 } else {
                     None
                 };
@@ -6298,6 +6087,8 @@ impl MuranApp {
             }
         }
         let divider_y = (cover.bottom() + if dense { 9.0 } else { 11.0 }).max(y + 3.0);
+        #[cfg(debug_assertions)]
+        library_stage!("info-art");
         widgets::divider(
             &painter,
             divider_y,
@@ -6334,6 +6125,10 @@ impl MuranApp {
                             Vec2::new(list_rect.width(), 37.0),
                             Sense::hover(),
                         );
+                        if !ui.is_rect_visible(row) {
+                            ui.add_space(2.0);
+                            continue;
+                        }
                         let resp = ui.interact(
                             row,
                             ui.scope_id().with(("library-track", track.id.as_str())),
@@ -6434,6 +6229,8 @@ impl MuranApp {
                     }
                 });
         }
+        #[cfg(debug_assertions)]
+        library_stage!("details-and-tracks");
         // Destructive controls sit apart from everyday listening and always
         // require a second, explicit confirmation.
         let action_top = detail.bottom() - if dense { 38.0 } else { 42.0 };
@@ -6485,701 +6282,8 @@ impl MuranApp {
         {
             self.pages.delete_candidate = Some(work.id.clone());
         }
-    }
-    pub(crate) fn journal(&mut self, ui: &mut Ui, rect: Rect) {
-        let painter = ui.painter().clone();
-        let notes = self.snapshot.notes.clone();
-        let journal = self.snapshot.journal.clone();
-        let (w, bottom) = (rect.width(), rect.bottom());
-        let left = 48.0;
-        let right = w - 48.0;
-        painter.text(
-            Pos2::new(left, 96.0),
-            Align2::LEFT_TOP,
-            "手账",
-            theme::display(32.0),
-            theme::PAPER,
-        );
-        // Exports are explicit local writes: the native Save dialog chooses
-        // the path, and cancelling never creates a file. Both formats include
-        // all journal days and the notes attached to those days.
-        let export_json =
-            Rect::from_min_size(Pos2::new(right - 100.0, 103.0), Vec2::new(100.0, 31.0));
-        let export_md = Rect::from_min_size(
-            Pos2::new(export_json.left() - 8.0 - 132.0, 103.0),
-            Vec2::new(132.0, 31.0),
-        );
-        for (button, id, label, format, kind) in [
-            (
-                export_md,
-                "journal-export-markdown",
-                "导出 Markdown",
-                crate::exports::ExportFormat::Markdown,
-                "Markdown",
-            ),
-            (
-                export_json,
-                "journal-export-json",
-                "导出 JSON",
-                crate::exports::ExportFormat::Json,
-                "JSON",
-            ),
-        ] {
-            if widgets::button(ui, button, id, label, ButtonKind::Ghost, true).clicked() {
-                match crate::exports::export_journal(&self.snapshot, format) {
-                    Ok(crate::exports::ExportOutcome::Saved(path)) => {
-                        self.notice(format!("{kind} 手账已导出到 {}", path.display()))
-                    }
-                    Ok(crate::exports::ExportOutcome::Cancelled) => self.notice("已取消，未导出。"),
-                    Err(error) => self.error(error),
-                }
-                // The dialog was in front of the window; do not leave an old
-                // hover or pointer state painted after it closes.
-                ui.ctx().request_repaint();
-            }
-        }
-        let gap = 24.0;
-        let left_w = ((right - left - gap) * 0.57).floor();
-        let right_x = left + left_w + gap;
-        let right_w = right - right_x;
-
-        // Compose a new annotation against the current, already-catalogued sound.
-        let compose = Rect::from_min_size(Pos2::new(left, 206.0), Vec2::new(left_w, 180.0));
-        widgets::card(
-            &painter,
-            compose,
-            Color32::from_rgba_unmultiplied(32, 19, 28, 205),
-            14.0,
-        );
-        painter.text(
-            Pos2::new(compose.left() + 17.0, compose.top() + 14.0),
-            Align2::LEFT_TOP,
-            "写旁注",
-            theme::ui(9.0),
-            theme::COPPER,
-        );
-        let now_playing = self
-            .snapshot
-            .playback
-            .work_id
-            .as_ref()
-            .and_then(|id| {
-                self.snapshot
-                    .library
-                    .as_ref()?
-                    .works
-                    .iter()
-                    .find(|w| &w.id == id)
-            })
-            .and_then(|work| {
-                work.tracks
-                    .iter()
-                    .find(|t| Some(&t.id) == self.snapshot.playback.track_id.as_ref())
-                    .map(|t| (library_title(work), t.title.clone()))
-            });
-        let context_line = now_playing
-            .as_ref()
-            .map(|(work, track)| {
-                format!(
-                    "{work}  ·  {track}  ·  {}",
-                    theme::fmt_time(self.snapshot.playback.position_ms)
-                )
-            })
-            .unwrap_or_else(|| "播放作品后，可写旁注。".to_owned());
-        widgets::clipped_text(
-            &painter,
-            Pos2::new(compose.left() + 88.0, compose.top() + 13.0),
-            &context_line,
-            theme::ui(10.5),
-            theme::MUTED,
-            left_w - 104.0,
-        );
-        let draft_rect = Rect::from_min_size(
-            Pos2::new(compose.left() + 16.0, compose.top() + 40.0),
-            Vec2::new(left_w - 32.0, 72.0),
-        );
-        painter.rect_filled(
-            draft_rect,
-            9.0,
-            Color32::from_rgba_unmultiplied(12, 8, 12, 185),
-        );
-        painter.rect_stroke(
-            draft_rect,
-            9.0,
-            Stroke::new(1.0, alpha(theme::PAPER, 0.11)),
-            StrokeKind::Inside,
-        );
-        let draft_resp = ui.put(
-            draft_rect.shrink2(Vec2::new(3.0, 1.0)),
-            egui::TextEdit::multiline(&mut self.pages.note_draft)
-                .hint_text("此刻的声音，让你想到……")
-                .font(theme::ui(13.0))
-                .text_color(theme::PAPER)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(11, 8)))
-                .desired_width(draft_rect.width() - 6.0)
-                .desired_rows(3),
-        );
-        // Ctrl/Cmd+Enter belongs to the focused note field only. egui's
-        // multiline editor does not insert a newline for this modified Enter,
-        // and consume_key keeps it from leaking into any other handler.
-        let submit_shortcut = consume_note_submit_shortcut(ui, &draft_resp);
-        if draft_resp.has_focus() {
-            painter.rect_stroke(
-                draft_rect,
-                9.0,
-                Stroke::new(1.0, alpha(theme::COPPER, 0.68)),
-                StrokeKind::Inside,
-            );
-        }
-        let draft_count = self.pages.note_draft.chars().count();
-        painter.text(
-            Pos2::new(compose.left() + 18.0, compose.bottom() - 21.0),
-            Align2::LEFT_CENTER,
-            format!("{draft_count} / 800"),
-            theme::ui(9.5),
-            if draft_count > 800 {
-                Color32::from_rgb(232, 157, 138)
-            } else {
-                theme::DIM
-            },
-        );
-        let add_btn = Rect::from_min_size(
-            Pos2::new(compose.right() - 184.0, compose.bottom() - 43.0),
-            Vec2::new(166.0, 34.0),
-        );
-        let can_add = note_submit_enabled(&self.pages.note_draft, now_playing.is_some());
-        if widgets::button(
-            ui,
-            add_btn,
-            "note-add",
-            note_submit_label(&self.pages.note_draft),
-            ButtonKind::Primary,
-            can_add,
-        )
-        .clicked()
-            || (submit_shortcut && can_add)
-        {
-            let written_note = !self.pages.note_draft.trim().is_empty();
-            let text = self.pages.note_draft.trim().to_owned();
-            match self.runtime.add_note(&text) {
-                Ok(snapshot) => {
-                    self.snapshot = snapshot;
-                    self.pages.note_draft.clear();
-                    self.notice(note_saved_notice(written_note));
-                }
-                Err(error) => self.error(error),
-            }
-        }
-
-        let notes_head_y = compose.bottom() + 18.0;
-        painter.text(
-            Pos2::new(left + 2.0, notes_head_y),
-            Align2::LEFT_TOP,
-            "旁注",
-            theme::display(21.0),
-            theme::PAPER,
-        );
-        painter.text(
-            Pos2::new(left + left_w - 2.0, notes_head_y + 7.0),
-            Align2::RIGHT_TOP,
-            format!("{} 条", notes.len()),
-            theme::ui(10.0),
-            theme::MUTED,
-        );
-        let notes_area = Rect::from_min_max(
-            Pos2::new(left, notes_head_y + 33.0),
-            Pos2::new(left + left_w, bottom - 22.0),
-        );
-        if notes.is_empty() {
-            widgets::card(
-                &painter,
-                notes_area,
-                Color32::from_rgba_unmultiplied(27, 16, 23, 110),
-                13.0,
-            );
-            widgets::draw_icon(
-                &painter,
-                "note",
-                Pos2::new(notes_area.center().x, notes_area.center().y - 22.0),
-                25.0,
-                alpha(theme::COPPER, 0.66),
-            );
-            painter.text(
-                Pos2::new(notes_area.center().x, notes_area.center().y + 18.0),
-                Align2::CENTER_CENTER,
-                "还没有旁注",
-                theme::ui(12.0),
-                theme::MUTED,
-            );
-        } else {
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(notes_area)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("journal-note-scroll")
-                .auto_shrink([false, false])
-                .show(&mut child, |ui| {
-                    ui.set_width(left_w - 4.0);
-                    for note in &notes {
-                        let card_w = left_w - 4.0;
-                        let art_path = note.artwork.clone().filter(|_| true);
-                        let has_art = art_path.is_some();
-                        let text_off = if has_art { 72.0 } else { 16.0 };
-                        let text_w = (card_w - text_off - 16.0).max(100.0);
-                        let line_galley = if note.line.trim().is_empty() {
-                            None
-                        } else {
-                            Some(painter.layout(
-                                format!("「{}」", note.line.trim()),
-                                theme::display(14.5),
-                                alpha(theme::PAPER, 0.70),
-                                text_w,
-                            ))
-                        };
-                        let note_galley = if note.note.is_empty() {
-                            None
-                        } else {
-                            Some(painter.layout(
-                                note.note.clone(),
-                                theme::display(15.5),
-                                theme::PAPER,
-                                text_w,
-                            ))
-                        };
-                        let line_h = line_galley
-                            .as_ref()
-                            .map(|g| g.size().y + 5.0)
-                            .unwrap_or(0.0);
-                        let content_y = 51.0;
-                        let note_h = note_galley.as_ref().map(|g| g.size().y).unwrap_or(0.0);
-                        let actions_y = content_y + line_h + note_h + 11.0;
-                        let card_h = actions_y + 28.0 + 11.0;
-                        let (card, _) =
-                            ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
-                        painter.rect_filled(
-                            card,
-                            12.0,
-                            Color32::from_rgba_unmultiplied(32, 19, 28, 190),
-                        );
-                        painter.rect_stroke(
-                            card,
-                            12.0,
-                            Stroke::new(1.0, alpha(theme::PAPER, 0.075)),
-                            StrokeKind::Inside,
-                        );
-                        if let Some(path) = art_path.as_ref() {
-                            let tr = Rect::from_min_size(
-                                Pos2::new(card.left() + 13.0, card.top() + 14.0),
-                                Vec2::splat(48.0),
-                            );
-                            let tex = if ui.is_rect_visible(tr) {
-                                self.art.thumb(ui.ctx(), path, 128)
-                            } else {
-                                None
-                            };
-                            if let Some(tex) = tex {
-                                painter.image(
-                                    tex,
-                                    tr,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                painter.rect_filled(tr, 7.0, Color32::from_rgb(53, 35, 43));
-                                widgets::draw_icon(
-                                    &painter,
-                                    "note",
-                                    tr.center(),
-                                    18.0,
-                                    alpha(theme::COPPER, 0.65),
-                                );
-                            }
-                        }
-                        let tx = card.left() + text_off;
-                        painter.text(
-                            Pos2::new(tx, card.top() + 13.0),
-                            Align2::LEFT_TOP,
-                            format!(
-                                "{}   ·   {}",
-                                note.day,
-                                theme::fmt_time(note.position_ms.max(0.0) as u64)
-                            ),
-                            theme::ui(10.0),
-                            theme::COPPER,
-                        );
-                        widgets::clipped_text(
-                            &painter,
-                            Pos2::new(tx, card.top() + 31.0),
-                            &format!(
-                                "{}  ·  {}",
-                                work_title_for_display(&note.work_title),
-                                note.track_title
-                            ),
-                            theme::ui(10.5),
-                            theme::MUTED,
-                            text_w,
-                        );
-                        let mut cy = card.top() + content_y;
-                        if let Some(g) = line_galley {
-                            let h = g.size().y;
-                            painter.galley(Pos2::new(tx, cy), g, alpha(theme::PAPER, 0.70));
-                            cy += h + 5.0;
-                        }
-                        if let Some(g) = note_galley {
-                            painter.galley(Pos2::new(tx, cy), g, theme::PAPER);
-                        }
-                        let ay = card.top() + actions_y;
-                        let delete_r = Rect::from_min_size(
-                            Pos2::new(card.right() - 16.0 - 62.0, ay),
-                            Vec2::new(62.0, 28.0),
-                        );
-                        let edit_r = Rect::from_min_size(
-                            Pos2::new(delete_r.left() - 6.0 - 62.0, ay),
-                            Vec2::new(62.0, 28.0),
-                        );
-                        let postcard_r = Rect::from_min_size(
-                            Pos2::new(edit_r.left() - 6.0 - 84.0, ay),
-                            Vec2::new(84.0, 28.0),
-                        );
-                        let jump_r = Rect::from_min_size(
-                            Pos2::new(postcard_r.left() - 6.0 - 118.0, ay),
-                            Vec2::new(118.0, 28.0),
-                        );
-                        if widgets::button(
-                            ui,
-                            jump_r,
-                            ("note-jump", note.id.as_str()),
-                            "跳到此处",
-                            ButtonKind::Soft,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            match self.runtime.jump_to_note(&note.id) {
-                                Ok(snapshot) => {
-                                    self.snapshot = snapshot;
-                                    self.screen = Screen::Room;
-                                    self.notice("已定位到旁注。");
-                                }
-                                Err(error) => self.error(error),
-                            }
-                        }
-                        if widgets::button(
-                            ui,
-                            edit_r,
-                            ("note-edit", note.id.as_str()),
-                            "编辑",
-                            ButtonKind::Ghost,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.pages.note_editing = Some((note.id.clone(), note.note.clone()));
-                            self.pages.note_modal_error = None;
-                        }
-                        if widgets::button(
-                            ui,
-                            postcard_r,
-                            ("note-postcard", note.id.as_str()),
-                            "明信片",
-                            ButtonKind::Soft,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.pages.postcard = Some(PostcardPreview::open(note, &ctx));
-                        }
-                        if widgets::button(
-                            ui,
-                            delete_r,
-                            ("note-delete", note.id.as_str()),
-                            "删除",
-                            ButtonKind::Danger,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.pages.note_delete = Some(note.id.clone());
-                        }
-                        ui.add_space(9.0);
-                    }
-                });
-        }
-
-        // Listening journal. A day is only ever removed after its own confirmation.
-        painter.text(
-            Pos2::new(right_x + 2.0, notes_head_y),
-            Align2::LEFT_TOP,
-            "聆听日记",
-            theme::display(21.0),
-            theme::PAPER,
-        );
-        painter.text(
-            Pos2::new(right_x + 106.0, notes_head_y + 7.0),
-            Align2::LEFT_TOP,
-            format!("{} 天", journal.len()),
-            theme::ui(10.0),
-            theme::MUTED,
-        );
-        if !journal.is_empty() {
-            let clear_r = Rect::from_min_size(
-                Pos2::new(right - 82.0, notes_head_y + 1.0),
-                Vec2::new(80.0, 28.0),
-            );
-            if widgets::button(
-                ui,
-                clear_r,
-                "journal-clear-open",
-                "清空…",
-                ButtonKind::Ghost,
-                true,
-            )
-            .clicked()
-            {
-                self.pages.journal_confirm_clear = true;
-            }
-        }
-        let diary_area = Rect::from_min_max(
-            Pos2::new(right_x, notes_head_y + 33.0),
-            Pos2::new(right, bottom - 22.0),
-        );
-        if journal.is_empty() {
-            widgets::card(
-                &painter,
-                diary_area,
-                Color32::from_rgba_unmultiplied(27, 16, 23, 110),
-                13.0,
-            );
-            let c = diary_area.center();
-            widgets::draw_icon(
-                &painter,
-                "clock",
-                Pos2::new(c.x, c.y - 20.0),
-                26.0,
-                alpha(theme::COPPER, 0.66),
-            );
-            painter.text(
-                Pos2::new(c.x, c.y + 20.0),
-                Align2::CENTER_CENTER,
-                "播放后会自动记录聆听时长。",
-                theme::ui(12.0),
-                theme::MUTED,
-            );
-        } else {
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(diary_area)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("journal-day-scroll")
-                .auto_shrink([false, false])
-                .show(&mut child, |ui| {
-                    ui.set_width(right_w - 4.0);
-                    for day in &journal {
-                        let card_w = right_w - 4.0;
-                        let total: u64 = day.tracks.iter().map(|t| t.listened_ms).sum();
-                        let day_notes = journal_day_notes(&notes, &day.date);
-                        let note_text_w = (card_w - 15.0 - 52.0 - 15.0).max(80.0);
-                        let base_card_h = 54.0 + day.tracks.len() as f32 * 46.0 + 44.0;
-                        let notes_heading_rel = 55.0 + day.tracks.len() as f32 * 46.0 + 3.0;
-                        let mut note_rows: Vec<(f32, f32)> = Vec::new();
-                        let mut next_note_y = notes_heading_rel + 20.0;
-                        for note in &day_notes {
-                            let height = painter
-                                .layout(
-                                    journal_note_text(note).to_owned(),
-                                    theme::ui(11.5),
-                                    alpha(theme::PAPER, 0.86),
-                                    note_text_w,
-                                )
-                                .size()
-                                .y
-                                .max(14.0);
-                            note_rows.push((next_note_y, height));
-                            next_note_y += height + 5.0;
-                        }
-                        let (card_h, button_y_rel) = if day_notes.is_empty() {
-                            (base_card_h, base_card_h - 36.0)
-                        } else {
-                            let button_y = next_note_y + 8.0;
-                            (button_y + 36.0, button_y)
-                        };
-                        let (card, _) =
-                            ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
-                        painter.rect_filled(
-                            card,
-                            12.0,
-                            Color32::from_rgba_unmultiplied(32, 19, 28, 190),
-                        );
-                        painter.rect_stroke(
-                            card,
-                            12.0,
-                            Stroke::new(1.0, alpha(theme::PAPER, 0.075)),
-                            StrokeKind::Inside,
-                        );
-                        painter.text(
-                            Pos2::new(card.left() + 15.0, card.top() + 14.0),
-                            Align2::LEFT_TOP,
-                            &day.date,
-                            theme::display(20.0),
-                            theme::PAPER,
-                        );
-                        painter.text(
-                            Pos2::new(card.right() - 15.0, card.top() + 22.0),
-                            Align2::RIGHT_TOP,
-                            format!(
-                                "听了 {}  ·  {} 条声音",
-                                theme::fmt_time(total),
-                                day.tracks.len()
-                            ),
-                            theme::ui(10.0),
-                            theme::MUTED,
-                        );
-                        widgets::divider(
-                            &painter,
-                            card.top() + 48.0,
-                            card.left() + 15.0,
-                            card.right() - 15.0,
-                        );
-                        for (i, listened) in day.tracks.iter().enumerate() {
-                            let ty = card.top() + 55.0 + i as f32 * 46.0;
-                            let tr = Rect::from_min_size(
-                                Pos2::new(card.left() + 15.0, ty),
-                                Vec2::splat(35.0),
-                            );
-                            if let Some(path) = listened.artwork.as_ref() {
-                                let tex = if ui.is_rect_visible(tr) {
-                                    self.art.thumb(ui.ctx(), path, 96)
-                                } else {
-                                    None
-                                };
-                                if let Some(tex) = tex {
-                                    painter.image(
-                                        tex,
-                                        tr,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                } else {
-                                    painter.rect_filled(tr, 6.0, Color32::from_rgb(53, 35, 43));
-                                    widgets::draw_icon(
-                                        &painter,
-                                        "note",
-                                        tr.center(),
-                                        15.0,
-                                        alpha(theme::COPPER, 0.65),
-                                    );
-                                }
-                            } else {
-                                painter.rect_filled(tr, 6.0, Color32::from_rgb(53, 35, 43));
-                                widgets::draw_icon(
-                                    &painter,
-                                    "note",
-                                    tr.center(),
-                                    15.0,
-                                    alpha(theme::COPPER, 0.65),
-                                );
-                            }
-                            let tx = tr.right() + 10.0;
-                            widgets::clipped_text(
-                                &painter,
-                                Pos2::new(tx, ty + 3.0),
-                                &listened.track_title,
-                                theme::ui(12.0),
-                                theme::PAPER,
-                                card.right() - tx - 92.0,
-                            );
-                            widgets::clipped_text(
-                                &painter,
-                                Pos2::new(tx, ty + 20.0),
-                                &work_title_for_display(&listened.work_title),
-                                theme::ui(9.5),
-                                theme::MUTED,
-                                card.right() - tx - 92.0,
-                            );
-                            painter.text(
-                                Pos2::new(card.right() - 15.0, ty + 10.0),
-                                Align2::RIGHT_CENTER,
-                                format!("听了 {}", theme::fmt_time(listened.listened_ms)),
-                                theme::ui(10.0),
-                                theme::COPPER,
-                            );
-                            painter.text(
-                                Pos2::new(card.right() - 15.0, ty + 26.0),
-                                Align2::RIGHT_CENTER,
-                                journal_stop_label(listened.position_ms),
-                                theme::ui(9.5),
-                                theme::MUTED,
-                            );
-                        }
-                        if !day_notes.is_empty() {
-                            widgets::divider(
-                                &painter,
-                                card.top() + notes_heading_rel - 8.0,
-                                card.left() + 15.0,
-                                card.right() - 15.0,
-                            );
-                            painter.text(
-                                Pos2::new(card.left() + 15.0, card.top() + notes_heading_rel),
-                                Align2::LEFT_TOP,
-                                "这一天留下的旁注",
-                                theme::ui(9.5),
-                                theme::COPPER,
-                            );
-                            for ((offset, _), note) in note_rows.iter().zip(&day_notes) {
-                                let row_y = card.top() + offset;
-                                painter.text(
-                                    Pos2::new(card.left() + 15.0, row_y + 1.0),
-                                    Align2::LEFT_TOP,
-                                    theme::fmt_time(note.position_ms.max(0.0) as u64),
-                                    theme::ui(9.5),
-                                    theme::COPPER,
-                                );
-                                let galley = painter.layout(
-                                    journal_note_text(note).to_owned(),
-                                    theme::ui(11.5),
-                                    alpha(theme::PAPER, 0.86),
-                                    note_text_w,
-                                );
-                                painter.galley(
-                                    Pos2::new(card.left() + 15.0 + 52.0, row_y),
-                                    galley,
-                                    alpha(theme::PAPER, 0.86),
-                                );
-                            }
-                        }
-                        let button_y = card.top() + button_y_rel;
-                        painter.text(
-                            Pos2::new(card.left() + 15.0, button_y + 14.0),
-                            Align2::LEFT_CENTER,
-                            "只删日记，不动声音",
-                            theme::ui(9.5),
-                            theme::DIM,
-                        );
-                        let del = Rect::from_min_size(
-                            Pos2::new(card.right() - 15.0 - 122.0, button_y),
-                            Vec2::new(122.0, 28.0),
-                        );
-                        if widgets::button(
-                            ui,
-                            del,
-                            ("journal-day-delete", day.date.as_str()),
-                            "删去这一天…",
-                            ButtonKind::Ghost,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.pages.journal_confirm_day = Some(day.date.clone());
-                        }
-                        ui.add_space(10.0);
-                    }
-                });
-        }
+        #[cfg(debug_assertions)]
+        library_stage!("end");
     }
     pub(crate) fn preferences(&mut self, ui: &mut Ui, rect: Rect) {
         let outer = ui.painter().clone();
@@ -7373,14 +6477,14 @@ impl MuranApp {
                 p.text(
                     Pos2::new(x + 18.0, relief_y + 14.0),
                     Align2::LEFT_TOP,
-                    "封面浮雕",
+                    "引力透镜 · 画片光场",
                     theme::display(22.0),
                     theme::PAPER,
                 );
                 p.text(
                     Pos2::new(x + 18.0, relief_y + 46.0),
                     Align2::LEFT_TOP,
-                    "为封套增加浮雕层次。",
+                    "指针附近会弯折画片、浮起暖光，移动鼠标即可看到。",
                     theme::ui(11.5),
                     theme::MUTED,
                 );
@@ -7709,7 +6813,7 @@ impl MuranApp {
                     theme::PAPER,
                 );
                 let lines = [
-                    ("本机", "馆藏、设置与手账只存本机。"),
+                    ("本机", "馆藏与设置只存本机。"),
                     ("本地", "音乐从本地文件夹直接播放。"),
                     ("来源", "开放古典保留来源、授权与署名信息。"),
                 ];
