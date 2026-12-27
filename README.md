@@ -6,7 +6,7 @@
 
 这是一个只为「好好听一首」而存在的 Windows 聆听室。把一部作品请进来，插画铺开，字幕落座，声音在只属于你的房间里响起。没有信息流，没有红点，没有“猜你喜欢”。只有你、画，和这一首。
 
-**[下载 Windows x64 正式版 1.21.5](https://github.com/Ck-epsilon/muran/releases/latest)**
+**[下载 Windows x64 正式版 1.21.6](https://github.com/Ck-epsilon/muran/releases/latest)**
 
 ## 这间房，为好音乐准备了什么
 
@@ -28,7 +28,7 @@
 2. 双击安装。它按当前 Windows 用户安装，不需要管理员权限。
 3. 从开始菜单打开 **幕间**，挑一首，关掉别的窗口。
 
-当前版本 **1.21.5**。源码在 [native/](native/)，使用与迁移说明见 [docs/使用与迁移.md](docs/使用与迁移.md)，发布记录见 [RELEASE.md](RELEASE.md)。
+当前版本 **1.21.6**。源码在 [native/](native/)，使用与迁移说明见 [docs/使用与迁移.md](docs/使用与迁移.md)，发布记录见 [RELEASE.md](RELEASE.md)。
 
 ## 许可
 
