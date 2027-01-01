@@ -1997,7 +1997,7 @@ pub fn inbox_roundtrip(directory: &Path) -> i32 {
         })
         .collect();
     let all_files = !file_checks.is_empty() && file_checks.iter().all(|check| check.1);
-    add(&mut evidence, &mut failures, "all six audio files and two sleeves exist at full validated lengths", done && all_files && target.is_dir() && !staging.exists() && directory_bytes(&target) == plan.total_bytes + 29, format!("filesChecked={} mismatches={:?} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 stagingExists={} targetExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), plan.total_bytes, staging.exists(), target.exists()));
+    add(&mut evidence, &mut failures, "all six audio files and two sleeves exist at full validated lengths", done && all_files && target.is_dir() && !staging.exists() && directory_bytes(&target) == plan.total_bytes + 29 + crate::library::title_metadata_bytes(&plan.title), format!("filesChecked={} mismatches={:?} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 titleMetadataBytes={} stagingExists={} targetExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), plan.total_bytes, crate::library::title_metadata_bytes(&plan.title), staging.exists(), target.exists()));
     let after = rt.snapshot();
     let found = after
         .library
@@ -2009,11 +2009,15 @@ pub fn inbox_roundtrip(directory: &Path) -> i32 {
                 .find(|work| Path::new(&work.directory) == target.as_path())
         })
         .cloned();
+    let expected_title = crate::library::clean_work_title(&plan.title);
     add(
         &mut evidence,
         &mut failures,
         "completion automatically rescans the real library and exposes the received work",
-        done && found.is_some() && rt.snapshot().playback.error.is_none(),
+        done && found
+            .as_ref()
+            .is_some_and(|work| expected_title.is_empty() || work.title == expected_title)
+            && rt.snapshot().playback.error.is_none(),
         format!(
             "works={} found={:?} playbackError={:?}",
             after
@@ -2074,21 +2078,24 @@ pub fn inbox_roundtrip(directory: &Path) -> i32 {
         .library
         .as_ref()
         .map(|library| {
-            library
-                .works
-                .iter()
-                .any(|work| Path::new(&work.directory) == target.as_path())
+            library.works.iter().any(|work| {
+                Path::new(&work.directory) == target.as_path()
+                    && (expected_title.is_empty() || work.title == expected_title)
+            })
         })
         .unwrap_or(false);
     add(
         &mut evidence,
         &mut failures,
         "the received work and all its files remain after runtime reload",
-        persisted && directory_bytes(&target) == plan.total_bytes + 29,
+        persisted
+            && directory_bytes(&target)
+                == plan.total_bytes + 29 + crate::library::title_metadata_bytes(&plan.title),
         format!(
-            "persisted={persisted} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29",
+            "persisted={persisted} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 titleMetadataBytes={}",
             directory_bytes(&target),
-            plan.total_bytes
+            plan.total_bytes,
+            crate::library::title_metadata_bytes(&plan.title)
         ),
     );
     if after_reload.playback.playing {
@@ -2345,7 +2352,7 @@ pub fn inbox_continue(directory: &Path) -> i32 {
         .collect();
     let all_files = !file_checks.is_empty() && file_checks.iter().all(|check| check.1);
     let staging = root.join(crate::download::INCOMING_DIR).join(&task.id);
-    add(&mut evidence, &mut failures, "all six audio files and two sleeves exist at full validated lengths", done && all_files && target.is_dir() && !staging.exists() && directory_bytes(&target) == plan.total_bytes + 29, format!("filesChecked={} mismatches={:?} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 stagingExists={} targetExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), plan.total_bytes, staging.exists(), target.exists()));
+    add(&mut evidence, &mut failures, "all six audio files and two sleeves exist at full validated lengths", done && all_files && target.is_dir() && !staging.exists() && directory_bytes(&target) == plan.total_bytes + 29 + crate::library::title_metadata_bytes(&plan.title), format!("filesChecked={} mismatches={:?} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 titleMetadataBytes={} stagingExists={} targetExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), plan.total_bytes, crate::library::title_metadata_bytes(&plan.title), staging.exists(), target.exists()));
     let after = rt.snapshot();
     let found = after
         .library
@@ -2357,11 +2364,15 @@ pub fn inbox_continue(directory: &Path) -> i32 {
                 .find(|work| Path::new(&work.directory) == target.as_path())
         })
         .cloned();
+    let expected_title = crate::library::clean_work_title(&plan.title);
     add(
         &mut evidence,
         &mut failures,
         "completion automatically rescans the real library and exposes the received work",
-        done && found.is_some() && after.playback.error.is_none(),
+        done && found
+            .as_ref()
+            .is_some_and(|work| expected_title.is_empty() || work.title == expected_title)
+            && after.playback.error.is_none(),
         format!(
             "works={} found={:?} playbackError={:?}",
             after
@@ -2433,21 +2444,24 @@ pub fn inbox_continue(directory: &Path) -> i32 {
         .library
         .as_ref()
         .map(|library| {
-            library
-                .works
-                .iter()
-                .any(|work| Path::new(&work.directory) == target.as_path())
+            library.works.iter().any(|work| {
+                Path::new(&work.directory) == target.as_path()
+                    && (expected_title.is_empty() || work.title == expected_title)
+            })
         })
         .unwrap_or(false);
     add(
         &mut evidence,
         &mut failures,
         "the received work and all its files remain after runtime reload",
-        persisted && directory_bytes(&target) == plan.total_bytes + 29,
+        persisted
+            && directory_bytes(&target)
+                == plan.total_bytes + 29 + crate::library::title_metadata_bytes(&plan.title),
         format!(
-            "persisted={persisted} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29",
+            "persisted={persisted} bytesOnDisk={} expectedPayload={} layoutMarkerBytes=29 titleMetadataBytes={}",
             directory_bytes(&target),
-            plan.total_bytes
+            plan.total_bytes,
+            crate::library::title_metadata_bytes(&plan.title)
         ),
     );
     if after_reload.playback.playing {
@@ -2515,6 +2529,12 @@ pub fn inbox_final_verify(directory: &Path) -> i32 {
         .pointer("/plan/totalBytes")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
+    let expected_title = inspection
+        .pointer("/plan/title")
+        .and_then(|value| value.as_str())
+        .map(crate::library::clean_work_title)
+        .unwrap_or_default();
+    let expected_title_bytes = crate::library::title_metadata_bytes(&expected_title);
     let before = rt.snapshot();
     let root = PathBuf::from(before.root.clone().unwrap_or_default());
     let target = root.join("RJ01717220");
@@ -2531,7 +2551,7 @@ pub fn inbox_final_verify(directory: &Path) -> i32 {
                 .find(|work| Path::new(&work.directory) == target.as_path())
         })
         .cloned();
-    add(&mut evidence, &mut failures, "a brand-new process discovers the completed real work in the isolate library", expected.len() == 8 && expected_total == 171_797_407 && expected_total_from_catalog == expected_total && before.library.as_ref().is_some_and(|library| library.works.len() == 1) && found.as_ref().is_some_and(|work| work.tracks.len() == 6 && Path::new(&work.directory) == target) && before.playback.error.is_none(), format!("works={} foundTracks={:?} rootTitleIsLibraryName={} expectedFiles={} expectedPayload={expected_total}", before.library.as_ref().map(|library| library.works.len()).unwrap_or(0), found.as_ref().map(|work| work.tracks.len()), found.as_ref().is_some_and(|work| work.title == "root"), expected.len()));
+    add(&mut evidence, &mut failures, "a brand-new process discovers the completed real work in the isolate library", expected.len() == 8 && expected_total == 171_797_407 && expected_total_from_catalog == expected_total && before.library.as_ref().is_some_and(|library| library.works.len() == 1) && found.as_ref().is_some_and(|work| work.tracks.len() == 6 && Path::new(&work.directory) == target && work.title == expected_title) && before.playback.error.is_none(), format!("works={} foundTracks={:?} foundTitle={:?} expectedTitle={:?} expectedFiles={} expectedPayload={expected_total}", before.library.as_ref().map(|library| library.works.len()).unwrap_or(0), found.as_ref().map(|work| work.tracks.len()), found.as_ref().map(|work| work.title.as_str()), expected_title, expected.len()));
     let resolved_from_folder = before
         .library
         .as_ref()
@@ -2549,7 +2569,7 @@ pub fn inbox_final_verify(directory: &Path) -> i32 {
         .collect();
     let marker = std::fs::read(target.join(".illustration-player-layout")).ok();
     let marker_ok = marker.as_deref() == Some(b"illustration-player-layout=1\n");
-    add(&mut evidence, &mut failures, "all eight files match the real catalog sizes and the hidden layout marker is intact", !file_checks.is_empty() && file_checks.iter().all(|check| check.1) && marker_ok && directory_bytes(&target) == expected_total + 29 && !staging.exists(), format!("filesChecked={} mismatches={:?} payloadAndMarkerBytes={} expectedPayload={} markerBytes={:?} stagingExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), expected_total, marker.as_ref().map(|bytes| bytes.len()), staging.exists()));
+    add(&mut evidence, &mut failures, "all eight files match the real catalog sizes, the hidden layout marker is intact, and the work title is stored", !file_checks.is_empty() && file_checks.iter().all(|check| check.1) && marker_ok && crate::library::stored_work_title(&target).as_deref() == Some(expected_title.as_str()) && directory_bytes(&target) == expected_total + 29 + expected_title_bytes && !staging.exists(), format!("filesChecked={} mismatches={:?} payloadMarkerAndTitleBytes={} expectedPayload={} markerBytes={:?} titleMetadataBytes={expected_title_bytes} stagingExists={}", file_checks.len(), file_checks.iter().filter(|check| !check.1).collect::<Vec<_>>(), directory_bytes(&target), expected_total, marker.as_ref().map(|bytes| bytes.len()), staging.exists()));
     if let Some(work) = &found {
         let selected = rt.select_work(&work.id);
         if selected.is_ok() && !rt.snapshot().playback.playing {
@@ -2604,21 +2624,22 @@ pub fn inbox_final_verify(directory: &Path) -> i32 {
     let reloaded = Runtime::new(Some(directory.to_path_buf()));
     let after_reload = reloaded.snapshot();
     let persisted = after_reload.library.as_ref().is_some_and(|library| {
-        library
-            .works
-            .iter()
-            .any(|work| Path::new(&work.directory) == target && work.tracks.len() == 6)
+        library.works.iter().any(|work| {
+            Path::new(&work.directory) == target
+                && work.tracks.len() == 6
+                && work.title == expected_title
+        })
     });
     add(
         &mut evidence,
         &mut failures,
         "shutdown and a second new process preserve the work, its eight files and marker",
         persisted
-            && directory_bytes(&target) == expected_total + 29
+            && directory_bytes(&target) == expected_total + 29 + expected_title_bytes
             && file_checks.iter().all(|check| check.1)
             && !staging.exists(),
         format!(
-            "persisted={persisted} payloadAndMarkerBytes={} expectedPayload={} expectedMarker=29",
+            "persisted={persisted} payloadMarkerAndTitleBytes={} expectedPayload={} expectedMarker=29 titleMetadataBytes={expected_title_bytes}",
             directory_bytes(&target),
             expected_total
         ),
@@ -2738,6 +2759,7 @@ pub fn inbox_probe(directory: &Path) -> i32 {
         "planPassed": plan_ok,
         "inspection": inspected.as_ref().ok(),
         "plan": planned.as_ref().and_then(|result| result.as_ref().ok()).map(|plan| serde_json::json!({
+            "title": plan.title,
             "folderName": plan.folder_name, "optionLabel": plan.option_label,
             "fileCount": plan.files.len(), "audioFileCount": plan.audio_file_count,
             "totalBytes": plan.total_bytes, "layoutVersion": plan.layout_version,

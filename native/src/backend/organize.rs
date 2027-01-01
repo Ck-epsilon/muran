@@ -93,6 +93,7 @@ pub(crate) fn organize_received_work(
     ready: &Path,
     files: &[TransferFilePlan],
     layout_version: u32,
+    title: &str,
     interrupted: impl Fn() -> bool,
 ) -> Result<(), String> {
     if files.is_empty() {
@@ -162,6 +163,11 @@ pub(crate) fn organize_received_work(
     if interrupted() {
         return Err("paused".into());
     }
+    // The published folder keeps its stable RJ name. The human title travels
+    // with the work in an app-owned file so the library can show it after the
+    // inbox card is gone. This must happen before the layout marker (the
+    // commit point) and before the loose layout returns.
+    crate::library::write_work_title(ready, title)?;
     if layout_version == 3 {
         // Deliberately no marker: this is an ordinary loose-file work folder,
         // not one of the role-organized layouts. The worker publishes `ready`
@@ -238,7 +244,7 @@ mod tests {
         let ready = scratch.0.join("ready");
         fs::create_dir_all(&ready).unwrap();
         fs::write(ready.join("old-incomplete"), b"stale").unwrap();
-        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, "雾中来信", || false).unwrap();
         assert_eq!(
             fs::read(ready.join("音频/01_原音/序.wav")).unwrap(),
             b"first"
@@ -251,10 +257,14 @@ mod tests {
         assert_eq!(fs::read(raw.join("01_原音/序.wav")).unwrap(), b"first");
         assert!(!ready.join("old-incomplete").exists());
         assert!(!ready.join("work").exists());
+        assert_eq!(
+            crate::library::stored_work_title(&ready).as_deref(),
+            Some("雾中来信")
+        );
 
         // A second call is a rebuild from raw, never a link into itself or a
         // duplicate tree. This is the retry path after a failed promotion.
-        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, "雾中来信", || false).unwrap();
         assert_eq!(
             fs::read(ready.join("音频/01_原音/序.wav")).unwrap(),
             b"first"
@@ -285,20 +295,26 @@ mod tests {
                 size: bytes.len() as u64,
             })
             .collect();
-        organize_received_work(&raw, &ready, &plan, 2, || false).unwrap();
+        organize_received_work(&raw, &ready, &plan, 2, "完整角色", || false).unwrap();
         for (relative, bytes) in &files {
             assert_eq!(fs::read(ready.join(relative)).unwrap(), *bytes);
             assert_eq!(fs::read(raw.join(relative)).unwrap(), *bytes);
         }
         assert!(!ready.join("音频/音频").exists());
         assert_eq!(fs::read(ready.join(LAYOUT_MARKER)).unwrap(), LAYOUT_VERSION);
+        assert_eq!(
+            crate::library::stored_work_title(&ready).as_deref(),
+            Some("完整角色")
+        );
         fs::remove_dir_all(&ready).unwrap();
         let wrong_role = vec![TransferFilePlan {
             relative_path: "其他/序.wav".into(),
             url: "https://example.invalid/unused".into(),
             size: 5,
         }];
-        assert!(organize_received_work(&raw, &ready, &wrong_role, 2, || false).is_err());
+        assert!(
+            organize_received_work(&raw, &ready, &wrong_role, 2, "完整角色", || false).is_err()
+        );
         assert!(!ready.join(LAYOUT_MARKER).exists());
     }
 
@@ -309,13 +325,13 @@ mod tests {
         let ready = scratch.0.join("ready");
         fs::create_dir_all(&ready).unwrap();
         let calls = Cell::new(0);
-        let result = organize_received_work(&raw, &ready, &files(), 0, || {
+        let result = organize_received_work(&raw, &ready, &files(), 0, "中断重试", || {
             calls.set(calls.get() + 1);
             calls.get() > 2
         });
         assert_eq!(result.unwrap_err(), "paused");
         assert!(!ready.join(LAYOUT_MARKER).exists());
-        organize_received_work(&raw, &ready, &files(), 0, || false).unwrap();
+        organize_received_work(&raw, &ready, &files(), 0, "中断重试", || false).unwrap();
         assert_eq!(fs::read(ready.join("音频/附/二.wav")).unwrap(), b"two");
     }
 
@@ -344,21 +360,25 @@ mod tests {
                 size: bytes.len() as u64,
             })
             .collect();
-        organize_received_work(&raw, &ready, &plan, 3, || false).unwrap();
+        organize_received_work(&raw, &ready, &plan, 3, "平铺作品", || false).unwrap();
         for (name, bytes) in &files {
             assert_eq!(fs::read(ready.join(name)).unwrap(), *bytes);
         }
         assert!(!ready.join(LAYOUT_MARKER).exists());
         assert!(!ready.join("stale.mp3").exists());
         assert!(!ready.join(AUDIO_DIRECTORY).exists());
+        assert_eq!(
+            crate::library::stored_work_title(&ready).as_deref(),
+            Some("平铺作品")
+        );
         // A retry rebuilds from the raw downloads in the same flat shape.
-        organize_received_work(&raw, &ready, &plan, 3, || false).unwrap();
+        organize_received_work(&raw, &ready, &plan, 3, "平铺作品", || false).unwrap();
         assert_eq!(fs::read(ready.join("First take.mp3")).unwrap(), b"audio");
         assert!(!ready.join(LAYOUT_MARKER).exists());
         let mut nested = plan.clone();
         nested[0].relative_path = "sub/First take.mp3".into();
         fs::remove_dir_all(&ready).unwrap();
-        assert!(organize_received_work(&raw, &ready, &nested, 3, || false).is_err());
+        assert!(organize_received_work(&raw, &ready, &nested, 3, "平铺作品", || false).is_err());
         assert!(!ready.join("sub/First take.mp3").exists());
         assert!(!ready.join(LAYOUT_MARKER).exists());
     }
@@ -371,11 +391,11 @@ mod tests {
         fs::create_dir_all(&ready).unwrap();
         let mut wrong = files();
         wrong[1].relative_path = "../outside.wav".into();
-        assert!(organize_received_work(&raw, &ready, &wrong, 0, || false).is_err());
+        assert!(organize_received_work(&raw, &ready, &wrong, 0, "无效输入", || false).is_err());
         assert!(!ready.join(LAYOUT_MARKER).exists());
         let mut missing = files();
         missing[1].size = 8;
-        assert!(organize_received_work(&raw, &ready, &missing, 0, || false).is_err());
+        assert!(organize_received_work(&raw, &ready, &missing, 0, "无效输入", || false).is_err());
         assert!(!ready.join(LAYOUT_MARKER).exists());
     }
 }

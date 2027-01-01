@@ -335,11 +335,53 @@ pub fn take_commands(input: &mut InputState, mode: InputMode) -> Vec<UiCommand> 
     commands
 }
 
-/// A focused text field, slider or other egui widget owns the keyboard. The
-/// legacy listening handler let sliders keep their arrows; the native gate is
-/// intentionally the same for every focusable widget.
+/// A focused text field owns every listening key so typing never triggers a
+/// shortcut. Ordinary focused controls (buttons, sliders) keep their arrows
+/// and Enter, but Space still toggles playback: the listening-room help says
+/// so, and losing the only play/pause key while a button happens to keep
+/// focus is a worse surprise. `global_keys` reserves Space for playback before
+/// the page builds its widgets, so the focused control never sees the key.
 pub fn key_input_available(ctx: &Context, modal_open: bool) -> bool {
     !modal_open && !ctx.egui_wants_keyboard_input()
+}
+
+/// True when a non-text egui control (an ordinary button, slider, ...) holds
+/// keyboard focus. Text fields are excluded: they own Space for typing.
+pub fn control_has_focus(ctx: &Context) -> bool {
+    ctx.egui_wants_keyboard_input() && !ctx.text_edit_focused()
+}
+
+/// Reserve one pressed Space for play/pause while a non-text control holds
+/// focus. The event is removed before any widget is built this frame, so egui
+/// cannot also synthesize a click on the focused button. Returns true when a
+/// listening Space chord was found and consumed. Other keys stay untouched for
+/// the focused widget (Enter still activates it).
+pub fn take_space_play(input: &mut InputState) -> bool {
+    let mut found = false;
+    input.events.retain(|event| {
+        let Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        let Some(chord) = chord_from_event(*key, *physical_key, *modifiers) else {
+            return true;
+        };
+        if chord.key == Key::Space
+            && route(InputMode::Listening, chord) == Some(UiCommand::Shortcut(Shortcut::TogglePlay))
+        {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    found
 }
 
 /// Same inclusive `[0, duration - 60]` clamp as the earlier handler.
@@ -1012,6 +1054,81 @@ mod tests {
         assert!(!ctx.egui_wants_keyboard_input());
         assert!(key_input_available(&ctx, false));
         assert!(!key_input_available(&ctx, true), "a modal still wins");
+    }
+
+    #[test]
+    fn focused_control_space_is_reserved_for_playback_before_the_widget_is_built() {
+        use eframe::egui::{Id, Pos2, RawInput, Rect, Sense, Vec2};
+        let ctx = Context::default();
+        let input = |events: Vec<Event>| {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)));
+            input.events = events;
+            input
+        };
+        let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(120.0, 32.0));
+        let mut id: Option<Id> = None;
+        let first = ctx.run_ui(input(Vec::new()), |ui| {
+            let button = ui.make_persistent_id("focused-button");
+            id = Some(button);
+            let _ = ui.interact(rect, button, Sense::click());
+        });
+        first.drop_without_applying_deltas();
+        let id = id.expect("the button id is stable");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(control_has_focus(&ctx));
+        assert!(
+            !key_input_available(&ctx, false),
+            "ordinary shortcuts stay off while a control holds focus"
+        );
+
+        let mut reserved = false;
+        let mut clicked = false;
+        let mut left = Vec::new();
+        let second = ctx.run_ui(
+            input(vec![
+                key_event(Key::Space, Modifiers::NONE),
+                key_event(Key::M, Modifiers::NONE),
+            ]),
+            |ui| {
+                // Claim before creating the widget, exactly like MuranApp::ui.
+                reserved = control_has_focus(ui.ctx())
+                    && ui.ctx().input_mut(|state| take_space_play(state));
+                let response = ui.interact(rect, id, Sense::click());
+                clicked = response.clicked();
+                left = ui.ctx().input(|state| state.events.clone());
+                assert!(ui.ctx().memory(|memory| memory.has_focus(id)));
+            },
+        );
+        second.drop_without_applying_deltas();
+        assert!(
+            reserved,
+            "Space on a focused button is reserved for play/pause"
+        );
+        assert!(
+            !clicked,
+            "the reserved Space must not also click the focused button"
+        );
+        assert_eq!(left.len(), 1, "only the unrelated M event remains");
+        assert!(matches!(&left[0], Event::Key { key: Key::M, .. }));
+
+        // Text fields still own Space: the app's gate refuses to reserve it,
+        // so typing a space into a search box stays typing.
+        let mut text = "草稿".to_owned();
+        let mut text_id = None;
+        let third = ctx.run_ui(input(Vec::new()), |ui| {
+            let response = ui.text_edit_singleline(&mut text);
+            text_id = Some(response.id);
+        });
+        third.drop_without_applying_deltas();
+        let text_id = text_id.expect("the text field has a stable id");
+        ctx.memory_mut(|memory| memory.request_focus(text_id));
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(
+            !control_has_focus(&ctx),
+            "a text field owns Space for typing"
+        );
     }
 
     #[test]

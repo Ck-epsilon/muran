@@ -900,6 +900,117 @@ fn paint_controls(
     }
 }
 
+const SILL_CAPTION_GAP: f32 = 1.0;
+const SILL_CAPTION_MAX_PARAGRAPHS: usize = 6;
+const SILL_CAPTION_MAX_ROWS: usize = 4;
+const SILL_CAPTION_MARKER: &str = "… 字幕未完";
+
+#[allow(clippy::too_many_arguments)]
+fn layout_sill_caption_line(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+    no_caption: bool,
+) -> Arc<egui::Galley> {
+    let mut format = TextFormat::simple(font.clone(), color);
+    format.line_height = Some(size * 1.38);
+    format.extra_letter_spacing = if no_caption { 1.5 } else { 0.7 };
+    let mut job = LayoutJob::simple(text.to_owned(), font.clone(), color, max_width);
+    job.sections[0].format = format;
+    job.wrap.max_rows = max_rows;
+    job.wrap.break_anywhere = true;
+    job.halign = Align::Center;
+    painter.layout_job(job)
+}
+
+/// Fit the sill's caption into the space between the top chrome and the
+/// progress track. The old version trimmed whole paragraphs from the *head*
+/// and clipped a long single paragraph from the top without saying anything,
+/// so a listener lost the beginning of the sentence. This keeps the opening
+/// paragraphs/rows and appends an explicit omission marker.
+#[allow(clippy::too_many_arguments)]
+fn fitted_sill_caption_galleys(
+    painter: &egui::Painter,
+    lines: &[String],
+    font: &FontId,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+    max_height: f32,
+    no_caption: bool,
+) -> Vec<Arc<egui::Galley>> {
+    if lines.is_empty() || max_height <= 0.0 {
+        return Vec::new();
+    }
+    let line_height = size * 1.38;
+    let layout = |text: &str, rows: usize| {
+        layout_sill_caption_line(
+            painter, text, font, size, color, max_width, rows, no_caption,
+        )
+    };
+    let height_of = |galleys: &[Arc<egui::Galley>]| -> f32 {
+        galleys.iter().map(|galley| galley.size().y).sum::<f32>()
+            + SILL_CAPTION_GAP * galleys.len().saturating_sub(1) as f32
+    };
+    let shown: Vec<&String> = lines.iter().take(SILL_CAPTION_MAX_PARAGRAPHS).collect();
+    let full: Vec<Arc<egui::Galley>> = shown
+        .iter()
+        .map(|line| layout(line, SILL_CAPTION_MAX_ROWS))
+        .collect();
+    let all_visible = lines.len() <= SILL_CAPTION_MAX_PARAGRAPHS
+        && height_of(&full) <= max_height
+        && full.iter().all(|galley| !galley.elided);
+    if all_visible {
+        return full;
+    }
+
+    let marker = layout(SILL_CAPTION_MARKER, 1);
+    // Reserve the gap and the marker's height. Any paragraph that has to be
+    // cut short ends the list; the marker below it says the caption goes on.
+    let budget = (max_height - SILL_CAPTION_GAP - marker.size().y).max(0.0);
+    let mut galleys: Vec<Arc<egui::Galley>> = Vec::new();
+    let mut used = 0.0_f32;
+    for line in &shown {
+        let gap = if galleys.is_empty() {
+            0.0
+        } else {
+            SILL_CAPTION_GAP
+        };
+        let remaining = budget - used - gap;
+        if remaining < line_height {
+            break;
+        }
+        let rows = ((remaining / line_height).floor() as usize).clamp(1, SILL_CAPTION_MAX_ROWS);
+        let galley = layout(line, rows);
+        used += gap + galley.size().y;
+        let elided = galley.elided;
+        galleys.push(galley);
+        if elided {
+            break;
+        }
+    }
+    // Guarantee the omission marker is visible: drop trailing kept
+    // paragraphs if the measured heights left no room for it.
+    while !galleys.is_empty() && used + SILL_CAPTION_GAP + marker.size().y > max_height + 0.01 {
+        let gap = if galleys.len() > 1 {
+            SILL_CAPTION_GAP
+        } else {
+            0.0
+        };
+        if let Some(removed) = galleys.pop() {
+            used -= gap + removed.size().y;
+        }
+    }
+    if used + SILL_CAPTION_GAP + marker.size().y <= max_height + 0.01 || galleys.is_empty() {
+        galleys.push(marker);
+    }
+    galleys
+}
+
 fn paint_caption(painter: &egui::Painter, screen: Rect, visual: Rect, playback: &PlaybackView) {
     let (lines, no_caption) = if let Some(error) = &playback.error {
         let _ = error;
@@ -921,29 +1032,14 @@ fn paint_caption(painter: &egui::Painter, screen: Rect, visual: Rect, playback: 
     } else {
         Color32::from_rgb(255, 244, 229)
     };
-    let mut galleys = Vec::new();
-    let mut total = 0.0;
-    for line in lines.iter().take(6) {
-        let mut format = TextFormat::simple(font.clone(), color);
-        format.line_height = Some(size * 1.38);
-        format.extra_letter_spacing = if no_caption { 1.5 } else { 0.7 };
-        let mut job = LayoutJob::simple(line.clone(), font.clone(), color, max_width);
-        job.sections[0].format = format;
-        job.wrap.max_rows = 4;
-        job.wrap.break_anywhere = true;
-        job.halign = Align::Center;
-        let galley = painter.layout_job(job);
-        total += galley.size().y;
-        galleys.push(galley);
-    }
-    let max_height = (visual.height() - 42.0).max(0.0);
-    while total > max_height && galleys.len() > 1 {
-        total -= galleys.remove(0).size().y;
-    }
-    total += galleys.len().saturating_sub(1) as f32;
+    let max_height = (visual.height() - 61.0).max(0.0);
+    let galleys = fitted_sill_caption_galleys(
+        painter, &lines, &font, size, color, max_width, max_height, no_caption,
+    );
+    let total = galleys.iter().map(|galley| galley.size().y).sum::<f32>()
+        + SILL_CAPTION_GAP * galleys.len().saturating_sub(1) as f32;
+    // Keep the block between the brand/top chrome and the progress track.
     let mut top = visual.bottom() - 19.0 - total;
-    // A single very long paragraph is clipped from its top instead of
-    // covering the brand and the progress track.
     top = top.max(visual.top() + 42.0);
     for galley in galleys {
         let height = galley.size().y;
@@ -955,7 +1051,7 @@ fn paint_caption(painter: &egui::Painter, screen: Rect, visual: Rect, playback: 
             Color32::from_rgba_unmultiplied(0, 0, 0, 170),
         );
         painter.galley(Pos2::new(screen.center().x, top), galley, color);
-        top += height + 1.0;
+        top += height + SILL_CAPTION_GAP;
     }
 }
 
@@ -1648,5 +1744,117 @@ mod tests {
                 SetThreadDpiAwarenessContext(previous_awareness);
             }
         }
+    }
+
+    fn sill_caption(lines: &[String], no_caption: bool) -> (Vec<Arc<egui::Galley>>, f32, f32) {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, HEIGHT)));
+        let mut result = None;
+        let output = ctx.run_ui(input, |ui| {
+            let visual = ui.max_rect();
+            let size = if no_caption { 15.0 } else { 20.0 };
+            let max_height = (visual.height() - 61.0).max(0.0);
+            let galleys = fitted_sill_caption_galleys(
+                ui.painter(),
+                lines,
+                &theme::ui(size),
+                size,
+                Color32::from_rgb(255, 244, 229),
+                visual.width() - 38.0,
+                max_height,
+                no_caption,
+            );
+            let total = galleys.iter().map(|galley| galley.size().y).sum::<f32>()
+                + SILL_CAPTION_GAP * galleys.len().saturating_sub(1) as f32;
+            result = Some((galleys, total, max_height));
+        });
+        output.drop_without_applying_deltas();
+        result.expect("one test frame")
+    }
+
+    #[test]
+    fn a_long_single_sill_paragraph_keeps_its_beginning_and_the_omission_marker() {
+        let long = format!("开头：{}", "这段字幕很长，需要折成好几行。".repeat(20));
+        let lines = vec![long.clone()];
+        let (galleys, total, max_height) = sill_caption(&lines, false);
+        assert_eq!(galleys.len(), 2, "one partial paragraph plus the marker");
+        assert_eq!(galleys[0].text(), long, "the beginning must not be clipped");
+        assert!(
+            galleys[0].elided,
+            "the paragraph is cut short by its row cap"
+        );
+        assert_eq!(galleys[1].text(), SILL_CAPTION_MARKER);
+        assert!(galleys[1].text().contains("字幕未完"));
+        assert!(
+            total <= max_height + 0.01,
+            "the caption must stay in bounds"
+        );
+    }
+
+    #[test]
+    fn many_sill_paragraphs_keep_the_opening_lines_with_a_marker_instead_of_dropping_them() {
+        let mut lines: Vec<String> = (0..3).map(|index| format!("开头第{index}句")).collect();
+        lines.push(format!("中段：{}", "这一段很长，会被截断。".repeat(12)));
+        lines.extend((5..10).map(|index| format!("后面的第{index}段")));
+        let (galleys, total, max_height) = sill_caption(&lines, false);
+        assert!(
+            galleys.len() >= 4,
+            "the opening paragraphs survive instead of being removed from the head"
+        );
+        for index in 0..3 {
+            assert_eq!(
+                galleys[index].text(),
+                lines[index],
+                "opening paragraph {index} must stay"
+            );
+        }
+        assert!(galleys[3].text().starts_with("中段："));
+        assert!(galleys[3].elided, "the long paragraph is cut with a marker");
+        let last = galleys.last().unwrap();
+        assert_eq!(last.text(), SILL_CAPTION_MARKER);
+        assert!(
+            galleys
+                .iter()
+                .all(|galley| !galley.text().contains("后面的第9段")),
+            "paragraphs past the window are not silently half-drawn"
+        );
+        assert!(total <= max_height + 0.01);
+    }
+
+    #[test]
+    fn a_short_sill_caption_is_unchanged_and_has_no_marker() {
+        let lines = vec!["第一行".to_owned(), "第二行".to_owned()];
+        let (galleys, total, max_height) = sill_caption(&lines, false);
+        assert_eq!(galleys.len(), 2);
+        assert_eq!(galleys[0].text(), "第一行");
+        assert_eq!(galleys[1].text(), "第二行");
+        assert!(galleys.iter().all(|galley| !galley.elided));
+        assert!(
+            galleys
+                .iter()
+                .all(|galley| galley.text() != SILL_CAPTION_MARKER),
+            "no marker when nothing was omitted"
+        );
+        assert!(total <= max_height + 0.01);
+    }
+
+    #[test]
+    fn more_than_six_sill_paragraphs_are_marked_as_incomplete() {
+        let lines: Vec<String> = (0..8).map(|index| format!("第{index}句")).collect();
+        let (galleys, total, max_height) = sill_caption(&lines, false);
+        assert_eq!(galleys.len(), 7, "six paragraphs plus the omission marker");
+        for index in 0..6 {
+            assert_eq!(galleys[index].text(), lines[index]);
+        }
+        assert_eq!(galleys[6].text(), SILL_CAPTION_MARKER);
+        assert!(
+            galleys
+                .iter()
+                .all(|galley| !galley.text().contains("第7句")),
+            "the seventh and eighth paragraphs are omitted with the marker"
+        );
+        assert!(total <= max_height + 0.01);
     }
 }

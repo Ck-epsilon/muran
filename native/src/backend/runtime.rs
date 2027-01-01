@@ -1441,7 +1441,10 @@ impl Runtime {
                 if work.is_some() && track.is_some() {
                     Some((work, track, position))
                 } else {
-                    Some((None, None, 0.0))
+                    // An explicit choice with nothing to restore is not a
+                    // saved-root resume. `open_root` must report an empty
+                    // folder instead of accepting it silently.
+                    None
                 },
                 data.playing,
             )
@@ -3437,6 +3440,23 @@ mod tests {
             Some(library::NO_AUDIO_MESSAGE)
         );
         drop(manual);
+
+        // The real chooser route must report the same failure. Previously it
+        // fabricated a resume tuple, which made the empty folder look like a
+        // saved root and produced no feedback at all.
+        let chosen = Runtime::new(Some(base.join("fresh-choice")));
+        assert_eq!(
+            chosen.select_folder(&root).unwrap_err(),
+            library::NO_AUDIO_MESSAGE
+        );
+        let after = chosen.snapshot();
+        assert!(after.library.is_none());
+        assert_eq!(
+            after.playback.error.as_deref(),
+            Some(library::NO_AUDIO_MESSAGE)
+        );
+        assert_eq!(after.root.as_deref(), Some(saved_root.as_str()));
+        drop(chosen);
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -2972,6 +2972,7 @@ fn worker_main(
             &staging.join(READY_DIR),
             &plan.files,
             plan.layout_version,
+            &plan.title,
             || control.stopped(),
         ) {
             result = Err(if error == "paused" {

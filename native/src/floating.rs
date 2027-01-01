@@ -15,9 +15,7 @@ use eframe::egui::{
     ViewportBuilder, ViewportCommand, ViewportId, ViewportInfo,
 };
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-#[cfg(debug_assertions)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "幕间 · 悬浮字幕";
 pub const WIDTH: f32 = 940.0;
@@ -41,6 +39,9 @@ const SHADOWS: [([f32; 2], u8); 5] = [
 /// for the window manager; four-pixel tiles stay comfortably within native
 /// region limits while remaining tighter than one box per text row.
 const INK_TILE: usize = 4;
+const HINT_DURATION: Duration = Duration::from_secs(8);
+const PLACEHOLDER_TITLE: &str = "悬浮字幕已打开 · 暂无字幕";
+const RETURN_HINT: &str = "按 Ctrl+Alt+B 或点托盘图标返回主窗";
 
 struct CoverageAtlas {
     width: usize,
@@ -236,6 +237,10 @@ struct OverlayState {
     ink_signature: u64,
     ink_valid: bool,
     ink_rects: Vec<[i32; 4]>,
+    /// The one-shot "how do I get back" line shown after entering the
+    /// overlay. It fades out on its own so it never becomes permanent chrome.
+    entry_hint: Option<String>,
+    hint_until: Option<Instant>,
     #[cfg(debug_assertions)]
     capture_path: Option<String>,
     #[cfg(debug_assertions)]
@@ -275,6 +280,8 @@ impl FloatingOverlay {
             ink_signature: 0,
             ink_valid: false,
             ink_rects: Vec::new(),
+            entry_hint: None,
+            hint_until: None,
             #[cfg(debug_assertions)]
             capture_path,
             #[cfg(debug_assertions)]
@@ -345,6 +352,17 @@ impl FloatingOverlay {
     pub fn close_requested(&self) -> bool {
         self.state.lock().map(|state| state.closed).unwrap_or(false)
     }
+
+    /// Show a temporary way-back hint on the overlay. Overrides the default
+    /// entry hint; expires on its own after `HINT_DURATION`.
+    pub fn set_hint(&self, text: impl Into<String>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let text: String = text.into();
+        state.entry_hint = Some(scrub_internal_references(&text));
+        state.hint_until = Some(Instant::now() + HINT_DURATION);
+    }
 }
 
 impl OverlayState {
@@ -361,6 +379,11 @@ impl OverlayState {
             self.reset_window();
             ui.ctx().request_repaint_of(ViewportId::ROOT);
             return;
+        }
+        let now = Instant::now();
+        if self.hint_until.is_some_and(|until| now >= until) {
+            self.entry_hint = None;
+            self.hint_until = None;
         }
         let playback: PlaybackView = self.runtime.snapshot().playback;
         #[cfg(debug_assertions)]
@@ -383,7 +406,13 @@ impl OverlayState {
         }
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        let lines = visible_lines(playback.caption.as_ref(), playback.error.as_deref());
+        let base = visible_lines(playback.caption.as_ref(), playback.error.as_deref());
+        let has_caption = playback
+            .caption
+            .as_ref()
+            .is_some_and(|caption| caption.lines.iter().any(|line| !line.trim().is_empty()));
+        let hint = active_hint(self.entry_hint.as_deref(), self.hint_until, now);
+        let lines = overlay_lines(base, !has_caption, hint);
 
         let layout = fitted_caption_layout(&painter, &lines);
         let laid_out = layout.galleys;
@@ -759,6 +788,28 @@ fn visible_lines(caption: Option<&Caption>, error: Option<&str>) -> Vec<String> 
         .collect()
 }
 
+fn active_hint<'a>(hint: Option<&'a str>, until: Option<Instant>, now: Instant) -> Option<&'a str> {
+    hint.filter(|_| until.is_some_and(|until| now < until))
+}
+
+/// Add the temporary way-back hint to the caption lines. With no caption at
+/// all the overlay still needs visible, draggable ink, so it shows a neutral
+/// placeholder and the default return line instead of looking like an empty
+/// transparent window that swallows clicks over nothing.
+fn overlay_lines(mut lines: Vec<String>, returns_needed: bool, hint: Option<&str>) -> Vec<String> {
+    let hint = hint.filter(|hint| !hint.trim().is_empty());
+    if let Some(hint) = hint {
+        lines.push(hint.to_owned());
+    }
+    if lines.is_empty() {
+        lines.push(PLACEHOLDER_TITLE.to_owned());
+        lines.push(RETURN_HINT.to_owned());
+    } else if returns_needed && hint.is_none() {
+        lines.push(RETURN_HINT.to_owned());
+    }
+    lines
+}
+
 struct CaptionLayout {
     galleys: Vec<Arc<egui::Galley>>,
     height: f32,
@@ -917,9 +968,9 @@ pub(crate) fn physical_regions(
 #[cfg(test)]
 mod tests {
     use super::{
-        fitted_caption_layout, overlay_position, painted_hit_bounds, physical_regions,
-        visible_lines, CaptionLayout, CoverageAtlas, InkMask, CAPTION_FIT_MARGIN, HEIGHT,
-        LINE_HEIGHT, PARAGRAPH_GAP, WIDTH,
+        active_hint, fitted_caption_layout, overlay_lines, overlay_position, painted_hit_bounds,
+        physical_regions, visible_lines, CaptionLayout, CoverageAtlas, InkMask, CAPTION_FIT_MARGIN,
+        HEIGHT, LINE_HEIGHT, PARAGRAPH_GAP, PLACEHOLDER_TITLE, RETURN_HINT, WIDTH,
     };
     use crate::backend::model::Caption;
     use eframe::egui;
@@ -1136,5 +1187,67 @@ mod tests {
             layout.height,
             layout.galleys[0].size().y
         );
+    }
+
+    #[test]
+    fn empty_overlay_shows_a_draggable_placeholder_and_the_way_back() {
+        let lines = overlay_lines(Vec::new(), true, None);
+        assert_eq!(
+            lines,
+            vec![PLACEHOLDER_TITLE.to_owned(), RETURN_HINT.to_owned()]
+        );
+        let layout = fitted(&lines);
+        assert_eq!(layout.galleys.len(), 2);
+        assert!(
+            layout.height <= HEIGHT - 2.0 * CAPTION_FIT_MARGIN + 0.01,
+            "the placeholder must fit inside the overlay"
+        );
+    }
+
+    #[test]
+    fn error_only_overlay_keeps_the_error_and_adds_the_way_back() {
+        let lines = overlay_lines(vec!["这一幕暂时没有声音".to_owned()], true, None);
+        assert_eq!(
+            lines,
+            vec!["这一幕暂时没有声音".to_owned(), RETURN_HINT.to_owned()]
+        );
+    }
+
+    #[test]
+    fn captions_keep_their_lines_and_append_a_temporary_hint() {
+        let caption = vec!["第一句".to_owned(), "第二句".to_owned()];
+        assert_eq!(overlay_lines(caption.clone(), false, None), caption);
+        let with_hint = overlay_lines(caption, false, Some("按 Ctrl+Alt+B 可返回主窗。"));
+        assert_eq!(with_hint.len(), 3);
+        assert_eq!(with_hint[0], "第一句");
+        assert_eq!(with_hint[2], "按 Ctrl+Alt+B 可返回主窗。");
+        // No caption and a hint: the hint is the only ink shown.
+        assert_eq!(
+            overlay_lines(Vec::new(), true, Some("按 Ctrl+Alt+B 可返回主窗。")),
+            vec!["按 Ctrl+Alt+B 可返回主窗。".to_owned()]
+        );
+        // A blank hint is ignored and the default return line comes back.
+        assert_eq!(
+            overlay_lines(vec!["错误".to_owned()], true, Some("   ")),
+            vec!["错误".to_owned(), RETURN_HINT.to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_entry_hint_expires_on_its_own() {
+        let now = std::time::Instant::now();
+        let until = now + std::time::Duration::from_secs(8);
+        assert_eq!(active_hint(Some("提示"), Some(until), now), Some("提示"));
+        assert_eq!(active_hint(Some("提示"), Some(until), until), None);
+        assert_eq!(
+            active_hint(
+                Some("提示"),
+                Some(until),
+                until + std::time::Duration::from_secs(1)
+            ),
+            None
+        );
+        assert_eq!(active_hint(Some("提示"), None, now), None);
+        assert_eq!(active_hint(None, Some(until), now), None);
     }
 }

@@ -5,12 +5,22 @@
 use crate::app::MuranApp;
 use crate::backend::audio::{AudioAnalysis, SPECTRUM_BANDS, WAVE_POINTS};
 use crate::theme;
-use crate::widgets::{self, ButtonKind};
+use crate::widgets;
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::time::Duration;
 
 const LEFT: Color32 = Color32::from_rgb(111, 196, 207);
 const RIGHT: Color32 = Color32::from_rgb(239, 171, 125);
+const SPATIAL_LABEL: &str = "颅内凝聚";
+/// The spatial amount only exists in the binaural tuning path. Say so both
+/// beside the control and in its disabled tooltip/accessible name.
+const SPATIAL_DISABLED_HINT: &str = "先切到调音";
+
+fn spatial_slider_state(tone: &str) -> (bool, &'static str) {
+    let enabled = tone == "tuned";
+    (enabled, if enabled { "" } else { SPATIAL_DISABLED_HINT })
+}
+
 fn card_color() -> Color32 {
     Color32::from_rgba_unmultiplied(31, 18, 26, 226)
 }
@@ -249,6 +259,7 @@ fn draw_stat(painter: &egui::Painter, rect: Rect, label: &str, value: String, no
 pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
     let preferences = app.snapshot.preferences.clone();
     let tone = app.snapshot.playback.tone.clone();
+    let (spatial_enabled, spatial_hint) = spatial_slider_state(&tone);
     let analysis = app.runtime.audio_analysis();
     if app.snapshot.playback.playing {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -276,16 +287,12 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
     // Tone selection lives here as well as in the transport; both call one
     // runtime method and persist the same setting.
     let original = Rect::from_min_size(Pos2::new(right - 244.0, 102.0), Vec2::new(108.0, 36.0));
-    if widgets::button(
+    if widgets::button_toggle(
         ui,
         original,
         "tuner-original",
         "原声直通",
-        if tone == "original" {
-            ButtonKind::Active
-        } else {
-            ButtonKind::Ghost
-        },
+        tone != "tuned",
         true,
     )
     .clicked()
@@ -296,16 +303,12 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
         }
     }
     let tuned = Rect::from_min_size(Pos2::new(right - 128.0, 102.0), Vec2::new(128.0, 36.0));
-    if widgets::button(
+    if widgets::button_toggle(
         ui,
         tuned,
         "tuner-tuned",
         "调音 · 颅内",
-        if tone == "tuned" {
-            ButtonKind::Active
-        } else {
-            ButtonKind::Ghost
-        },
+        tone == "tuned",
         true,
     )
     .clicked()
@@ -445,8 +448,19 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
                 Align2::RIGHT_TOP,
                 format!("{:.0}%", current * 100.0),
                 theme::ui(12.0),
-                if tone == "tuned" { theme::COPPER_BRIGHT } else { theme::DIM },
+                if spatial_enabled { theme::COPPER_BRIGHT } else { theme::DIM },
             );
+            if !spatial_enabled {
+                // Tooltips are easy to miss; the reason also sits beside the
+                // title with the same wording as the hover/accessible hint.
+                p.text(
+                    Pos2::new(control.left() + 112.0, control.top() + 24.0),
+                    Align2::LEFT_CENTER,
+                    format!("{SPATIAL_DISABLED_HINT}后可用"),
+                    theme::ui(10.5),
+                    theme::COPPER,
+                );
+            }
             p.text(
                 Pos2::new(control.left() + 22.0, control.top() + 45.0),
                 Align2::LEFT_TOP,
@@ -458,15 +472,17 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
                 Pos2::new(control.left() + 22.0, control.bottom() - 30.0),
                 Vec2::new(control.width() - 44.0, 24.0),
             );
-            let (response, next) = widgets::slider(
+            let (response, next) = widgets::slider_labeled(
                 ui,
                 slider_rect,
                 "tuner-spatial",
                 current,
                 0.0,
                 1.0,
-                tone == "tuned",
+                spatial_enabled,
                 theme::COPPER,
+                SPATIAL_LABEL,
+                spatial_hint,
             );
             let mut commit = None;
             if let Some(value) = next {
@@ -499,4 +515,20 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
                 theme::DIM,
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_slider_explains_that_it_needs_the_tuned_tone() {
+        assert_eq!(
+            spatial_slider_state("original"),
+            (false, "先切到调音"),
+            "the original pass-through must say how to enable the control"
+        );
+        assert_eq!(spatial_slider_state("tuned"), (true, ""));
+        assert_eq!(spatial_slider_state(""), (false, "先切到调音"));
+    }
 }

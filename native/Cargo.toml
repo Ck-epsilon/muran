@@ -18,7 +18,10 @@ native-updater = []
 [dependencies]
 # Interface text is drawn with Windows system fonts. Keep egui's bundled Latin
 # fallback fonts out of the executable; the UI never selects them.
-eframe = { version = "0.38.1", default-features = false, features = ["glow"] }
+# `clipboard` lets the native text fields (notes, folder paths, postcard
+# messages) use the system clipboard, including Ctrl+V. `accesskit` exposes
+# the drawn controls to Windows UI Automation / screen readers.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "clipboard", "accesskit"] }
 egui = "0.38.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 # image normalises GIF's omitted loop extension to Infinite. Read the raw

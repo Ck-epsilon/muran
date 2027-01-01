@@ -26,8 +26,8 @@ pub struct HelpSection {
 }
 
 const ROW_HEIGHT: f32 = 30.0;
-const LISTEN_NOTES: &str = "先选好聆听文件夹并载入作品。输入文字或正在用键盘操作控件时，按键先交给控件。不记快捷键也可以：移动鼠标，悬停图标会显示名称和快捷键。";
-const WINDOW_NOTES: &str = "悬浮字幕的右上角 × 可关闭；Ctrl+Alt+B 由窗口层接管，从悬浮字幕返回。";
+const LISTEN_NOTES: &str = "先选好聆听文件夹并载入作品。输入文字时，按键先交给输入框；焦点在按钮或其他控件上时，空格仍然播放 / 暂停，Enter 仍激活控件。不记快捷键也可以：移动鼠标，悬停图标会显示名称和快捷键。";
+const WINDOW_NOTES: &str = "悬浮字幕没有关闭按钮：按 Ctrl+Alt+B、单击系统托盘里的幕间，或再次打开幕间即可返回主窗；主窗最小化时托盘左键也能恢复。主窗右上角 × 打开关闭提示，可选窗台、托盘或彻底关闭。";
 
 /// Four groups from the old help drawer. Each listening action has a row
 /// (numeric parameters included); `Ctrl+Alt+B` and Esc are window-level
@@ -146,12 +146,12 @@ pub const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 keys: "B",
-                label: "进入 / 收起悬浮字幕",
+                label: "进入悬浮字幕（进入后主窗隐藏，返回见下行）",
                 topics: &[HelpTopic::ToggleFloating],
             },
             HelpEntry {
                 keys: "Ctrl+Alt+B",
-                label: "从悬浮字幕返回（全局热键）",
+                label: "从悬浮字幕或窗台返回（全局热键；也可点托盘图标）",
                 topics: &[],
             },
             HelpEntry {
@@ -776,8 +776,15 @@ mod tests {
         assert!(has("E", "原声 / 调音切换"));
         assert!(has("Shift+PageUp / Shift+PageDown", "上一句 / 下一句"));
         assert!(has("Shift+, / Shift+.", "0.02 秒"));
-        assert!(has("Ctrl+Alt+B", "从悬浮字幕返回"));
+        assert!(has("Ctrl+Alt+B", "从悬浮字幕或窗台返回"));
+        assert!(has("B", "进入悬浮字幕"));
         assert!(has("右上角 ×", "窗台、托盘、彻底关闭"));
+        assert!(
+            !WINDOW_NOTES.contains("悬浮字幕的右上角"),
+            "the floating overlay has no close button"
+        );
+        assert!(WINDOW_NOTES.contains("Ctrl+Alt+B") && WINDOW_NOTES.contains("托盘"));
+        assert!(LISTEN_NOTES.contains("空格仍然播放"));
         assert!(has("Ctrl+O", "选择聆听文件夹"));
         assert!(has("F5", "重新扫描"));
         assert!(has("L", "曲目"));

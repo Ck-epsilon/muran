@@ -7,9 +7,9 @@
 use super::manifest::{parse_manifest, UpdateCandidate};
 use super::verify::verify_file;
 use super::{
-    url_allowed, EventSink, FailureStage, PreparedUpdate, UpdateConfig, UpdateEvent, CHECK_TIMEOUT,
-    CONNECT_TIMEOUT, MAX_MANIFEST_BYTES, MAX_REDIRECTS, STAGED_INSTALLER_NAME, STAGED_PART_NAME,
-    STAGING_PREFIX,
+    url_allowed, EventSink, FailureStage, PreparedUpdate, UpdateConfig, UpdateEvent, UpdateFailure,
+    CHECK_TIMEOUT, CONNECT_TIMEOUT, MAX_MANIFEST_BYTES, MAX_REDIRECTS, STAGED_INSTALLER_NAME,
+    STAGED_PART_NAME, STAGING_PREFIX,
 };
 use reqwest::header::ACCEPT;
 use reqwest::redirect::Policy;
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 enum FlowError {
     Cancelled,
-    Failed,
+    Failed(UpdateFailure),
 }
 
 fn is_cancelled(cancel: &AtomicBool) -> bool {
@@ -30,11 +30,11 @@ fn is_cancelled(cancel: &AtomicBool) -> bool {
 /// A pending request/read can end because the peer failed or because the
 /// controller cancelled while that wait was in progress. Preserve the silent
 /// cancellation contract in the latter case.
-fn flow_error(cancel: &AtomicBool) -> FlowError {
+fn flow_error(cancel: &AtomicBool, failure: UpdateFailure) -> FlowError {
     if is_cancelled(cancel) {
         FlowError::Cancelled
     } else {
-        FlowError::Failed
+        FlowError::Failed(failure)
     }
 }
 
@@ -59,7 +59,7 @@ fn build_check_client(config: &UpdateConfig) -> Result<reqwest::blocking::Client
         .user_agent(format!("muran-native/{}", config.current_version))
         .timeout(CHECK_TIMEOUT)
         .build()
-        .map_err(|_| FlowError::Failed)
+        .map_err(|_| FlowError::Failed(UpdateFailure::Network))
 }
 
 fn build_download_client(config: &UpdateConfig) -> Result<reqwest::Client, FlowError> {
@@ -74,7 +74,7 @@ fn build_download_client(config: &UpdateConfig) -> Result<reqwest::Client, FlowE
         .read_timeout(config.download_read_timeout)
         .timeout(config.download_total_timeout)
         .build()
-        .map_err(|_| FlowError::Failed)
+        .map_err(|_| FlowError::Failed(UpdateFailure::Network))
 }
 
 /// Checks the feed and, if it advertises a newer stable version, streams the
@@ -91,11 +91,12 @@ pub(crate) fn run_check(config: &UpdateConfig, job: u64, cancel: &AtomicBool, si
             return;
         }
         Err(FlowError::Cancelled) => return,
-        Err(FlowError::Failed) => {
+        Err(FlowError::Failed(failure)) => {
             sink.send(UpdateEvent::Failed {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure,
             });
             return;
         }
@@ -112,11 +113,12 @@ pub(crate) fn run_check(config: &UpdateConfig, job: u64, cancel: &AtomicBool, si
             }
         }
         Err(FlowError::Cancelled) => {}
-        Err(FlowError::Failed) => {
+        Err(FlowError::Failed(failure)) => {
             sink.send(UpdateEvent::Failed {
                 job,
                 stage: FailureStage::Download,
                 version: Some(version_label),
+                failure,
             });
         }
     }
@@ -126,9 +128,10 @@ fn fetch_candidate(
     config: &UpdateConfig,
     cancel: &AtomicBool,
 ) -> Result<Option<UpdateCandidate>, FlowError> {
-    let endpoint = Url::parse(&config.endpoint).map_err(|_| FlowError::Failed)?;
+    let endpoint =
+        Url::parse(&config.endpoint).map_err(|_| FlowError::Failed(UpdateFailure::Manifest))?;
     if !url_allowed(&endpoint, config.allow_loopback_http) {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
     let client = build_check_client(config)?;
     if is_cancelled(cancel) {
@@ -138,25 +141,31 @@ fn fetch_candidate(
         .get(endpoint)
         .header(ACCEPT, "application/json")
         .send()
-        .map_err(|_| FlowError::Failed)?;
+        .map_err(|error| {
+            if error.is_redirect() {
+                FlowError::Failed(UpdateFailure::Manifest)
+            } else {
+                flow_error(cancel, UpdateFailure::Network)
+            }
+        })?;
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
     }
     if !url_allowed(response.url(), config.allow_loopback_http) {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
     let status = response.status();
     if status == StatusCode::NO_CONTENT {
         return Ok(None);
     }
     if status != StatusCode::OK {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
     if response
         .content_length()
         .is_some_and(|length| length > MAX_MANIFEST_BYTES as u64)
     {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
     let mut limited = response.take(MAX_MANIFEST_BYTES as u64 + 1);
     let mut body = Vec::new();
@@ -165,22 +174,24 @@ fn fetch_candidate(
         if is_cancelled(cancel) {
             return Err(FlowError::Cancelled);
         }
-        let read = limited.read(&mut buffer).map_err(|_| FlowError::Failed)?;
+        let read = limited
+            .read(&mut buffer)
+            .map_err(|_| flow_error(cancel, UpdateFailure::Network))?;
         if read == 0 {
             break;
         }
         if body.len() + read > MAX_MANIFEST_BYTES {
-            return Err(FlowError::Failed);
+            return Err(FlowError::Failed(UpdateFailure::Manifest));
         }
         body.extend_from_slice(&buffer[..read]);
     }
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
     }
-    let manifest = parse_manifest(&body).map_err(|_| FlowError::Failed)?;
+    let manifest = parse_manifest(&body).map_err(|_| FlowError::Failed(UpdateFailure::Manifest))?;
     manifest
         .candidate_for(&config.current_version, config.allow_loopback_http)
-        .map_err(|_| FlowError::Failed)
+        .map_err(|_| FlowError::Failed(UpdateFailure::Manifest))
 }
 
 fn progress_percent(received: u64, total: Option<u64>) -> Option<u8> {
@@ -198,7 +209,7 @@ fn download_and_verify(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| FlowError::Failed)?;
+        .map_err(|_| FlowError::Failed(UpdateFailure::Network))?;
     runtime.block_on(download_and_verify_inner(
         config, job, candidate, cancel, sink,
     ))
@@ -215,18 +226,19 @@ async fn download_and_verify_inner(
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
     }
-    std::fs::create_dir_all(&config.staging_root).map_err(|_| FlowError::Failed)?;
+    std::fs::create_dir_all(&config.staging_root)
+        .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
     let dir = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempdir_in(&config.staging_root)
-        .map_err(|_| FlowError::Failed)?;
+        .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
     let part_path = dir.path().join(STAGED_PART_NAME);
     let final_path = dir.path().join(STAGED_INSTALLER_NAME);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part_path)
-        .map_err(|_| FlowError::Failed)?;
+        .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
 
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
@@ -236,15 +248,21 @@ async fn download_and_verify_inner(
         .header(ACCEPT, "application/octet-stream")
         .send()
         .await
-        .map_err(|_| flow_error(cancel))?;
+        .map_err(|error| {
+            if error.is_redirect() {
+                FlowError::Failed(UpdateFailure::Manifest)
+            } else {
+                flow_error(cancel, UpdateFailure::Network)
+            }
+        })?;
     if response.status() != StatusCode::OK
         || !url_allowed(response.url(), config.allow_loopback_http)
     {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
     let total = response.content_length();
     if total.is_some_and(|total| total > config.max_installer_bytes) {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Manifest));
     }
 
     let mut received: u64 = 0;
@@ -256,21 +274,29 @@ async fn download_and_verify_inner(
         }
         // `chunk()` is bounded by the client's per-read and total timeouts.
         // A peer that stops sending can no longer hold this job forever.
-        let Some(chunk) = response.chunk().await.map_err(|_| flow_error(cancel))? else {
+        let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| flow_error(cancel, UpdateFailure::Network))?
+        else {
             break;
         };
         if is_cancelled(cancel) {
             return Err(FlowError::Cancelled);
         }
-        let read = u64::try_from(chunk.len()).map_err(|_| FlowError::Failed)?;
-        received = received.checked_add(read).ok_or(FlowError::Failed)?;
+        let read =
+            u64::try_from(chunk.len()).map_err(|_| FlowError::Failed(UpdateFailure::Manifest))?;
+        received = received
+            .checked_add(read)
+            .ok_or(FlowError::Failed(UpdateFailure::Manifest))?;
         if received > config.max_installer_bytes {
-            return Err(FlowError::Failed);
+            return Err(FlowError::Failed(UpdateFailure::Manifest));
         }
         if total.is_some_and(|total| received > total) {
-            return Err(FlowError::Failed);
+            return Err(FlowError::Failed(UpdateFailure::Manifest));
         }
-        file.write_all(&chunk).map_err(|_| FlowError::Failed)?;
+        file.write_all(&chunk)
+            .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
         let percent = progress_percent(received, total);
         let due = last_emit.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
         if last_percent != percent || due {
@@ -288,7 +314,7 @@ async fn download_and_verify_inner(
         return Err(FlowError::Cancelled);
     }
     if total.is_some_and(|total| received != total) {
-        return Err(FlowError::Failed);
+        return Err(FlowError::Failed(UpdateFailure::Network));
     }
     sink.send(UpdateEvent::Progress {
         job,
@@ -296,8 +322,10 @@ async fn download_and_verify_inner(
         total,
         percent: progress_percent(received, total),
     });
-    file.flush().map_err(|_| FlowError::Failed)?;
-    file.sync_all().map_err(|_| FlowError::Failed)?;
+    file.flush()
+        .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
+    file.sync_all()
+        .map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
     drop(file);
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
@@ -308,11 +336,11 @@ async fn download_and_verify_inner(
         &candidate.signature_b64,
         &candidate.version,
     )
-    .map_err(|_| FlowError::Failed)?;
+    .map_err(|_| FlowError::Failed(UpdateFailure::Verify))?;
     if is_cancelled(cancel) {
         return Err(FlowError::Cancelled);
     }
-    std::fs::rename(&part_path, &final_path).map_err(|_| FlowError::Failed)?;
+    std::fs::rename(&part_path, &final_path).map_err(|_| FlowError::Failed(UpdateFailure::Disk))?;
     Ok(PreparedUpdate {
         dir,
         path: final_path,
@@ -531,45 +559,50 @@ mod tests {
         }
     }
 
-    fn assert_check_failed(events: &[UpdateEvent]) {
+    fn assert_check_failed(events: &[UpdateEvent]) -> UpdateFailure {
         assert_eq!(events.len(), 1, "a check failure is one terminal event");
         match &events[0] {
             UpdateEvent::Failed {
                 job,
                 stage,
                 version,
+                failure,
             } => {
                 assert_eq!(*job, JOB);
                 assert_eq!(*stage, FailureStage::Check);
                 assert!(version.is_none());
+                *failure
             }
             _ => panic!("expected a check failure"),
         }
     }
 
-    fn assert_download_failed(events: &[UpdateEvent], expected_version: &str) {
+    fn assert_download_failed(events: &[UpdateEvent], expected_version: &str) -> UpdateFailure {
         assert!(
             !events
                 .iter()
                 .any(|event| matches!(event, UpdateEvent::Ready { .. })),
             "a failed download must never emit Ready"
         );
-        match events.last() {
+        let failure = match events.last() {
             Some(UpdateEvent::Failed {
                 job,
                 stage,
                 version: Some(version),
+                failure,
             }) => {
                 assert_eq!(*job, JOB);
                 assert_eq!(*stage, FailureStage::Download);
                 assert_eq!(version, expected_version);
+                *failure
             }
             _ => panic!("expected a download failure as the last event"),
-        }
+        };
         assert!(matches!(
             events.first(),
             Some(UpdateEvent::UpdateFound { .. })
         ));
+        failure
     }
 
     type ProgressEvent = (u64, Option<u64>, Option<u8>);
@@ -688,7 +721,7 @@ mod tests {
         for path in ["/500", "/html", "/empty", "/array"] {
             let config = config_for(server.url(path), root.path(), "1.20.0");
             let events = run_events(&config);
-            assert_check_failed(&events);
+            assert_eq!(assert_check_failed(&events), UpdateFailure::Manifest);
             assert!(
                 !config.staging_root().exists(),
                 "check failures never create staging files"
@@ -718,7 +751,7 @@ mod tests {
         for path in ["/declared", "/streamed"] {
             let config = config_for(server.url(path), root.path(), "1.20.0");
             let events = run_events(&config);
-            assert_check_failed(&events);
+            assert_eq!(assert_check_failed(&events), UpdateFailure::Manifest);
             assert!(staging_entries(config.staging_root()).is_empty());
         }
     }
@@ -771,7 +804,7 @@ mod tests {
         ] {
             let config = config_for(server.url(path), root.path(), "1.20.0");
             let events = run_events(&config);
-            assert_check_failed(&events);
+            assert_eq!(assert_check_failed(&events), UpdateFailure::Manifest);
             assert!(staging_entries(config.staging_root()).is_empty());
         }
         assert_eq!(
@@ -788,18 +821,26 @@ mod tests {
         });
         let root = tempfile::tempdir().unwrap();
         for endpoint in [
-            "http://example.com/latest-native.json".to_owned(),
-            "http://localhost/latest-native.json".to_owned(),
-            "file:///C:/latest-native.json".to_owned(),
-            // A fixed, unused loopback port. `server.port + 1` can transiently
-            // belong to another test's ephemeral listener when tests run in
-            // parallel, which would let this connection unexpectedly succeed.
-            "http://127.0.0.1:1/feed".to_owned(),
+            "http://example.com/latest-native.json",
+            "http://localhost/latest-native.json",
+            "file:///C:/latest-native.json",
         ] {
-            let config = config_for(endpoint.clone(), root.path(), "1.20.0");
+            let config = config_for(endpoint.to_owned(), root.path(), "1.20.0");
             let events = run_events(&config);
-            assert_check_failed(&events);
+            assert_eq!(
+                assert_check_failed(&events),
+                UpdateFailure::Manifest,
+                "{endpoint} must be refused as a manifest source"
+            );
         }
+        // A fixed, unused loopback port. `server.port + 1` can transiently
+        // belong to another test's ephemeral listener when tests run in
+        // parallel, which would let this connection unexpectedly succeed.
+        // The URL shape is allowed, so the failure here is the connection
+        // itself and is reported as a network failure.
+        let config = config_for("http://127.0.0.1:1/feed".to_owned(), root.path(), "1.20.0");
+        let events = run_events(&config);
+        assert_eq!(assert_check_failed(&events), UpdateFailure::Network);
         assert_eq!(server.connection_count(), 0);
     }
 
@@ -812,7 +853,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_for(server.url("/feed"), root.path(), "1.20.0");
         let events = run_events(&config);
-        assert_check_failed(&events);
+        assert_eq!(assert_check_failed(&events), UpdateFailure::Manifest);
         assert_eq!(server.connection_count(), 1);
     }
 
@@ -844,7 +885,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_for(six.url("/r/0"), root.path(), "1.20.0");
         let events = run_events(&config);
-        assert_check_failed(&events);
+        assert_eq!(assert_check_failed(&events), UpdateFailure::Manifest);
     }
 
     #[test]
@@ -902,7 +943,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_for(server.url("/feed"), root.path(), "1.20.0");
         let events = run_events(&config);
-        assert_download_failed(&events, "1.21.0");
+        assert_eq!(
+            assert_download_failed(&events, "1.21.0"),
+            UpdateFailure::Verify
+        );
         assert!(staging_entries(config.staging_root()).is_empty());
     }
 
@@ -919,7 +963,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_for(server.url("/feed"), root.path(), "1.20.0");
         let events = run_events(&config);
-        assert_download_failed(&events, "1.22.0");
+        assert_eq!(
+            assert_download_failed(&events, "1.22.0"),
+            UpdateFailure::Verify
+        );
         assert!(staging_entries(config.staging_root()).is_empty());
     }
 
@@ -944,7 +991,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config_for(server.url("/feed"), root.path(), "1.20.0");
         let events = run_events(&config);
-        assert_download_failed(&events, "1.21.0");
+        assert_eq!(
+            assert_download_failed(&events, "1.21.0"),
+            UpdateFailure::Network
+        );
         assert!(staging_entries(config.staging_root()).is_empty());
     }
 
@@ -980,7 +1030,10 @@ mod tests {
         let mut config = config_for(server.url("/feed"), root.path(), "1.20.0");
         config.max_installer_bytes = TEST_INSTALLER.len() as u64 - 1;
         let events = run_events(&config);
-        assert_download_failed(&events, "1.21.0");
+        assert_eq!(
+            assert_download_failed(&events, "1.21.0"),
+            UpdateFailure::Manifest
+        );
         assert!(staging_entries(config.staging_root()).is_empty());
     }
 
@@ -1003,7 +1056,10 @@ mod tests {
         let mut config = config_for(server.url("/feed"), root.path(), "1.20.0");
         config.max_installer_bytes = 50_000;
         let events = run_events(&config);
-        assert_download_failed(&events, "1.21.0");
+        assert_eq!(
+            assert_download_failed(&events, "1.21.0"),
+            UpdateFailure::Manifest
+        );
         assert!(staging_entries(config.staging_root()).is_empty());
     }
 

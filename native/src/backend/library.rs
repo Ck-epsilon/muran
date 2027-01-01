@@ -4,7 +4,7 @@ use crate::subtitles;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
@@ -250,6 +250,94 @@ fn has_layout_marker(folder: &Path) -> bool {
     std::fs::read_to_string(folder.join(".illustration-player-layout"))
         .map(|text| text.trim_start_matches('\u{feff}').trim() == "illustration-player-layout=1")
         .unwrap_or(false)
+}
+
+/// Hidden, app-owned title metadata written when a received work is published.
+/// The folder itself keeps its stable `RJ…` identity; this file only restores
+/// the human title after the inbox card no longer exists.
+pub(crate) const WORK_TITLE_FILE: &str = ".muran-work.json";
+const WORK_TITLE_FORMAT: &str = "muran-work-title-v1";
+const WORK_TITLE_MAX_BYTES: u64 = 64 * 1024;
+const WORK_TITLE_MAX_CHARS: usize = 300;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkTitleFile {
+    format: String,
+    title: String,
+}
+
+/// Keep a single line of printable text. Titles arrive from a remote work
+/// page and are treated as untrusted: control characters and runs of
+/// whitespace are folded, and the length is bounded.
+pub(crate) fn clean_work_title(title: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    for ch in title.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            pending_space = !cleaned.is_empty();
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        if cleaned.chars().count() >= WORK_TITLE_MAX_CHARS {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    cleaned
+}
+
+/// Exact on-disk size of the title record for `title`, excluding the file
+/// system's own metadata. Zero means no record is written for an empty title.
+pub(crate) fn title_metadata_bytes(title: &str) -> u64 {
+    let title = clean_work_title(title);
+    if title.is_empty() {
+        return 0;
+    }
+    serde_json::to_vec(&WorkTitleFile {
+        format: WORK_TITLE_FORMAT.into(),
+        title,
+    })
+    .map(|body| body.len() as u64 + 1)
+    .unwrap_or(0)
+}
+
+pub(crate) fn write_work_title(folder: &Path, title: &str) -> Result<(), String> {
+    let title = clean_work_title(title);
+    if title.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::to_vec(&WorkTitleFile {
+        format: WORK_TITLE_FORMAT.into(),
+        title,
+    })
+    .map_err(|error| format!("没能写入作品标题（{error}）"))?;
+    let path = folder.join(WORK_TITLE_FILE);
+    let mut file =
+        std::fs::File::create(&path).map_err(|error| format!("没能写入作品标题（{error}）"))?;
+    file.write_all(&body)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("没能写入作品标题（{error}）"))
+}
+
+/// Read the persisted title for one work folder. Anything missing, oversized,
+/// malformed, or of another format yields `None`, so older collections and
+/// hand-written folders fall back to their folder name exactly as before.
+pub fn stored_work_title(folder: &Path) -> Option<String> {
+    let path = folder.join(WORK_TITLE_FILE);
+    if std::fs::metadata(&path).ok()?.len() > WORK_TITLE_MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let parsed: WorkTitleFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if parsed.format != WORK_TITLE_FORMAT {
+        return None;
+    }
+    let title = clean_work_title(&parsed.title);
+    (!title.is_empty()).then_some(title)
 }
 
 fn collect(directory: &Path, organized: bool) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
@@ -887,6 +975,13 @@ pub fn scan(root: &Path, prefs: &Persisted, binding_cache: &Path) -> Result<Libr
         // folder's name. This only changes the display title, never its ID.
         works[0].title = file_name(&root);
     }
+    // Received works publish their human title beside the stable RJ folder.
+    // Older works have no such file and keep the names above.
+    for work in &mut works {
+        if let Some(title) = stored_work_title(Path::new(&work.directory)) {
+            work.title = title;
+        }
+    }
     // A downloaded Open Scores album carries its own human title. Paths and
     // stable work IDs remain attached to the folder, just like any other work.
     for work in &mut works {
@@ -970,6 +1065,101 @@ mod tests {
             .works
             .iter()
             .any(|w| w.title == "Album" && w.tracks.len() == 1));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn received_work_titles_are_restored_and_old_folders_keep_their_names() {
+        let base = std::env::temp_dir().join(format!(
+            "muran-work-title-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cache = base.join("cache");
+        let root = base.join("library");
+        for (folder, title) in [
+            ("RJ01717220", Some(" 雾中来信\t第一夜 ")),
+            ("RJ01717221", Some("另一份作品")),
+            ("RJ01717222", None),
+        ] {
+            let directory = root.join(folder);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("01.mp3"), b"fixture").unwrap();
+            if let Some(title) = title {
+                write_work_title(&directory, title).unwrap();
+            }
+        }
+        let found = scan(&root, &Persisted::default(), &cache).unwrap();
+        let titles: Vec<&str> = found.works.iter().map(|work| work.title.as_str()).collect();
+        assert!(titles.contains(&"雾中来信 第一夜"), "{titles:?}");
+        assert!(titles.contains(&"另一份作品"), "{titles:?}");
+        // A work published before the metadata existed still uses its folder.
+        assert!(
+            found
+                .works
+                .iter()
+                .any(|work| work.title == "RJ01717222" && work.tracks.len() == 1),
+            "{titles:?}"
+        );
+
+        // Even a single downloaded work used to lose its title to the chosen
+        // listening folder's name; the stored title wins over that fallback.
+        let single = base.join("single");
+        let only = single.join("RJ01717223");
+        std::fs::create_dir_all(&only).unwrap();
+        std::fs::write(only.join("01.mp3"), b"fixture").unwrap();
+        write_work_title(&only, "只有这一部作品").unwrap();
+        let found = scan(&single, &Persisted::default(), &cache).unwrap();
+        assert_eq!(found.works.len(), 1);
+        assert_eq!(found.works[0].title, "只有这一部作品");
+
+        // Malformed or foreign metadata is ignored instead of hiding a work.
+        let broken = base.join("broken");
+        let bad = broken.join("手写专辑");
+        let sibling = broken.join("另一部作品");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("01.mp3"), b"fixture").unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("01.mp3"), b"fixture").unwrap();
+        std::fs::write(
+            bad.join(WORK_TITLE_FILE),
+            "{\"format\":\"another-format\",\"title\":\"不该显示\"}",
+        )
+        .unwrap();
+        let found = scan(&broken, &Persisted::default(), &cache).unwrap();
+        assert_eq!(found.works.len(), 2);
+        assert!(found.works.iter().any(|work| work.title == "手写专辑"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn work_title_metadata_is_bounded_and_strips_control_characters() {
+        let base = std::env::temp_dir().join(format!(
+            "muran-work-title-bounds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(write_work_title(&base, " \n\t ").is_ok());
+        assert_eq!(stored_work_title(&base), None);
+        let long = format!("\u{7}甲\n乙{}", "长".repeat(400));
+        write_work_title(&base, &long).unwrap();
+        let stored = stored_work_title(&base).unwrap();
+        assert!(stored.starts_with("甲 乙"));
+        assert_eq!(stored.chars().count(), 300);
+        // Oversized metadata is rejected rather than read wholly into memory.
+        std::fs::write(
+            base.join(WORK_TITLE_FILE),
+            "x".repeat(WORK_TITLE_MAX_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert_eq!(stored_work_title(&base), None);
         let _ = std::fs::remove_dir_all(base);
     }
 

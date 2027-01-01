@@ -86,6 +86,10 @@ pub struct CloseDialog {
     open: bool,
     busy: Option<CloseChoice>,
     problem: Option<String>,
+    /// The choice that produced the current problem, so the failure sentence
+    /// can say what did not happen (sill, tray or exit) instead of always
+    /// claiming the app did not exit.
+    attempted: Option<CloseChoice>,
     /// 0/1/2 are the three choices, 3 is the cancel button.
     focus: usize,
 }
@@ -96,6 +100,7 @@ impl Default for CloseDialog {
             open: false,
             busy: None,
             problem: None,
+            attempted: None,
             focus: Self::FOCUS_CANCEL,
         }
     }
@@ -130,6 +135,7 @@ impl CloseDialog {
         self.open = true;
         self.busy = None;
         self.problem = None;
+        self.attempted = None;
         self.focus = Self::FOCUS_CANCEL;
     }
 
@@ -139,6 +145,7 @@ impl CloseDialog {
         }
         self.busy = Some(choice);
         self.problem = None;
+        self.attempted = Some(choice);
         self.focus = choice.index();
         true
     }
@@ -195,9 +202,14 @@ impl CloseDialog {
     }
 
     pub fn problem_text(&self) -> Option<String> {
-        self.problem
-            .as_ref()
-            .map(|problem| format!("{problem} 没有退出，声音保持原样。"))
+        self.problem.as_ref().map(|problem| {
+            let outcome = match self.attempted {
+                Some(CloseChoice::Sill) => "窗台没有打开，声音保持原样。",
+                Some(CloseChoice::Tray) => "没有收进托盘，声音保持原样。",
+                Some(CloseChoice::Exit) | None => "没有退出，声音保持原样。",
+            };
+            format!("{problem} {outcome}")
+        })
     }
 }
 
@@ -215,9 +227,22 @@ pub enum ShellAction {
     Quit,
 }
 
-pub fn trigger_action(trigger: ShellTrigger, mode: WindowMode) -> Option<ShellAction> {
+/// Map one shell trigger to an action. `minimized` only matters for a tray
+/// click in the ordinary main mode: a minimized main window is invisible, and
+/// clicking the tray icon is the natural way to bring it back. A visible main
+/// window still ignores the click. Tray "返回幕间" is always a restore request;
+/// the caller decides whether the window also needs un-minimizing.
+pub fn trigger_action(
+    trigger: ShellTrigger,
+    mode: WindowMode,
+    minimized: bool,
+) -> Option<ShellAction> {
     match trigger {
-        ShellTrigger::TrayClick if mode.tray_click_restores() => Some(ShellAction::Restore),
+        ShellTrigger::TrayClick
+            if mode.tray_click_restores() || (mode == WindowMode::Main && minimized) =>
+        {
+            Some(ShellAction::Restore)
+        }
         ShellTrigger::TrayRestore => Some(ShellAction::Restore),
         ShellTrigger::GlobalHotkey if mode.hotkey_restores() => Some(ShellAction::Restore),
         ShellTrigger::TrayQuit => Some(ShellAction::Quit),
@@ -322,15 +347,13 @@ mod platform {
             }
         }
 
-        /// Build the tray once, after the native event loop is running. A
-        /// failed attempt is cached so a modal retry reports the same cause
-        /// instead of leaving a trail of half-created icons.
+        /// Build the tray on demand, after the native event loop is running.
+        /// A failed attempt is remembered for the UI (`tray_problem`) but is
+        /// not final: Explorer may become ready later, so the next on-demand
+        /// call tries again and clears the remembered error on success.
         pub fn ensure_tray(&mut self) -> Result<(), String> {
             if self.tray.is_some() {
                 return Ok(());
-            }
-            if let Some(error) = &self.tray_error {
-                return Err(error.clone());
             }
             let restored = MenuItem::with_id(TRAY_RESTORE_ID, "返回幕间", true, None);
             let quit = MenuItem::with_id(TRAY_QUIT_ID, "退出幕间", true, None);
@@ -423,7 +446,7 @@ mod platform {
         /// events are filtered through the same pure mode rules the tests
         /// pin down. Both receivers are global; no stale event is replayed
         /// into a later mode because each poll drains the whole queue.
-        pub fn poll(&mut self, mode: WindowMode) -> ShellEvents {
+        pub fn poll(&mut self, mode: WindowMode, minimized: bool) -> ShellEvents {
             let mut events = ShellEvents::default();
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
                 let trigger = match event {
@@ -438,7 +461,7 @@ mod platform {
                     } => Some(ShellTrigger::TrayClick),
                     _ => None,
                 };
-                if let Some(action) = trigger.and_then(|t| trigger_action(t, mode)) {
+                if let Some(action) = trigger.and_then(|t| trigger_action(t, mode, minimized)) {
                     match action {
                         ShellAction::Restore => events.restore = true,
                         ShellAction::Quit => events.quit = true,
@@ -453,7 +476,7 @@ mod platform {
                 } else {
                     None
                 };
-                if let Some(action) = trigger.and_then(|t| trigger_action(t, mode)) {
+                if let Some(action) = trigger.and_then(|t| trigger_action(t, mode, minimized)) {
                     match action {
                         ShellAction::Restore => events.restore = true,
                         ShellAction::Quit => events.quit = true,
@@ -463,7 +486,9 @@ mod platform {
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 let ours = self.hotkey.is_some_and(|hotkey| hotkey.id == event.id);
                 if event.state == HotKeyState::Pressed && ours {
-                    if let Some(action) = trigger_action(ShellTrigger::GlobalHotkey, mode) {
+                    if let Some(action) =
+                        trigger_action(ShellTrigger::GlobalHotkey, mode, minimized)
+                    {
                         match action {
                             ShellAction::Restore => events.restore = true,
                             ShellAction::Quit => events.quit = true,
@@ -527,7 +552,7 @@ mod platform {
             false
         }
 
-        pub fn poll(&mut self, _mode: WindowMode) -> ShellEvents {
+        pub fn poll(&mut self, _mode: WindowMode, _minimized: bool) -> ShellEvents {
             ShellEvents::default()
         }
 
@@ -563,30 +588,46 @@ mod tests {
         assert!(WindowMode::Sill.tray_click_restores());
         assert!(WindowMode::Tray.tray_click_restores());
         assert_eq!(
-            trigger_action(ShellTrigger::TrayClick, WindowMode::Main),
+            trigger_action(ShellTrigger::TrayClick, WindowMode::Main, false),
             None
         );
         for mode in [WindowMode::Floating, WindowMode::Sill, WindowMode::Tray] {
             assert_eq!(
-                trigger_action(ShellTrigger::TrayClick, mode),
+                trigger_action(ShellTrigger::TrayClick, mode, false),
                 Some(ShellAction::Restore)
             );
         }
     }
 
     #[test]
-    fn global_shortcut_only_acts_on_the_two_visible_compact_surfaces() {
+    fn tray_click_restores_a_minimized_main_window_but_not_a_visible_one() {
         assert_eq!(
-            trigger_action(ShellTrigger::GlobalHotkey, WindowMode::Main),
+            trigger_action(ShellTrigger::TrayClick, WindowMode::Main, true),
+            Some(ShellAction::Restore)
+        );
+        assert_eq!(
+            trigger_action(ShellTrigger::TrayClick, WindowMode::Main, false),
             None
         );
         assert_eq!(
-            trigger_action(ShellTrigger::GlobalHotkey, WindowMode::Tray),
+            trigger_action(ShellTrigger::TrayRestore, WindowMode::Main, true),
+            Some(ShellAction::Restore)
+        );
+    }
+
+    #[test]
+    fn global_shortcut_only_acts_on_the_two_visible_compact_surfaces() {
+        assert_eq!(
+            trigger_action(ShellTrigger::GlobalHotkey, WindowMode::Main, false),
+            None
+        );
+        assert_eq!(
+            trigger_action(ShellTrigger::GlobalHotkey, WindowMode::Tray, false),
             None
         );
         for mode in [WindowMode::Floating, WindowMode::Sill] {
             assert_eq!(
-                trigger_action(ShellTrigger::GlobalHotkey, mode),
+                trigger_action(ShellTrigger::GlobalHotkey, mode, false),
                 Some(ShellAction::Restore)
             );
         }
@@ -601,17 +642,17 @@ mod tests {
             WindowMode::Tray,
         ] {
             assert_eq!(
-                trigger_action(ShellTrigger::TrayRestore, mode),
+                trigger_action(ShellTrigger::TrayRestore, mode, false),
                 Some(ShellAction::Restore)
             );
             assert_eq!(
-                trigger_action(ShellTrigger::TrayQuit, mode),
+                trigger_action(ShellTrigger::TrayQuit, mode, false),
                 Some(ShellAction::Quit)
             );
         }
         let mut dialog = CloseDialog::default();
         assert_eq!(
-            trigger_action(ShellTrigger::TrayQuit, WindowMode::Main),
+            trigger_action(ShellTrigger::TrayQuit, WindowMode::Main, false),
             Some(ShellAction::Quit)
         );
         assert!(!dialog.is_open());
@@ -695,6 +736,32 @@ mod tests {
         assert!(dialog.escape());
         assert!(!dialog.is_open());
         assert_eq!(dialog.focus(), CloseDialog::FOCUS_CANCEL);
+    }
+
+    #[test]
+    fn failure_sentence_names_the_attempted_choice() {
+        let mut dialog = CloseDialog::default();
+        dialog.open();
+        assert!(dialog.begin(CloseChoice::Tray));
+        dialog.fail("托盘不可用");
+        assert_eq!(
+            dialog.problem_text().as_deref(),
+            Some("托盘不可用 没有收进托盘，声音保持原样。")
+        );
+        assert!(dialog.begin(CloseChoice::Sill));
+        dialog.fail("书库还是空的");
+        assert_eq!(
+            dialog.problem_text().as_deref(),
+            Some("书库还是空的 窗台没有打开，声音保持原样。")
+        );
+        // Another open attempt clears the old choice before the next failure.
+        dialog.succeed();
+        dialog.open();
+        dialog.fail("未选择");
+        assert_eq!(
+            dialog.problem_text().as_deref(),
+            Some("未选择 没有退出，声音保持原样。")
+        );
     }
 
     #[test]

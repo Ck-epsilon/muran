@@ -67,8 +67,43 @@ pub enum LibraryMessage {
 const RECEPTION_EMPTY_BODY: &str = "从右侧粘贴作品地址开始。";
 const RECEPTION_INPUT_LABEL: &str = "作品地址";
 const RECEPTION_PLACEHOLDER: &str = "粘贴地址…";
-const RECEPTION_NEUTRAL_ERROR: &str = "这次没能完成，请检查后稍后再试。";
+const RECEPTION_NEUTRAL_ERROR: &str = "这次没能完成。请检查聆听文件夹后稍后再试。";
 const RECEPTION_RESELECT_ERROR: &str = "请重新选择音频：这份作品的目录已经和刚才不一样了。";
+const RECEPTION_RESELECT_COPY: &str =
+    "这份作品的音频目录已经和刚才不一样了。请点「返回修改」，再点「查看内容」重新选择音频。";
+const RECEPTION_NETWORK_ERROR: &str = "网络或来源服务器暂时不可用。请检查网络连接后再试一次。";
+const RECEPTION_BUSY_ERROR: &str =
+    "有文件正被其他程序占用，或当前账户没有写入权限。请关闭占用程序、检查聆听文件夹权限后再试。";
+const RECEPTION_DISK_ERROR: &str =
+    "没能写入本机磁盘。请确认聆听文件夹所在磁盘还有足够空间且可写，然后再试。";
+const RECEPTION_SIZE_ERROR: &str =
+    "文件的大小或版本与目录记录不一致。请点「返回修改」，再点「查看内容」重新核对后再收；如果反复出现，可能是来源文件正在更新。";
+const RECEPTION_CLEANUP_ERROR: &str =
+    "收件已经结束，但暂存文件还没清理干净。请关闭占用这些文件的程序后点「重试清理」；如果仍失败，可以稍后再试。";
+const RECEPTION_ORGANIZE_ERROR: &str =
+    "文件已经收齐，但还没能整理进馆藏。请确认聆听文件夹可写、没有同名冲突后再试。";
+const RECEPTION_FOLDER_ERROR: &str =
+    "聆听文件夹现在打不开。请先重新选择或更换聆听文件夹，再试一次。";
+const RECEPTION_CARD_BUSY_ERROR: &str =
+    "收件台还有记录。请先在收件台处理完卡片并关闭，再更换聆听文件夹。";
+const RECEPTION_SOURCE_ERROR: &str =
+    "来源里没有找到这部作品可收的内容，可能地址有误或作品已经下架。请检查地址后再试。";
+/// Every copy the receiver can show after screening. They are deliberately
+/// source-, path- and id-free; re-screening one of them must be a no-op
+/// because callers store screened text and may screen it again while drawing.
+const RECEPTION_SAFE_COPIES: [&str; 11] = [
+    RECEPTION_NEUTRAL_ERROR,
+    RECEPTION_RESELECT_COPY,
+    RECEPTION_NETWORK_ERROR,
+    RECEPTION_BUSY_ERROR,
+    RECEPTION_DISK_ERROR,
+    RECEPTION_SIZE_ERROR,
+    RECEPTION_CLEANUP_ERROR,
+    RECEPTION_ORGANIZE_ERROR,
+    RECEPTION_FOLDER_ERROR,
+    RECEPTION_CARD_BUSY_ERROR,
+    RECEPTION_SOURCE_ERROR,
+];
 const UNNAMED_WORK: &str = "未命名作品";
 const TRANSFER_LOCAL_FILE_NOTICE: &str = "收件台只认 asmr.one 的作品地址，不收本地文件。";
 const TRANSFER_NOT_INBOX_NOTICE: &str = "请先打开收件台，再把作品地址拖进来。";
@@ -290,16 +325,153 @@ fn consume_note_submit_shortcut(ui: &mut Ui, response: &Response) -> bool {
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
 }
 
-/// The shared receiver and its older shell have their own diagnostic copy.
-/// Do not pass that raw copy through the hidden native entrance: action
-/// failures all get one useful, source-independent recovery sentence. The
-/// only exception is the exact, backend-typed reselect request; arbitrary
-/// diagnostics that merely share its prefix are not trusted user copy.
-fn reception_error(detail: String) -> String {
-    if detail == RECEPTION_RESELECT_ERROR {
-        return detail;
+/// A safe, actionable classification of a receiver diagnostic. Raw backend
+/// errors can name local paths, catalogue ids or the hidden source, so they
+/// never reach the canvas; only one of these categories does. The categories
+/// are what the user needs in order to act (or to know that retrying is
+/// pointless until they do).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceptionFailure {
+    Reselect,
+    Network,
+    BusyOrPermission,
+    DiskWrite,
+    SizeOrVersion,
+    Cleanup,
+    Organize,
+    Folder,
+    CardBusy,
+    Source,
+    Unknown,
+}
+
+/// Classify a raw backend diagnostic from the transfer, catalogue or folder
+/// layer. Matching is by meaning-bearing words of the app's own Chinese
+/// diagnostics, never by raw names or ids; anything unrecognised stays
+/// neutral. The exact terminal-cleanup marker wins only for the terminal
+/// cleanup sentences, so an old-parts lock during a resumable transfer keeps
+/// its "close the program holding the file, then continue" meaning.
+fn classify_reception_failure(detail: &str) -> ReceptionFailure {
+    let text = detail.trim();
+    if text == RECEPTION_RESELECT_ERROR {
+        return ReceptionFailure::Reselect;
     }
-    RECEPTION_NEUTRAL_ERROR.to_owned()
+    if text.contains("收件台还有") || text.contains("先等收件入馆") {
+        return ReceptionFailure::CardBusy;
+    }
+    if text.contains("聆听文件夹")
+        && (text.contains("打不开") || text.contains("先选一个") || text.contains("重新选择"))
+        || text.contains("先选一个聆听文件夹")
+        || text.contains("先选一个地方安放音乐")
+    {
+        return ReceptionFailure::Folder;
+    }
+    if text.contains("重试清理")
+        || text.contains("暂存没能清")
+        || text.contains("暂存还没清")
+        || text.contains("暂存没清")
+        || text.contains("清掉未收完的暂存")
+        || text.contains("没能清掉这件收件")
+        || text.contains("临时文件仍没清")
+        || text.contains("临时文件没有清")
+        || text.contains("临时文件还没清")
+        || text.contains("临时文件没清")
+    {
+        return ReceptionFailure::Cleanup;
+    }
+    if text.contains("旧版本临时分段") || text.contains("旧临时文件") || text.contains("旧的分片")
+    {
+        return ReceptionFailure::BusyOrPermission;
+    }
+    if text.contains("整理") || text.contains("曲库") || text.contains("放进") {
+        return ReceptionFailure::Organize;
+    }
+    if text.contains("公开目录里没有这部作品")
+        || text.contains("没有被公开目录接受")
+        || text.contains("作品目录里")
+        || text.contains("没有可选音频")
+        || text.contains("没有可下载音轨")
+    {
+        return ReceptionFailure::Source;
+    }
+    if text.contains("大小")
+        || text.contains("长度不对")
+        || text.contains("不一致")
+        || text.contains("发生了变化")
+        || text.contains("更新了")
+        || text.contains("版本")
+        || text.contains("校验")
+        || text.contains("没有通过检查")
+        || text.contains("错位")
+        || text.contains("文件信息")
+    {
+        return ReceptionFailure::SizeOrVersion;
+    }
+    if text.contains("占用")
+        || text.contains("拒绝访问")
+        || text.contains("权限")
+        || text.contains("正在使用")
+        || text.contains("另一个程序")
+        || text.contains("另一程序")
+        || text.contains("删不掉")
+        || text.contains("无法删除")
+    {
+        return ReceptionFailure::BusyOrPermission;
+    }
+    if text.contains("磁盘")
+        || text.contains("空间不足")
+        || text.contains("没有足够的空间")
+        || text.contains("没能写入")
+        || text.contains("没能保存")
+        || text.contains("写到磁盘")
+        || text.contains("没能记下")
+        || text.contains("没能准备")
+        || text.contains("没有准备好")
+        || text.contains("没能作废")
+    {
+        return ReceptionFailure::DiskWrite;
+    }
+    if text.contains("服务器")
+        || text.contains("网络")
+        || text.contains("连接")
+        || text.contains("超时")
+        || text.contains("响应")
+        || text.contains("请求")
+        || text.contains("没有收到回答")
+        || text.contains("读不懂")
+        || text.contains("通道")
+        || text.contains("读到")
+        || text.contains("目录服务")
+    {
+        return ReceptionFailure::Network;
+    }
+    ReceptionFailure::Unknown
+}
+
+/// The shared receiver and its older shell have their own diagnostic copy.
+/// Do not pass that raw copy through the hidden native entrance: every
+/// failure is replaced by one safe, source-independent sentence that still
+/// tells the user which kind of problem they are facing. The sentences never
+/// contain paths, the hidden source or internal work ids. Screening is
+/// idempotent so already-screened copy can be stored and drawn again.
+pub(crate) fn reception_error(detail: String) -> String {
+    let text = detail.trim();
+    if RECEPTION_SAFE_COPIES.contains(&text) {
+        return text.to_owned();
+    }
+    match classify_reception_failure(text) {
+        ReceptionFailure::Reselect => RECEPTION_RESELECT_COPY.to_owned(),
+        ReceptionFailure::Network => RECEPTION_NETWORK_ERROR.to_owned(),
+        ReceptionFailure::BusyOrPermission => RECEPTION_BUSY_ERROR.to_owned(),
+        ReceptionFailure::DiskWrite => RECEPTION_DISK_ERROR.to_owned(),
+        ReceptionFailure::SizeOrVersion => RECEPTION_SIZE_ERROR.to_owned(),
+        ReceptionFailure::Cleanup => RECEPTION_CLEANUP_ERROR.to_owned(),
+        ReceptionFailure::Organize => RECEPTION_ORGANIZE_ERROR.to_owned(),
+        ReceptionFailure::Folder => RECEPTION_FOLDER_ERROR.to_owned(),
+        ReceptionFailure::CardBusy => RECEPTION_CARD_BUSY_ERROR.to_owned(),
+        ReceptionFailure::Source => RECEPTION_SOURCE_ERROR.to_owned(),
+        ReceptionFailure::Unknown => RECEPTION_NEUTRAL_ERROR.to_owned(),
+    }
 }
 
 /// Only a failed transfer or a terminal card with a cleanup problem owns the
@@ -307,8 +479,11 @@ fn reception_error(detail: String) -> String {
 /// legacy manifest left a diagnostic in its `error` slot, it must not turn
 /// the paused card red. Diagnostics from failed workers can contain local
 /// paths or catalogue ids, so they pass through `reception_error` before the
-/// canvas ever sees them; a failed card with no detail still gets that safe
-/// recovery sentence instead of silently losing its failure treatment.
+/// canvas ever sees them; a failed card with no detail still gets a safe
+/// recovery sentence instead of silently losing its failure treatment. A
+/// terminal card (`done` or `cancelled`) only carries an error when its
+/// staging cleanup failed, so it always gets the coherent cleanup copy — the
+/// card label and the sentence below it describe the same terminal state.
 fn reception_task_problem(task: &TransferView) -> Option<String> {
     match task.status.as_str() {
         "failed" => Some(task.error.as_deref().map_or_else(
@@ -318,7 +493,7 @@ fn reception_task_problem(task: &TransferView) -> Option<String> {
         "done" | "cancelled" => task
             .error
             .as_deref()
-            .map(|detail| reception_error(detail.to_owned())),
+            .map(|_| RECEPTION_CLEANUP_ERROR.to_owned()),
         _ => None,
     }
 }
@@ -462,6 +637,248 @@ fn coverage_message(chosen: &str, options: &[TransferOptionView]) -> String {
     )
 }
 
+/// A wrapped paragraph bounded to `max_rows`, with an ellipsis when it does
+/// not fit. Details that sit inside a fixed-height card use this instead of an
+/// unbounded paragraph so a long title can never push the controls out.
+fn paragraph_limited(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+    max_rows: usize,
+) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = max_rows.max(1);
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    let height = galley.size().y;
+    painter.galley(pos, galley, color);
+    height
+}
+
+/// A painted (self-drawn) focus ring, matching the widget family's 1.5 pt
+/// bright copper outside stroke. Drawn only when the row owns keyboard focus.
+fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: f32) {
+    painter.rect_stroke(
+        rect.expand(2.0),
+        radius + 2.0,
+        Stroke::new(1.5, theme::COPPER_BRIGHT),
+        StrokeKind::Outside,
+    );
+}
+
+/// Keyboard activation for a focused self-drawn row. Pointer clicks still
+/// arrive through `Response::clicked`; a focused row answers Enter and (by
+/// default) Space like a button or checkbox.
+fn row_keyboard_activated(ui: &Ui, response: &Response, enter_only: bool) -> bool {
+    response.has_focus()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Enter)
+                || (!enter_only && input.key_pressed(egui::Key::Space))
+        })
+}
+
+/// When Tab moves focus to a row inside a scroll area, bring it into view.
+/// Pointer focus is deliberately excluded so clicking a visible row never
+/// makes the list jump.
+fn keep_focus_visible(response: &Response) {
+    if response.has_focus()
+        && matches!(
+            response.focused_via(),
+            Some(egui::FocusDirection::Next | egui::FocusDirection::Previous)
+        )
+    {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+}
+
+/// Vertical plan of the receiver inspection panel, relative to the panel's
+/// top edge. Both the compact minimum-window layout and the regular layout
+/// reserve one fixed line for the (single-line) error and a bounded block for
+/// the footer, so the scrolling option list always ends above both: the list
+/// can never paint over the coverage sentence or the action buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InspectionGeometry {
+    compact: bool,
+    title_font: f32,
+    title_y: f32,
+    summary_y: f32,
+    heading_y: f32,
+    options_top: f32,
+    options_bottom: f32,
+    error_y: f32,
+    guard_y: f32,
+    buttons_y: f32,
+}
+
+fn inspection_panel_top(bottom: f32) -> f32 {
+    // The small-window panel starts directly below the page title so the
+    // options and the fixed footer both fit at 720x500.
+    if bottom < 700.0 {
+        150.0
+    } else {
+        212.0
+    }
+}
+
+fn inspection_geometry(compact: bool, panel_height: f32, title_h: f32) -> InspectionGeometry {
+    if compact {
+        let title_y = 12.0;
+        let summary_y = title_y + title_h + 3.0;
+        let heading_y = summary_y + 20.0;
+        let options_top = heading_y + 22.0;
+        let buttons_y = panel_height - 52.0;
+        let guard_y = buttons_y - 38.0;
+        // Two 11 pt lines: a safe recovery sentence can wrap twice at the
+        // minimum window without ever reaching the coverage sentence below.
+        let error_y = guard_y - 38.0;
+        let options_bottom = error_y - 8.0;
+        InspectionGeometry {
+            compact,
+            title_font: 22.0,
+            title_y,
+            summary_y,
+            heading_y,
+            options_top,
+            options_bottom,
+            error_y,
+            guard_y,
+            buttons_y,
+        }
+    } else {
+        let title_y = 28.0;
+        let summary_y = title_y + title_h + 5.0;
+        let heading_y = summary_y + 40.0;
+        let options_top = heading_y + 29.0;
+        let buttons_y = panel_height - 60.0;
+        let guard_y = buttons_y - 45.0;
+        let error_y = guard_y - 40.0;
+        let options_bottom = error_y - 10.0;
+        InspectionGeometry {
+            compact,
+            title_font: 29.0,
+            title_y,
+            summary_y,
+            heading_y,
+            options_top,
+            options_bottom,
+            error_y,
+            guard_y,
+            buttons_y,
+        }
+    }
+}
+
+/// Width budget of a receiver task card. At the supported minimum window the
+/// list column is only ~246 px wide; reserving the large percentage readout
+/// beside the title used to leave roughly 80 px for the work title. In the
+/// narrow layout the title takes the whole first line and the percentage
+/// joins the size readout on the status line instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InboxCardMetrics {
+    narrow: bool,
+    title_w: f32,
+    detail_w: f32,
+}
+
+const INBOX_CARD_PERCENT_RESERVE: f32 = 60.0;
+
+fn inbox_card_metrics(width: f32) -> InboxCardMetrics {
+    let full_title_w = (width - 46.0 - 22.0).max(80.0);
+    let wide_title_w = (width - 46.0 - 22.0 - INBOX_CARD_PERCENT_RESERVE - 8.0).max(120.0);
+    let narrow = wide_title_w < 190.0;
+    InboxCardMetrics {
+        narrow,
+        title_w: if narrow { full_title_w } else { wide_title_w },
+        detail_w: (width - 44.0).max(80.0),
+    }
+}
+
+/// The subtitle modal is a fixed 570x558 canvas, taller than a 720x500
+/// window. Its canvas is placed in a vertical ScrollArea whose viewport is
+/// capped to the height the window can actually show (frame padding and an
+/// outer gap reserved on both sides). At 500 px this leaves enough room for
+/// the header and lets the rhythm controls be reached by scrolling.
+const SUBTITLE_MODAL_WIDTH: f32 = 570.0;
+const SUBTITLE_MODAL_HEIGHT: f32 = 558.0;
+const MODAL_INNER_MARGIN: f32 = 24.0;
+const MODAL_SCREEN_GAP: f32 = 14.0;
+
+fn subtitle_modal_viewport_height(screen_height: f32) -> f32 {
+    let available = screen_height - 2.0 * (MODAL_INNER_MARGIN + MODAL_SCREEN_GAP);
+    SUBTITLE_MODAL_HEIGHT.min(available.max(120.0))
+}
+
+/// Copy for the library's destructive action. The action deletes the whole
+/// work folder permanently, including files that are not shown in the
+/// library, and does not use the Recycle Bin. The entry point, confirmation
+/// and outcome notice say the same thing in the same words.
+const DELETE_WORK_TITLE: &str = "永久删除这部作品？";
+const DELETE_WORK_WARNING: &str = "会永久删除整部作品文件夹（含音频、封面、字幕、随附资料，以及文件夹里没有显示在馆藏中的其他文件），不进回收站，无法恢复。其他作品不受影响。";
+const DELETE_WORK_CONFIRM: &str = "永久删除";
+const DELETE_WORK_CANCEL: &str = "取消";
+const DELETE_WORK_DONE_NOTICE: &str = "作品文件夹已永久删除。";
+const ROOT_WORK_DELETE_ACTION: &str = "根目录作品不可在这里删除";
+const ROOT_WORK_DELETE_TOOLTIP: &str = "整个聆听文件夹本身也是一部作品，不能当成普通作品删除。请把作品放进单独的子文件夹，或在系统文件管理器中处理它。";
+
+fn delete_work_label(busy: bool) -> &'static str {
+    if busy {
+        "正在删除…"
+    } else {
+        "永久删除…"
+    }
+}
+
+fn normalised_folder_key(value: &str) -> String {
+    let trimmed = value.trim().trim_end_matches(['\\', '/']);
+    let unified = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    unified.replace('/', "\\").to_lowercase()
+}
+
+/// The library presents a folder that holds audio directly at the root as a
+/// work whose directory is the listening root itself. The runtime refuses to
+/// delete that folder as an ordinary work, so the page must not offer the
+/// action (and must say why).
+fn is_root_work(work_directory: &str, library_root: &str) -> bool {
+    !library_root.trim().is_empty()
+        && !work_directory.trim().is_empty()
+        && normalised_folder_key(work_directory) == normalised_folder_key(library_root)
+}
+
+/// Copy for the two genuinely different "no works" states. A chosen folder
+/// whose library is empty is not the same as never having chosen a folder;
+/// the former shows its path and the rescan / change / Open Scores actions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EmptyLibraryCopy {
+    title: &'static str,
+    body: &'static str,
+    has_root: bool,
+}
+
+fn empty_library_copy(root: Option<&str>) -> EmptyLibraryCopy {
+    match root {
+        Some(_) => EmptyLibraryCopy {
+            title: "这里还没有作品",
+            body: "里面还没有可播放的音频。放入音乐后重新扫描，或从开放古典下载。",
+            has_root: true,
+        },
+        None => EmptyLibraryCopy {
+            title: "尚未选择文件夹",
+            body: "选一个存音乐的文件夹，原文件不会被移动。",
+            has_root: false,
+        },
+    }
+}
+
 const INBOX_OPTION_ROW_HEIGHT: f32 = 68.0;
 const INBOX_OPTION_GAP: f32 = 7.0;
 
@@ -513,6 +930,9 @@ fn inbox_option_row(
         ),
         StrokeKind::Inside,
     );
+    if resp.has_focus() && !planning {
+        paint_focus_ring(painter, row, 10.0);
+    }
     let check = Rect::from_center_size(
         Pos2::new(row.left() + 25.0, row.center().y),
         Vec2::splat(17.0),
@@ -625,7 +1045,16 @@ fn inbox_option_row(
             theme::COPPER,
         );
     }
-    resp.clicked() && !planning
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            !planning,
+            chosen,
+            format!("{}，{}", option.label, extra),
+        )
+    });
+    keep_focus_visible(&resp);
+    !planning && (resp.clicked() || row_keyboard_activated(ui, &resp, false))
 }
 
 fn folder_change_notice(previous: Option<&str>, next: Option<&str>) -> &'static str {
@@ -775,6 +1204,16 @@ mod tests {
     use super::*;
     use crate::backend::download::{TransferExtrasView, TransferOptionView};
     use std::path::PathBuf;
+
+    fn has_copper_focus_ring(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => {
+                rect.stroke.color == theme::COPPER_BRIGHT && (rect.stroke.width - 1.5).abs() < 0.01
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(has_copper_focus_ring),
+            _ => false,
+        }
+    }
 
     #[test]
     fn minimum_viewport_keeps_scores_hero_text_beside_the_browse_column() {
@@ -1016,13 +1455,28 @@ mod tests {
                 "ui copy revealed the hidden source: {copy}"
             );
         }
+        for copy in RECEPTION_SAFE_COPIES {
+            let lower = copy.to_ascii_lowercase();
+            assert!(
+                !lower.contains("asmr")
+                    && !lower.contains("rj")
+                    && !lower.contains("e:\\")
+                    && !lower.contains("incoming")
+                    && !lower.contains("parts")
+                    && !lower.contains("manifest"),
+                "a screened recovery sentence must not carry source, path or ids: {copy}"
+            );
+        }
         let actual_input_error = crate::backend::download::inspect_work(
             std::path::Path::new("."),
             "https://example.test/not-a-work",
         )
         .unwrap_err();
         let screened = reception_error(actual_input_error);
-        assert_eq!(screened, RECEPTION_NEUTRAL_ERROR);
+        assert!(
+            RECEPTION_SAFE_COPIES.contains(&screened.as_str()),
+            "every screened diagnostic must be one of the safe sentences: {screened}"
+        );
         let lower = screened.to_ascii_lowercase();
         assert!(!lower.contains("asmr") && !lower.contains(&prefix.to_ascii_lowercase()));
         let ordinary = "目录里目前没有可收的内容。".to_owned();
@@ -1034,7 +1488,7 @@ mod tests {
         let stale = "请重新选择音频：这份作品的目录已经和刚才不一样了。";
         assert_eq!(
             reception_error(stale.to_owned()),
-            stale,
+            RECEPTION_RESELECT_COPY,
             "a changed catalogue asks for a fresh choice without exposing its ids"
         );
     }
@@ -1083,7 +1537,10 @@ mod tests {
             format!("没能写入收件临时文件：拒绝访问 E:\\music\\incoming\\{work_id}\\parts\\0.part");
         let failed = task("failed", Some(&raw_failure));
         let copy = reception_task_problem(&failed).expect("a real failure must stay an error");
-        assert_eq!(copy, RECEPTION_NEUTRAL_ERROR);
+        assert_eq!(
+            copy, RECEPTION_BUSY_ERROR,
+            "a refused write names the occupancy/permission category, not a neutral retry"
+        );
         assert!(
             !copy.contains("01717220")
                 && !copy
@@ -1103,19 +1560,310 @@ mod tests {
             format!("请重新选择音频：拒绝访问 E:\\music\\incoming\\{work_id}\\manifest.json");
         assert_eq!(
             reception_task_problem(&task("failed", Some(&prefixed_path))),
-            Some(RECEPTION_NEUTRAL_ERROR.to_owned()),
+            Some(RECEPTION_BUSY_ERROR.to_owned()),
             "sharing the reselect prefix must not let a raw path bypass screening"
         );
         assert_eq!(
             reception_task_problem(&task("done", Some("作品已经入馆，但临时文件还没清干净。"))),
-            Some(RECEPTION_NEUTRAL_ERROR.to_owned()),
-            "terminal cleanup warnings keep their existing error treatment"
+            Some(RECEPTION_CLEANUP_ERROR.to_owned()),
+            "an entered work with leftover staging gets the coherent cleanup sentence"
         );
         assert_eq!(
             reception_task_problem(&task("cancelled", Some("收件已经取消，但暂存还没清干净。"))),
-            Some(RECEPTION_NEUTRAL_ERROR.to_owned()),
-            "a cancelled card's cleanup warning stays visible"
+            Some(RECEPTION_CLEANUP_ERROR.to_owned()),
+            "a cancelled card's cleanup warning stays visible and matches its label"
         );
+    }
+
+    #[test]
+    fn reception_errors_are_classified_into_actionable_safe_copy() {
+        let prefix = format!("{}{}", "R", "J");
+        let cases: [(&str, &str); 9] = [
+            (
+                "文件和目录里记录的大小不再一致，请重新拖入作品后再收。",
+                RECEPTION_SIZE_ERROR,
+            ),
+            (
+                "这个文件的旧版本临时分段没能清干净（拒绝访问 E:\\music\\RJ01717220\\x）。关闭占用程序后再点「接着收」。",
+                RECEPTION_BUSY_ERROR,
+            ),
+            (
+                "没能写入收件临时文件：磁盘空间不足 E:\\music\\incoming\\x",
+                RECEPTION_DISK_ERROR,
+            ),
+            (
+                "没能读到 asmr.one 的公开目录（目录服务响应超时）。请检查网络后再拖一次。",
+                RECEPTION_NETWORK_ERROR,
+            ),
+            (
+                "收件已经取消，但没能清掉未收完的暂存：拒绝访问 E:\\music\\x。可以点「重试清理」。",
+                RECEPTION_CLEANUP_ERROR,
+            ),
+            (RECEPTION_RESELECT_ERROR, RECEPTION_RESELECT_COPY),
+            (
+                "文件已经收齐，但还没整理好：没能写入作品标题（拒绝访问 E:\\music\\x）。已收下的文件仍在原处；点「再试一次」会接着整理，不会重新下载。",
+                RECEPTION_ORGANIZE_ERROR,
+            ),
+            (
+                "目录里目前没有可收的内容。",
+                RECEPTION_NEUTRAL_ERROR,
+            ),
+            (
+                "收件台还有记录。先等收件入馆，或在收件台取消、清理并用「知道了」关闭卡片，再更换聆听文件夹。",
+                RECEPTION_CARD_BUSY_ERROR,
+            ),
+        ];
+        for (raw, expected) in cases {
+            let screened = reception_error(raw.to_owned());
+            assert_eq!(screened, expected, "raw diagnostic: {raw}");
+            let lower = screened.to_ascii_lowercase();
+            assert!(
+                !lower.contains(&prefix.to_ascii_lowercase())
+                    && !lower.contains("asmr")
+                    && !lower.contains("e:\\")
+                    && !lower.contains("incoming")
+                    && !lower.contains("manifest")
+                    && !lower.contains("parts"),
+                "screened copy leaked source, path or ids: {screened}"
+            );
+            assert!(
+                RECEPTION_SAFE_COPIES.contains(&screened.as_str()),
+                "every category maps to a shared safe sentence"
+            );
+            assert_eq!(
+                reception_error(screened.clone()),
+                screened,
+                "screening is idempotent for stored, already-screened copy"
+            );
+        }
+        for copy in RECEPTION_SAFE_COPIES {
+            assert_eq!(reception_error(copy.to_owned()), copy);
+        }
+        let folder = reception_error("聆听文件夹现在打不开。".to_owned());
+        assert_eq!(folder, RECEPTION_FOLDER_ERROR);
+        let source = reception_error("这部作品的目录里没有可选音频。".to_owned());
+        assert_eq!(source, RECEPTION_SOURCE_ERROR);
+    }
+
+    #[test]
+    fn inspection_layout_never_overlaps_options_error_guard_or_buttons() {
+        for (compact, panel_height, title_h) in [
+            (true, 330.0, 30.0),
+            (true, 330.0, 58.0),
+            (false, 528.0, 40.0),
+            (false, 528.0, 76.0),
+        ] {
+            let geo = inspection_geometry(compact, panel_height, title_h);
+            assert!(geo.options_bottom > geo.options_top);
+            assert!(
+                geo.options_bottom - geo.options_top >= INBOX_OPTION_ROW_HEIGHT,
+                "at least one complete option row must fit: {geo:?}"
+            );
+            assert!(geo.options_bottom <= geo.error_y - 8.0 + 0.01);
+            assert!(
+                geo.error_y + 32.0 <= geo.guard_y + 0.01,
+                "two wrapped error lines must not reach the coverage sentence: {geo:?}"
+            );
+            assert!(geo.guard_y + 30.0 <= geo.buttons_y + 0.01);
+            assert!(geo.buttons_y + 40.0 <= panel_height - 8.0);
+            assert!(geo.options_top >= geo.heading_y + 22.0 - 0.01);
+        }
+        assert_eq!(inspection_panel_top(500.0), 150.0);
+        assert_eq!(inspection_panel_top(760.0), 212.0);
+    }
+
+    #[test]
+    fn inbox_cards_keep_long_titles_readable_and_wrap_problem_details() {
+        let narrow = inbox_card_metrics(246.0);
+        assert!(narrow.narrow);
+        assert!(
+            narrow.title_w >= 170.0,
+            "the narrow card title must not collapse to ~80 px: {narrow:?}"
+        );
+        assert_eq!(narrow.detail_w, 202.0);
+        let wide = inbox_card_metrics(430.0);
+        assert!(!wide.narrow);
+        assert!(wide.title_w >= 200.0);
+        assert_eq!(wide.detail_w, 386.0);
+        assert!(inbox_card_metrics(0.0).title_w >= 80.0);
+    }
+
+    #[test]
+    fn subtitle_modal_viewport_scrolls_to_the_rhythm_controls_at_720x500() {
+        let viewport_h = subtitle_modal_viewport_height(500.0);
+        assert!(viewport_h < SUBTITLE_MODAL_HEIGHT);
+        assert!(viewport_h >= 300.0);
+        assert!(viewport_h + 2.0 * (MODAL_INNER_MARGIN + MODAL_SCREEN_GAP) <= 500.0);
+        assert_eq!(subtitle_modal_viewport_height(900.0), SUBTITLE_MODAL_HEIGHT);
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let draw = |offset: f32| -> (Rect, Rect) {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0)));
+            let mut seen = None;
+            let output = ctx.run_ui(input, |ui| {
+                let viewport = Rect::from_min_size(
+                    Pos2::new(48.0, MODAL_INNER_MARGIN + MODAL_SCREEN_GAP),
+                    Vec2::new(SUBTITLE_MODAL_WIDTH, viewport_h),
+                );
+                let mut body = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(viewport)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("subtitle-modal-body-scroll-test")
+                    .auto_shrink([false, false])
+                    .max_height(viewport_h)
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .vertical_scroll_offset(offset)
+                    .show(&mut body, |ui| {
+                        let (canvas, _) = ui.allocate_exact_size(
+                            Vec2::new(SUBTITLE_MODAL_WIDTH, SUBTITLE_MODAL_HEIGHT),
+                            Sense::hover(),
+                        );
+                        // The rhythm nudges live at the bottom of the 558 px
+                        // canvas, around y+464..y+532.
+                        let rhythm = Rect::from_min_size(
+                            Pos2::new(canvas.left(), canvas.top() + 464.0),
+                            Vec2::new(240.0, 68.0),
+                        );
+                        let clip = ui.clip_rect();
+                        ui.painter().rect_filled(rhythm, 8.0, theme::COPPER_BRIGHT);
+                        seen = Some((rhythm, clip));
+                    });
+            });
+            output.drop_without_applying_deltas();
+            seen.expect("the subtitle canvas laid out")
+        };
+        let (rhythm_top, clip_top) = draw(0.0);
+        assert!(
+            !clip_top.contains_rect(rhythm_top),
+            "the rhythm controls start below the visible 424 px body: {rhythm_top:?} vs {clip_top:?}"
+        );
+        let (rhythm_scrolled, clip_scrolled) = draw(SUBTITLE_MODAL_HEIGHT - viewport_h);
+        assert!(
+            clip_scrolled.contains_rect(rhythm_scrolled),
+            "scrolling the modal body must reach the rhythm controls: {rhythm_scrolled:?} vs {clip_scrolled:?}"
+        );
+    }
+
+    #[test]
+    fn self_drawn_rows_paint_a_focus_ring_and_publish_widget_info() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let option = TransferOptionView {
+            id: "opt-focus".into(),
+            label: "无损".into(),
+            format: "FLAC".into(),
+            file_count: 2,
+            total_bytes: 100,
+            extras: TransferExtrasView {
+                images: 0,
+                subtitles: 0,
+                documents: 0,
+                total_bytes: 0,
+                skipped_subtitles: Vec::new(),
+            },
+        };
+        let viewport = Rect::from_min_size(Pos2::new(24.0, 32.0), Vec2::new(360.0, 90.0));
+        let mut row_id: Option<egui::Id> = None;
+        let run = |ctx: &egui::Context, row_id: &mut Option<egui::Id>, request: bool| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0)));
+            input.focused = true;
+            ctx.run_ui(input, |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(viewport)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("focus-option-test")
+                    .auto_shrink([false, false])
+                    .show(&mut child, |ui| {
+                        ui.set_width(viewport.width());
+                        let id = ui.scope_id().with(("inbox-option", option.id.as_str()));
+                        *row_id = Some(id);
+                        if request {
+                            // Requesting focus during the pass is what makes
+                            // this frame a "gained focus" frame for egui.
+                            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+                        }
+                        let _ = inbox_option_row(ui, &option, true, true, false, viewport.width());
+                    });
+            })
+        };
+        let first = run(&ctx, &mut row_id, false);
+        first.drop_without_applying_deltas();
+        let id = row_id.expect("row id captured");
+        let second = run(&ctx, &mut row_id, true);
+        assert!(
+            ctx.memory(|memory| memory.has_focus(id)),
+            "the option row must be reachable by keyboard focus"
+        );
+        assert!(
+            second
+                .shapes
+                .iter()
+                .any(|clipped| has_copper_focus_ring(&clipped.shape)),
+            "a focused self-drawn option row must paint the bright copper focus ring"
+        );
+        let info = second
+            .platform_output
+            .events
+            .iter()
+            .find_map(|event| match event {
+                egui::output::OutputEvent::FocusGained(info) => Some(info),
+                _ => None,
+            });
+        let info = info.expect("focusing the row must publish its widget info to assistive tech");
+        assert_eq!(info.role, egui::Role::CheckBox);
+        assert_eq!(info.selected, Some(true));
+        assert!(
+            info.label
+                .as_deref()
+                .is_some_and(|label| label.contains("无损")),
+            "widget info names the option: {:?}",
+            info.label
+        );
+        let final_output = run(&ctx, &mut row_id, false);
+        final_output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn delete_copy_root_guard_and_empty_library_states_are_coherent() {
+        assert!(DELETE_WORK_WARNING.contains("永久删除"));
+        assert!(DELETE_WORK_WARNING.contains("不进回收站"));
+        assert!(DELETE_WORK_WARNING.contains("没有显示在馆藏中的其他文件"));
+        assert!(DELETE_WORK_WARNING.contains("其他作品不受影响"));
+        assert_eq!(DELETE_WORK_CONFIRM, "永久删除");
+        assert_eq!(delete_work_label(false), "永久删除…");
+        assert_eq!(delete_work_label(true), "正在删除…");
+        assert!(ROOT_WORK_DELETE_ACTION.contains("根目录"));
+        assert!(ROOT_WORK_DELETE_TOOLTIP.contains("聆听文件夹"));
+        assert!(ROOT_WORK_DELETE_TOOLTIP.contains("系统文件管理器"));
+
+        assert!(is_root_work(r"E:\music", r"E:\music"));
+        assert!(is_root_work(r"E:\music\", r"E:\music"));
+        assert!(is_root_work(r"\\?\E:\Music", r"E:\music"));
+        assert!(is_root_work("E:/MUSIC/", r"E:\music"));
+        assert!(!is_root_work(r"E:\music\work-a", r"E:\music"));
+        assert!(!is_root_work(r"E:\music", r""));
+        assert!(!is_root_work(r"C:\music", r"E:\music"));
+
+        let empty_root = empty_library_copy(Some(r"E:\music"));
+        assert!(empty_root.has_root);
+        assert_eq!(empty_root.title, "这里还没有作品");
+        assert!(empty_root.body.contains("重新扫描"));
+        assert!(empty_root.body.contains("开放古典"));
+        assert_ne!(empty_root.title, "尚未选择文件夹");
+        let never_chosen = empty_library_copy(None);
+        assert!(!never_chosen.has_root);
+        assert_eq!(never_chosen.title, "尚未选择文件夹");
     }
 
     #[test]
@@ -2482,6 +3230,10 @@ pub struct PagesState {
     pub subtitle_notice: Option<String>,
     pub note_modal_error: Option<String>,
     pub delete_busy: bool,
+    /// Work id requested by a cancelled card's "再收一次" action. The inbox
+    /// consumes it on the next frame to re-inspect the same public work
+    /// without putting an internal id into the visible address field.
+    pub inbox_again: Option<String>,
     pub library_tx: Sender<LibraryMessage>,
     pub library_rx: Receiver<LibraryMessage>,
     pub art_page: usize,
@@ -2525,6 +3277,7 @@ impl PagesState {
             subtitle_notice: None,
             note_modal_error: None,
             delete_busy: false,
+            inbox_again: None,
             art_page: 0,
         }
     }
@@ -2600,7 +3353,7 @@ pub fn poll_background(app: &mut MuranApp, ctx: &egui::Context) {
                 if let Some(warning) = outcome.cleanup_warning {
                     app.error(warning);
                 } else {
-                    app.notice("作品已移出馆藏。");
+                    app.notice(DELETE_WORK_DONE_NOTICE);
                 }
             }
             LibraryMessage::Deleted(Err(error)) => {
@@ -2770,6 +3523,14 @@ pub(crate) fn library_modal(app: &mut MuranApp, ctx: &egui::Context) {
         app.pages.delete_candidate = None;
         return;
     };
+    if let Some(library) = app.snapshot.library.as_ref() {
+        if is_root_work(&work.directory, &library.root) {
+            // The runtime refuses to remove the listening root itself. Never
+            // open a destructive confirmation for an action that cannot run.
+            app.pages.delete_candidate = None;
+            return;
+        }
+    }
     let mut dismiss = false;
     let mut confirm = false;
     let frame = egui::Frame::NONE
@@ -2788,19 +3549,72 @@ pub(crate) fn library_modal(app: &mut MuranApp, ctx: &egui::Context) {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(466.0, 288.0), Sense::hover());
             let p = ui.painter().clone();
             let (x, y, w) = (rect.left(), rect.top(), rect.width());
-            p.text(Pos2::new(x, y + 24.0), Align2::LEFT_TOP, "删除这部作品？", theme::display(29.0), theme::PAPER);
+            p.text(
+                Pos2::new(x, y + 24.0),
+                Align2::LEFT_TOP,
+                DELETE_WORK_TITLE,
+                theme::display(29.0),
+                theme::PAPER,
+            );
             let title = library_title(&work);
-            let title_h = paragraph(&p, Pos2::new(x, y + 68.0), &title, theme::ui(16.0), theme::COPPER_BRIGHT, w);
+            let title_h = paragraph_limited(
+                &p,
+                Pos2::new(x, y + 68.0),
+                &title,
+                theme::ui(16.0),
+                theme::COPPER_BRIGHT,
+                w,
+                2,
+            );
             let body_y = y + 68.0 + title_h + 14.0;
-            p.rect_filled(Rect::from_min_size(Pos2::new(x, body_y), Vec2::new(w, 68.0)), 10.0, alpha(Color32::from_rgb(167, 84, 75), 0.12));
-            p.rect_stroke(Rect::from_min_size(Pos2::new(x, body_y), Vec2::new(w, 68.0)), 10.0, Stroke::new(1.0, alpha(Color32::from_rgb(219, 132, 113), 0.24)), StrokeKind::Inside);
-            let warning = "会删除整部作品文件夹（含音频、封面、字幕和随附资料），无法恢复。其他作品不受影响。";
-            paragraph(&p, Pos2::new(x + 16.0, body_y + 12.0), warning, theme::ui(12.0), Color32::from_rgb(238, 190, 174), w - 32.0);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(x, body_y), Vec2::new(w, 68.0)),
+                10.0,
+                alpha(Color32::from_rgb(167, 84, 75), 0.12),
+            );
+            p.rect_stroke(
+                Rect::from_min_size(Pos2::new(x, body_y), Vec2::new(w, 68.0)),
+                10.0,
+                Stroke::new(1.0, alpha(Color32::from_rgb(219, 132, 113), 0.24)),
+                StrokeKind::Inside,
+            );
+            paragraph(
+                &p,
+                Pos2::new(x + 16.0, body_y + 12.0),
+                DELETE_WORK_WARNING,
+                theme::ui(12.0),
+                Color32::from_rgb(238, 190, 174),
+                w - 32.0,
+            );
             let buttons_y = y + 234.0;
-            let cancel = Rect::from_min_size(Pos2::new(x + w - 218.0, buttons_y), Vec2::new(88.0, 40.0));
-            let erase = Rect::from_min_size(Pos2::new(x + w - 120.0, buttons_y), Vec2::new(120.0, 40.0));
-            if widgets::button(ui, cancel, "delete-cancel", "取消", ButtonKind::Ghost, true).clicked() { dismiss = true; }
-            if widgets::button(ui, erase, "delete-confirm", "删除作品", ButtonKind::Danger, true).clicked() { confirm = true; }
+            let cancel =
+                Rect::from_min_size(Pos2::new(x + w - 218.0, buttons_y), Vec2::new(88.0, 40.0));
+            let erase =
+                Rect::from_min_size(Pos2::new(x + w - 120.0, buttons_y), Vec2::new(120.0, 40.0));
+            if widgets::button(
+                ui,
+                cancel,
+                "delete-cancel",
+                DELETE_WORK_CANCEL,
+                ButtonKind::Ghost,
+                true,
+            )
+            .clicked()
+            {
+                dismiss = true;
+            }
+            if widgets::button(
+                ui,
+                erase,
+                "delete-confirm",
+                DELETE_WORK_CONFIRM,
+                ButtonKind::Danger,
+                true,
+            )
+            .clicked()
+            {
+                confirm = true;
+            }
         });
     if response.should_close() || dismiss {
         app.pages.delete_candidate = None;
@@ -2812,7 +3626,7 @@ pub(crate) fn library_modal(app: &mut MuranApp, ctx: &egui::Context) {
         let id = work.id.clone();
         app.pages.delete_busy = true;
         app.pages.delete_candidate = None;
-        app.notice("正在删除作品…");
+        app.notice("正在永久删除作品文件夹…");
         let _ = std::thread::Builder::new()
             .name("muran-delete-work".into())
             .spawn(move || {
@@ -2842,498 +3656,535 @@ pub(crate) fn subtitle_modal(app: &mut MuranApp, ctx: &egui::Context) {
     });
     let sentence = app.snapshot.preferences.sentence.clone();
     let loop_state = playback.sentence_loop.clone();
-    let width = 570.0;
-    let height = 558.0;
+    let width = SUBTITLE_MODAL_WIDTH;
+    let height = SUBTITLE_MODAL_HEIGHT;
+    let viewport_height = subtitle_modal_viewport_height(ctx.content_rect().height());
     let frame = egui::Frame::NONE
         .fill(Color32::from_rgb(33, 20, 27))
         .stroke(Stroke::new(1.0, alpha(theme::COPPER, 0.40)))
         .corner_radius(18.0)
-        .inner_margin(24);
+        .inner_margin(MODAL_INNER_MARGIN as i8);
     let response = egui::Modal::new(egui::Id::new("muran-subtitle-shadowing"))
         .frame(frame)
         .backdrop_color(Color32::from_rgba_unmultiplied(8, 4, 8, 184))
         .show(ctx, |ui| {
             ui.set_width(width);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-            let p = ui.painter().clone();
-            let (x, y, w) = (rect.left(), rect.top(), rect.width());
-            p.text(
-                Pos2::new(x, y + 22.0),
-                Align2::LEFT_TOP,
-                "字幕与跟读",
-                theme::display(29.0),
-                theme::PAPER,
+            // The 570x558 canvas is taller than the supported 720x500 window.
+            // Give it a bounded viewport and let the whole modal body scroll
+            // so the rhythm controls at the bottom are always reachable.
+            let mut body = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(width, viewport_height),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            let close =
-                Rect::from_min_size(Pos2::new(x + w - 31.0, y - 2.0), Vec2::new(31.0, 31.0));
-            if widgets::icon_button(
-                ui,
-                close,
-                "subtitle-close-modal",
-                "close",
-                true,
-                false,
-                "关闭（Esc）",
-            )
-            .clicked()
-            {
-                app.pages.subtitle_open = false;
-            }
-            p.text(
-                Pos2::new(x, y + 68.0),
-                Align2::LEFT_TOP,
-                "正在听",
-                theme::ui(9.0),
-                theme::COPPER,
-            );
-            let track_title = track
-                .as_ref()
-                .map(|t| t.title.as_str())
-                .unwrap_or("还没有选中曲目");
-            widgets::clipped_text(
-                &p,
-                Pos2::new(x, y + 85.0),
-                track_title,
-                theme::ui(13.5),
-                theme::PAPER,
-                w - 30.0,
-            );
-            let cap_rect = Rect::from_min_size(Pos2::new(x, y + 111.0), Vec2::new(w, 67.0));
-            p.rect_filled(
-                cap_rect,
-                9.0,
-                Color32::from_rgba_unmultiplied(10, 6, 10, 195),
-            );
-            p.rect_stroke(
-                cap_rect,
-                9.0,
-                Stroke::new(1.0, alpha(theme::PAPER, 0.075)),
-                StrokeKind::Inside,
-            );
-            let cap_lines = playback
-                .caption
-                .as_ref()
-                .map(|c| c.lines.join("\n"))
-                .unwrap_or_default();
-            if cap_lines.trim().is_empty() {
-                p.text(
-                    cap_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "暂无字幕",
-                    theme::ui(12.5),
-                    theme::MUTED,
-                );
-            } else {
-                // Overlapping cues are merged by the runtime, so this preview
-                // can contain more rows than the old fixed 67 px box held.
-                // Give it a real vertical scroll area instead of painting over
-                // the alignment controls below; the bar appears when needed.
-                let viewport = cap_rect.shrink2(Vec2::new(12.0, 7.0));
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(viewport)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("subtitle-modal-caption-scroll")
-                    .max_height(viewport.height())
-                    .auto_shrink([false, false])
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+            egui::ScrollArea::vertical()
+                .id_salt("subtitle-modal-body-scroll")
+                .auto_shrink([false, false])
+                .max_height(viewport_height)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(&mut body, |ui| {
+                    ui.set_width(width);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                    let p = ui.painter().clone();
+                    let (x, y, w) = (rect.left(), rect.top(), rect.width());
+                    p.text(
+                        Pos2::new(x, y + 22.0),
+                        Align2::LEFT_TOP,
+                        "字幕与跟读",
+                        theme::display(29.0),
+                        theme::PAPER,
+                    );
+                    let close =
+                        Rect::from_min_size(Pos2::new(x + w - 31.0, y), Vec2::new(31.0, 31.0));
+                    if widgets::icon_button(
+                        ui,
+                        close,
+                        "subtitle-close-modal",
+                        "close",
+                        true,
+                        false,
+                        "关闭（Esc）",
                     )
-                    .show(&mut child, |ui| {
-                        let galley = ui.painter().layout(
-                            cap_lines,
-                            theme::display(18.0),
-                            theme::PAPER,
-                            viewport.width() - 10.0,
+                    .clicked()
+                    {
+                        app.pages.subtitle_open = false;
+                    }
+                    p.text(
+                        Pos2::new(x, y + 68.0),
+                        Align2::LEFT_TOP,
+                        "正在听",
+                        theme::ui(9.0),
+                        theme::COPPER,
+                    );
+                    let track_title = track
+                        .as_ref()
+                        .map(|t| t.title.as_str())
+                        .unwrap_or("还没有选中曲目");
+                    widgets::clipped_text(
+                        &p,
+                        Pos2::new(x, y + 85.0),
+                        track_title,
+                        theme::ui(13.5),
+                        theme::PAPER,
+                        w - 30.0,
+                    );
+                    let cap_rect = Rect::from_min_size(Pos2::new(x, y + 111.0), Vec2::new(w, 67.0));
+                    p.rect_filled(
+                        cap_rect,
+                        9.0,
+                        Color32::from_rgba_unmultiplied(10, 6, 10, 195),
+                    );
+                    p.rect_stroke(
+                        cap_rect,
+                        9.0,
+                        Stroke::new(1.0, alpha(theme::PAPER, 0.075)),
+                        StrokeKind::Inside,
+                    );
+                    let cap_lines = playback
+                        .caption
+                        .as_ref()
+                        .map(|c| c.lines.join("\n"))
+                        .unwrap_or_default();
+                    if cap_lines.trim().is_empty() {
+                        p.text(
+                            cap_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "暂无字幕",
+                            theme::ui(12.5),
+                            theme::MUTED,
                         );
-                        let (text_rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                        ui.painter().galley(text_rect.min, galley, theme::PAPER);
-                    });
-            }
+                    } else {
+                        // Overlapping cues are merged by the runtime, so this preview
+                        // can contain more rows than the old fixed 67 px box held.
+                        // Give it a real vertical scroll area instead of painting over
+                        // the alignment controls below; the bar appears when needed.
+                        let viewport = cap_rect.shrink2(Vec2::new(12.0, 7.0));
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(viewport)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("subtitle-modal-caption-scroll")
+                            .max_height(viewport.height())
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(&mut child, |ui| {
+                                let galley = ui.painter().layout(
+                                    cap_lines,
+                                    theme::display(18.0),
+                                    theme::PAPER,
+                                    viewport.width() - 10.0,
+                                );
+                                let (text_rect, _) =
+                                    ui.allocate_exact_size(galley.size(), Sense::hover());
+                                ui.painter().galley(text_rect.min, galley, theme::PAPER);
+                            });
+                    }
 
-            p.text(
-                Pos2::new(x, y + 194.0),
-                Align2::LEFT_TOP,
-                "字幕",
-                theme::ui(9.0),
-                theme::COPPER,
-            );
-            let sub_name = track.as_ref().and_then(|t| t.subtitle_name.clone());
-            let status = match track
-                .as_ref()
-                .map(|t| t.subtitle_status.as_str())
-                .unwrap_or("")
-            {
-                "loaded" => "已挂上",
-                "empty" => "这份字幕没有可读的句子",
-                "error" => "这份字幕没能读出来",
-                "none" | "" => "暂无字幕",
-                _ => "状态未知",
-            };
-            widgets::clipped_text(
-                &p,
-                Pos2::new(x, y + 214.0),
-                sub_name.as_deref().unwrap_or(status),
-                theme::ui(13.0),
-                if sub_name.is_some() {
-                    theme::PAPER
-                } else {
-                    theme::MUTED
-                },
-                w - 185.0,
-            );
-            let choose =
-                Rect::from_min_size(Pos2::new(x + w - 166.0, y + 203.0), Vec2::new(166.0, 36.0));
-            if widgets::button(
-                ui,
-                choose,
-                "subtitle-choose-file",
-                "选择字幕…",
-                ButtonKind::Soft,
-                true,
-            )
-            .clicked()
-            {
-                match app.runtime.choose_subtitle() {
-                    Ok(Some(name)) => {
-                        app.pages.subtitle_notice = Some(format!("已挂上「{name}」。"));
-                        app.refresh();
-                    }
-                    Ok(None) => {}
-                    Err(error) => app.pages.subtitle_notice = Some(error),
-                }
-            }
-            let helper: String =
-                if let Some(error) = track.as_ref().and_then(|t| t.subtitle_error.clone()) {
-                    error
-                } else if status == "empty" {
-                    // An attached file with no usable timed sentence must not
-                    // fall through to the generic supported-formats hint.
-                    "这份字幕没有可读的句子，请换一份字幕文件。".to_owned()
-                } else if track.as_ref().map(|t| t.cues.is_empty()).unwrap_or(true) {
-                    "支持 SRT、VTT、LRC、ASS。".to_owned()
-                } else {
-                    format!(
-                        "{} 句 · {status}",
-                        track.as_ref().map(|t| t.cues.len()).unwrap_or(0)
-                    )
-                };
-            widgets::clipped_text(
-                &p,
-                Pos2::new(x, y + 236.0),
-                &helper,
-                theme::ui(10.5),
-                if track
-                    .as_ref()
-                    .and_then(|t| t.subtitle_error.as_ref())
-                    .is_some()
-                {
-                    Color32::from_rgb(228, 157, 140)
-                } else {
-                    theme::MUTED
-                },
-                w,
-            );
-            widgets::divider(&p, y + 258.0, x, x + w);
-
-            p.text(
-                Pos2::new(x, y + 273.0),
-                Align2::LEFT_TOP,
-                "对齐",
-                theme::ui(9.0),
-                theme::COPPER,
-            );
-            p.text(
-                Pos2::new(x + w, y + 267.0),
-                Align2::RIGHT_TOP,
-                format!(
-                    "{:+.0} ms",
-                    track.as_ref().map(|t| t.offset_ms).unwrap_or(0.0)
-                ),
-                theme::display(17.0),
-                theme::COPPER_BRIGHT,
-            );
-            let nudges: [(&str, f64, &str); 6] = [
-                ("-500 ms", -500.0, "sub-offset-m500"),
-                ("-100 ms", -100.0, "sub-offset-m100"),
-                ("-50 ms", -50.0, "sub-offset-m50"),
-                ("+50 ms", 50.0, "sub-offset-p50"),
-                ("+100 ms", 100.0, "sub-offset-p100"),
-                ("+500 ms", 500.0, "sub-offset-p500"),
-            ];
-            for (i, (label, delta, id)) in nudges.iter().enumerate() {
-                let r = Rect::from_min_size(
-                    Pos2::new(x + i as f32 * 66.0, y + 297.0),
-                    Vec2::new(61.0, 30.0),
-                );
-                if widgets::button(ui, r, *id, label, ButtonKind::Ghost, track.is_some()).clicked()
-                {
-                    match app.runtime.nudge_offset_changed(*delta) {
-                        Ok(true) => {
-                            app.refresh();
-                            app.pages.subtitle_notice = Some(format!("对齐已调整 {label}。"));
-                        }
-                        Ok(false) => {}
-                        Err(error) => app.pages.subtitle_notice = Some(error),
-                    }
-                }
-            }
-            let reset = Rect::from_min_size(Pos2::new(x + 408.0, y + 297.0), Vec2::new(88.0, 30.0));
-            if widgets::button(
-                ui,
-                reset,
-                "sub-offset-reset",
-                "归零",
-                ButtonKind::Soft,
-                track.is_some(),
-            )
-            .clicked()
-            {
-                match app.runtime.reset_offset() {
-                    Ok(()) => {
-                        app.refresh();
-                        app.pages.subtitle_notice = Some("对齐已归零。".into());
-                    }
-                    Err(error) => app.pages.subtitle_notice = Some(error),
-                }
-            }
-            widgets::divider(&p, y + 341.0, x, x + w);
-
-            p.text(
-                Pos2::new(x, y + 357.0),
-                Align2::LEFT_TOP,
-                "跟读",
-                theme::ui(9.0),
-                theme::COPPER,
-            );
-            let loop_text = if loop_state.active {
-                let waiting = if loop_state.waiting {
-                    format!("  ·  句间停 {} ms", loop_state.waiting_ms)
-                } else {
-                    String::new()
-                };
-                format!(
-                    "第 {} 句  ·  第 {} / {} 遍{}",
-                    loop_state.cue_index.map(|i| i + 1).unwrap_or_default(),
-                    loop_state.pass,
-                    loop_state.repeats,
-                    waiting
-                )
-            } else if track.as_ref().map(|t| t.cues.is_empty()).unwrap_or(true) {
-                "暂无可用字幕".to_owned()
-            } else {
-                "未开始".to_owned()
-            };
-            p.text(
-                Pos2::new(x + w, y + 356.0),
-                Align2::RIGHT_TOP,
-                &loop_text,
-                theme::ui(10.5),
-                if loop_state.active {
-                    theme::COPPER_BRIGHT
-                } else {
-                    theme::MUTED
-                },
-            );
-            let can_sentence = track.as_ref().map(|t| !t.cues.is_empty()).unwrap_or(false)
-                && playback.error.is_none();
-            let prev = Rect::from_min_size(Pos2::new(x, y + 383.0), Vec2::new(88.0, 34.0));
-            let next = Rect::from_min_size(Pos2::new(x + 95.0, y + 383.0), Vec2::new(88.0, 34.0));
-            if widgets::button(
-                ui,
-                prev,
-                "sub-sentence-prev",
-                "上一句",
-                ButtonKind::Ghost,
-                can_sentence,
-            )
-            .clicked()
-            {
-                match app.runtime.sentence_step_moved(-1) {
-                    Ok(true) => {
-                        app.refresh();
-                        app.pages.subtitle_notice = Some("上一句。".into());
-                    }
-                    Ok(false) => {}
-                    Err(error) => app.pages.subtitle_notice = Some(error),
-                }
-            }
-            if widgets::button(
-                ui,
-                next,
-                "sub-sentence-next",
-                "下一句",
-                ButtonKind::Ghost,
-                can_sentence,
-            )
-            .clicked()
-            {
-                match app.runtime.sentence_step_moved(1) {
-                    Ok(true) => {
-                        app.refresh();
-                        app.pages.subtitle_notice = Some("下一句。".into());
-                    }
-                    Ok(false) => {}
-                    Err(error) => app.pages.subtitle_notice = Some(error),
-                }
-            }
-            let toggle =
-                Rect::from_min_size(Pos2::new(x + 191.0, y + 383.0), Vec2::new(156.0, 34.0));
-            if widgets::button(
-                ui,
-                toggle,
-                "sub-sentence-loop",
-                if loop_state.active {
-                    "停下跟读"
-                } else {
-                    "跟读这一句"
-                },
-                if loop_state.active {
-                    ButtonKind::Active
-                } else {
-                    ButtonKind::Primary
-                },
-                can_sentence || loop_state.active,
-            )
-            .clicked()
-            {
-                let was_active = loop_state.active;
-                match app.runtime.toggle_sentence_loop() {
-                    Ok(()) => {
-                        app.refresh();
-                        app.pages.subtitle_notice = Some(if was_active {
-                            "跟读已停止。".into()
+                    p.text(
+                        Pos2::new(x, y + 194.0),
+                        Align2::LEFT_TOP,
+                        "字幕",
+                        theme::ui(9.0),
+                        theme::COPPER,
+                    );
+                    let sub_name = track.as_ref().and_then(|t| t.subtitle_name.clone());
+                    let status = match track
+                        .as_ref()
+                        .map(|t| t.subtitle_status.as_str())
+                        .unwrap_or("")
+                    {
+                        "loaded" => "已挂上",
+                        "empty" => "这份字幕没有可读的句子",
+                        "error" => "这份字幕没能读出来",
+                        "none" | "" => "暂无字幕",
+                        _ => "状态未知",
+                    };
+                    widgets::clipped_text(
+                        &p,
+                        Pos2::new(x, y + 214.0),
+                        sub_name.as_deref().unwrap_or(status),
+                        theme::ui(13.0),
+                        if sub_name.is_some() {
+                            theme::PAPER
                         } else {
-                            "跟读已开始。".into()
-                        });
+                            theme::MUTED
+                        },
+                        w - 185.0,
+                    );
+                    let choose = Rect::from_min_size(
+                        Pos2::new(x + w - 166.0, y + 203.0),
+                        Vec2::new(166.0, 36.0),
+                    );
+                    if widgets::button(
+                        ui,
+                        choose,
+                        "subtitle-choose-file",
+                        "选择字幕…",
+                        ButtonKind::Soft,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        match app.runtime.choose_subtitle() {
+                            Ok(Some(name)) => {
+                                app.pages.subtitle_notice = Some(format!("已挂上「{name}」。"));
+                                app.refresh();
+                            }
+                            Ok(None) => {}
+                            Err(error) => app.pages.subtitle_notice = Some(error),
+                        }
                     }
-                    Err(error) => app.pages.subtitle_notice = Some(error),
-                }
-            }
-            let info = if loop_state.active {
-                "重复当前句；调整后自动对齐。"
-            } else {
-                "重放当前句，含前后留白。"
-            };
-            widgets::clipped_text(
-                &p,
-                Pos2::new(x, y + 427.0),
-                info,
-                theme::ui(10.5),
-                theme::MUTED,
-                w,
-            );
-            widgets::divider(&p, y + 447.0, x, x + w);
+                    let helper: String = if let Some(error) =
+                        track.as_ref().and_then(|t| t.subtitle_error.clone())
+                    {
+                        error
+                    } else if status == "empty" {
+                        // An attached file with no usable timed sentence must not
+                        // fall through to the generic supported-formats hint.
+                        "这份字幕没有可读的句子，请换一份字幕文件。".to_owned()
+                    } else if track.as_ref().map(|t| t.cues.is_empty()).unwrap_or(true) {
+                        "支持 SRT、VTT、LRC、ASS。".to_owned()
+                    } else {
+                        format!(
+                            "{} 句 · {status}",
+                            track.as_ref().map(|t| t.cues.len()).unwrap_or(0)
+                        )
+                    };
+                    widgets::clipped_text(
+                        &p,
+                        Pos2::new(x, y + 236.0),
+                        &helper,
+                        theme::ui(10.5),
+                        if track
+                            .as_ref()
+                            .and_then(|t| t.subtitle_error.as_ref())
+                            .is_some()
+                        {
+                            Color32::from_rgb(228, 157, 140)
+                        } else {
+                            theme::MUTED
+                        },
+                        w,
+                    );
+                    widgets::divider(&p, y + 258.0, x, x + w);
 
-            p.text(
-                Pos2::new(x, y + 464.0),
-                Align2::LEFT_TOP,
-                "节奏",
-                theme::ui(9.0),
-                theme::COPPER,
-            );
-            p.text(
-                Pos2::new(x + w, y + 463.0),
-                Align2::RIGHT_TOP,
-                "自动保存",
-                theme::ui(10.0),
-                theme::MUTED,
-            );
-            let columns: [(&str, u32, &'static str, u32, u32, bool); 4] = [
-                ("句前留白", sentence.before_ms, "ms", 50, 2000, false),
-                ("句后余韵", sentence.after_ms, "ms", 50, 3000, false),
-                ("句间停顿", sentence.pause_ms, "ms", 100, 5000, false),
-                ("重复次数", sentence.repeats, "遍", 1, 20, true),
-            ];
-            for (i, (label, value, unit, step, max, repeat_kind)) in columns.iter().enumerate() {
-                let col_w = (w - 24.0) / 4.0;
-                let cx = x + col_w * i as f32 + col_w * 0.5;
-                p.text(
-                    Pos2::new(cx, y + 487.0),
-                    Align2::CENTER_TOP,
-                    *label,
-                    theme::ui(10.5),
-                    theme::MUTED,
-                );
-                p.text(
-                    Pos2::new(cx, y + 509.0),
-                    Align2::CENTER_CENTER,
-                    format!("{value} {unit}"),
-                    theme::ui(13.0),
-                    theme::PAPER,
-                );
-                let minus =
-                    Rect::from_center_size(Pos2::new(cx - 54.0, y + 509.0), Vec2::new(24.0, 28.0));
-                let plus =
-                    Rect::from_center_size(Pos2::new(cx + 54.0, y + 509.0), Vec2::new(24.0, 28.0));
-                let min_allowed = if *repeat_kind { 1 } else { 0 };
-                let mut changed = false;
-                if widgets::button(
-                    ui,
-                    minus,
-                    ("sub-rhythm-down", *label),
-                    "-",
-                    ButtonKind::Soft,
-                    *value > min_allowed,
-                )
-                .clicked()
-                {
-                    changed = true;
-                    let mut s = sentence.clone();
-                    match i {
-                        0 => s.before_ms = value.saturating_sub(*step).max(0),
-                        1 => s.after_ms = value.saturating_sub(*step).max(0),
-                        2 => s.pause_ms = value.saturating_sub(*step).max(0),
-                        _ => s.repeats = value.saturating_sub(*step).max(1),
-                    };
-                    app.snapshot = app.runtime.set_sentence_settings(
-                        s.before_ms,
-                        s.after_ms,
-                        s.pause_ms,
-                        s.repeats,
+                    p.text(
+                        Pos2::new(x, y + 273.0),
+                        Align2::LEFT_TOP,
+                        "对齐",
+                        theme::ui(9.0),
+                        theme::COPPER,
                     );
-                }
-                if widgets::button(
-                    ui,
-                    plus,
-                    ("sub-rhythm-up", *label),
-                    "+",
-                    ButtonKind::Soft,
-                    *value < *max,
-                )
-                .clicked()
-                {
-                    changed = true;
-                    let mut s = sentence.clone();
-                    match i {
-                        0 => s.before_ms = (value + *step).min(*max),
-                        1 => s.after_ms = (value + *step).min(*max),
-                        2 => s.pause_ms = (value + *step).min(*max),
-                        _ => s.repeats = (value + *step).min(*max),
-                    };
-                    app.snapshot = app.runtime.set_sentence_settings(
-                        s.before_ms,
-                        s.after_ms,
-                        s.pause_ms,
-                        s.repeats,
+                    p.text(
+                        Pos2::new(x + w, y + 267.0),
+                        Align2::RIGHT_TOP,
+                        format!(
+                            "{:+.0} ms",
+                            track.as_ref().map(|t| t.offset_ms).unwrap_or(0.0)
+                        ),
+                        theme::display(17.0),
+                        theme::COPPER_BRIGHT,
                     );
-                }
-                if changed {
-                    app.pages.subtitle_notice = Some("节奏已保存。".into());
-                }
-            }
-            if let Some(notice) = app.pages.subtitle_notice.clone() {
-                widgets::clipped_text(
-                    &p,
-                    Pos2::new(x, y + 532.0),
-                    &notice,
-                    theme::ui(10.5),
-                    theme::COPPER_BRIGHT,
-                    w,
-                );
-            }
+                    let nudges: [(&str, f64, &str); 6] = [
+                        ("-500 ms", -500.0, "sub-offset-m500"),
+                        ("-100 ms", -100.0, "sub-offset-m100"),
+                        ("-50 ms", -50.0, "sub-offset-m50"),
+                        ("+50 ms", 50.0, "sub-offset-p50"),
+                        ("+100 ms", 100.0, "sub-offset-p100"),
+                        ("+500 ms", 500.0, "sub-offset-p500"),
+                    ];
+                    for (i, (label, delta, id)) in nudges.iter().enumerate() {
+                        let r = Rect::from_min_size(
+                            Pos2::new(x + i as f32 * 66.0, y + 297.0),
+                            Vec2::new(61.0, 30.0),
+                        );
+                        if widgets::button(ui, r, *id, label, ButtonKind::Ghost, track.is_some())
+                            .clicked()
+                        {
+                            match app.runtime.nudge_offset_changed(*delta) {
+                                Ok(true) => {
+                                    app.refresh();
+                                    app.pages.subtitle_notice =
+                                        Some(format!("对齐已调整 {label}。"));
+                                }
+                                Ok(false) => {}
+                                Err(error) => app.pages.subtitle_notice = Some(error),
+                            }
+                        }
+                    }
+                    let reset =
+                        Rect::from_min_size(Pos2::new(x + 408.0, y + 297.0), Vec2::new(88.0, 30.0));
+                    if widgets::button(
+                        ui,
+                        reset,
+                        "sub-offset-reset",
+                        "归零",
+                        ButtonKind::Soft,
+                        track.is_some(),
+                    )
+                    .clicked()
+                    {
+                        match app.runtime.reset_offset() {
+                            Ok(()) => {
+                                app.refresh();
+                                app.pages.subtitle_notice = Some("对齐已归零。".into());
+                            }
+                            Err(error) => app.pages.subtitle_notice = Some(error),
+                        }
+                    }
+                    widgets::divider(&p, y + 341.0, x, x + w);
+
+                    p.text(
+                        Pos2::new(x, y + 357.0),
+                        Align2::LEFT_TOP,
+                        "跟读",
+                        theme::ui(9.0),
+                        theme::COPPER,
+                    );
+                    let loop_text = if loop_state.active {
+                        let waiting = if loop_state.waiting {
+                            format!("  ·  句间停 {} ms", loop_state.waiting_ms)
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "第 {} 句  ·  第 {} / {} 遍{}",
+                            loop_state.cue_index.map(|i| i + 1).unwrap_or_default(),
+                            loop_state.pass,
+                            loop_state.repeats,
+                            waiting
+                        )
+                    } else if track.as_ref().map(|t| t.cues.is_empty()).unwrap_or(true) {
+                        "暂无可用字幕".to_owned()
+                    } else {
+                        "未开始".to_owned()
+                    };
+                    p.text(
+                        Pos2::new(x + w, y + 356.0),
+                        Align2::RIGHT_TOP,
+                        &loop_text,
+                        theme::ui(10.5),
+                        if loop_state.active {
+                            theme::COPPER_BRIGHT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
+                    let can_sentence = track.as_ref().map(|t| !t.cues.is_empty()).unwrap_or(false)
+                        && playback.error.is_none();
+                    let prev = Rect::from_min_size(Pos2::new(x, y + 383.0), Vec2::new(88.0, 34.0));
+                    let next =
+                        Rect::from_min_size(Pos2::new(x + 95.0, y + 383.0), Vec2::new(88.0, 34.0));
+                    if widgets::button(
+                        ui,
+                        prev,
+                        "sub-sentence-prev",
+                        "上一句",
+                        ButtonKind::Ghost,
+                        can_sentence,
+                    )
+                    .clicked()
+                    {
+                        match app.runtime.sentence_step_moved(-1) {
+                            Ok(true) => {
+                                app.refresh();
+                                app.pages.subtitle_notice = Some("上一句。".into());
+                            }
+                            Ok(false) => {}
+                            Err(error) => app.pages.subtitle_notice = Some(error),
+                        }
+                    }
+                    if widgets::button(
+                        ui,
+                        next,
+                        "sub-sentence-next",
+                        "下一句",
+                        ButtonKind::Ghost,
+                        can_sentence,
+                    )
+                    .clicked()
+                    {
+                        match app.runtime.sentence_step_moved(1) {
+                            Ok(true) => {
+                                app.refresh();
+                                app.pages.subtitle_notice = Some("下一句。".into());
+                            }
+                            Ok(false) => {}
+                            Err(error) => app.pages.subtitle_notice = Some(error),
+                        }
+                    }
+                    let toggle = Rect::from_min_size(
+                        Pos2::new(x + 191.0, y + 383.0),
+                        Vec2::new(156.0, 34.0),
+                    );
+                    if widgets::button(
+                        ui,
+                        toggle,
+                        "sub-sentence-loop",
+                        if loop_state.active {
+                            "停下跟读"
+                        } else {
+                            "跟读这一句"
+                        },
+                        if loop_state.active {
+                            ButtonKind::Active
+                        } else {
+                            ButtonKind::Primary
+                        },
+                        can_sentence || loop_state.active,
+                    )
+                    .clicked()
+                    {
+                        let was_active = loop_state.active;
+                        match app.runtime.toggle_sentence_loop() {
+                            Ok(()) => {
+                                app.refresh();
+                                app.pages.subtitle_notice = Some(if was_active {
+                                    "跟读已停止。".into()
+                                } else {
+                                    "跟读已开始。".into()
+                                });
+                            }
+                            Err(error) => app.pages.subtitle_notice = Some(error),
+                        }
+                    }
+                    let info = if loop_state.active {
+                        "重复当前句；调整后自动对齐。"
+                    } else {
+                        "重放当前句，含前后留白。"
+                    };
+                    widgets::clipped_text(
+                        &p,
+                        Pos2::new(x, y + 427.0),
+                        info,
+                        theme::ui(10.5),
+                        theme::MUTED,
+                        w,
+                    );
+                    widgets::divider(&p, y + 447.0, x, x + w);
+
+                    p.text(
+                        Pos2::new(x, y + 464.0),
+                        Align2::LEFT_TOP,
+                        "节奏",
+                        theme::ui(9.0),
+                        theme::COPPER,
+                    );
+                    p.text(
+                        Pos2::new(x + w, y + 463.0),
+                        Align2::RIGHT_TOP,
+                        "自动保存",
+                        theme::ui(10.0),
+                        theme::MUTED,
+                    );
+                    let columns: [(&str, u32, &'static str, u32, u32, bool); 4] = [
+                        ("句前留白", sentence.before_ms, "ms", 50, 2000, false),
+                        ("句后余韵", sentence.after_ms, "ms", 50, 3000, false),
+                        ("句间停顿", sentence.pause_ms, "ms", 100, 5000, false),
+                        ("重复次数", sentence.repeats, "遍", 1, 20, true),
+                    ];
+                    for (i, (label, value, unit, step, max, repeat_kind)) in
+                        columns.iter().enumerate()
+                    {
+                        let col_w = (w - 24.0) / 4.0;
+                        let cx = x + col_w * i as f32 + col_w * 0.5;
+                        p.text(
+                            Pos2::new(cx, y + 487.0),
+                            Align2::CENTER_TOP,
+                            *label,
+                            theme::ui(10.5),
+                            theme::MUTED,
+                        );
+                        p.text(
+                            Pos2::new(cx, y + 509.0),
+                            Align2::CENTER_CENTER,
+                            format!("{value} {unit}"),
+                            theme::ui(13.0),
+                            theme::PAPER,
+                        );
+                        let minus = Rect::from_center_size(
+                            Pos2::new(cx - 54.0, y + 509.0),
+                            Vec2::new(24.0, 28.0),
+                        );
+                        let plus = Rect::from_center_size(
+                            Pos2::new(cx + 54.0, y + 509.0),
+                            Vec2::new(24.0, 28.0),
+                        );
+                        let min_allowed = if *repeat_kind { 1 } else { 0 };
+                        let mut changed = false;
+                        if widgets::button(
+                            ui,
+                            minus,
+                            ("sub-rhythm-down", *label),
+                            "-",
+                            ButtonKind::Soft,
+                            *value > min_allowed,
+                        )
+                        .clicked()
+                        {
+                            changed = true;
+                            let mut s = sentence.clone();
+                            match i {
+                                0 => s.before_ms = value.saturating_sub(*step).max(0),
+                                1 => s.after_ms = value.saturating_sub(*step).max(0),
+                                2 => s.pause_ms = value.saturating_sub(*step).max(0),
+                                _ => s.repeats = value.saturating_sub(*step).max(1),
+                            };
+                            app.snapshot = app.runtime.set_sentence_settings(
+                                s.before_ms,
+                                s.after_ms,
+                                s.pause_ms,
+                                s.repeats,
+                            );
+                        }
+                        if widgets::button(
+                            ui,
+                            plus,
+                            ("sub-rhythm-up", *label),
+                            "+",
+                            ButtonKind::Soft,
+                            *value < *max,
+                        )
+                        .clicked()
+                        {
+                            changed = true;
+                            let mut s = sentence.clone();
+                            match i {
+                                0 => s.before_ms = (value + *step).min(*max),
+                                1 => s.after_ms = (value + *step).min(*max),
+                                2 => s.pause_ms = (value + *step).min(*max),
+                                _ => s.repeats = (value + *step).min(*max),
+                            };
+                            app.snapshot = app.runtime.set_sentence_settings(
+                                s.before_ms,
+                                s.after_ms,
+                                s.pause_ms,
+                                s.repeats,
+                            );
+                        }
+                        if changed {
+                            app.pages.subtitle_notice = Some("节奏已保存。".into());
+                        }
+                    }
+                    if let Some(notice) = app.pages.subtitle_notice.clone() {
+                        widgets::clipped_text(
+                            &p,
+                            Pos2::new(x, y + 532.0),
+                            &notice,
+                            theme::ui(10.5),
+                            theme::COPPER_BRIGHT,
+                            w,
+                        );
+                    }
+                });
         });
     if response.should_close() {
         app.pages.subtitle_open = false;
@@ -4047,341 +4898,409 @@ impl MuranApp {
             alpha(theme::PAPER, 0.38),
         );
 
-        let cover = Rect::from_min_size(Pos2::new(left, top), Vec2::splat(cover_side));
-        theme::shadow(&painter, cover, 12.0, 30.0, 0.70);
-        if let Some(tex) = self.art.embedded_thumb(ui.ctx(), &edition.id, 512) {
-            let image = egui::Image::new(egui::load::SizedTexture::new(tex, cover.size()))
-                .fit_to_exact_size(cover.size())
-                .corner_radius(12.0);
-            ui.put(cover, image);
-        } else {
-            painter.rect_filled(cover, 12.0, Color32::from_rgb(55, 35, 41));
-        }
-        painter.rect_stroke(
-            cover,
-            12.0,
-            Stroke::new(1.0, alpha(theme::COPPER_BRIGHT, 0.20)),
-            StrokeKind::Inside,
+        // The left detail column (jacket, title, actions, provenance) is
+        // taller than a 720x500 window for long titles. It lives in its own
+        // vertical ScrollArea so the download/cancel button, the failure
+        // sentence and the source links are always reachable.
+        let hero_gap = if compact { 16.0 } else { 28.0 };
+        let hero_rect = Rect::from_min_max(
+            Pos2::new(left, top),
+            Pos2::new((list_x - hero_gap).max(left + 1.0), bottom - 12.0),
         );
-
-        let mut y = top + 1.0;
-        widgets::clipped_text(
-            &painter,
-            Pos2::new(info_x, y),
-            &edition.composer_zh,
-            theme::ui(13.0),
-            theme::COPPER,
-            info_w,
+        let mut hero_child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hero_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        y += if compact { 24.0 } else { 27.0 };
-        let title_size = if info_w < 230.0 {
-            22.0
-        } else if info_w < 250.0 {
-            24.0
-        } else if info_w < 320.0 {
-            27.0
-        } else {
-            33.0
-        };
-        y += paragraph(
-            &painter,
-            Pos2::new(info_x, y),
-            &edition.title_zh,
-            theme::display(title_size),
-            theme::PAPER,
-            info_w,
-        ) + if compact { 6.0 } else { 10.0 };
-        y += paragraph(
-            &painter,
-            Pos2::new(info_x, y),
-            &format!(
-                "{}  ·  {}  ·  {}",
-                edition.performer, edition.role_zh, edition.year
-            ),
-            theme::ui(13.5),
-            theme::PAPER,
-            info_w,
-        ) + if compact { 5.0 } else { 7.0 };
-        widgets::clipped_text(
-            &painter,
-            Pos2::new(info_x, y),
-            &format!("录音  {}", edition.recording_zh),
-            theme::ui(11.5),
-            theme::MUTED,
-            info_w,
-        );
-        y += if compact { 24.0 } else { 30.0 };
-
-        let action_y = (y + if compact { 8.0 } else { 12.0 }).max(top + cover_side - 62.0);
-        let action_w = info_w.min(310.0);
-        let mut hero_bottom = cover.bottom();
-        let own_progress = active
-            .as_ref()
-            .filter(|p| p.edition_id == edition.id)
-            .cloned();
-        let own_active = own_progress
-            .as_ref()
-            .map(|p| matches!(p.phase.as_str(), "downloading" | "finishing" | "cancelling"))
-            .unwrap_or(false);
-        if edition.installed_work_id.is_some() {
-            let b = Rect::from_min_size(Pos2::new(info_x, action_y), Vec2::new(action_w, 46.0));
-            if widgets::button(
-                ui,
-                b,
-                "scores-listen",
-                "去聆听室",
-                ButtonKind::Primary,
-                true,
-            )
-            .clicked()
-            {
-                let id = edition.installed_work_id.clone().unwrap_or_default();
-                if let Err(error) = self.runtime.select_work(&id) {
-                    self.error(error);
+        egui::ScrollArea::vertical()
+            .id_salt(format!("scores-detail-scroll-{}", edition.id))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(&mut hero_child, |ui| {
+                let origin = ui.cursor().min;
+                let painter = ui.painter().clone();
+                let left = origin.x;
+                let top = origin.y;
+                // Keep the usual scrollbar lane free so long text never hides under it.
+                let info_w = (info_w - 12.0).max(1.0);
+                let cover = Rect::from_min_size(Pos2::new(left, top), Vec2::splat(cover_side));
+                theme::shadow(&painter, cover, 12.0, 30.0, 0.70);
+                if let Some(tex) = self.art.embedded_thumb(ui.ctx(), &edition.id, 512) {
+                    let image = egui::Image::new(egui::load::SizedTexture::new(tex, cover.size()))
+                        .fit_to_exact_size(cover.size())
+                        .corner_radius(12.0);
+                    ui.put(cover, image);
                 } else {
-                    self.screen = Screen::Room;
-                    self.refresh();
+                    painter.rect_filled(cover, 12.0, Color32::from_rgb(55, 35, 41));
                 }
-            }
-            painter.text(
-                Pos2::new(info_x, b.bottom() + 10.0),
-                Align2::LEFT_TOP,
-                "已下载  ·  离线可听",
-                theme::ui(10.5),
-                theme::COPPER,
-            );
-            hero_bottom = hero_bottom.max(b.bottom() + 27.0);
-        } else if let Some(progress) = own_progress.as_ref().filter(|_| own_active) {
-            let pct = if progress.total_bytes > 0 {
-                (progress.bytes_done as f64 / progress.total_bytes as f64 * 100.0).clamp(0.0, 100.0)
-            } else {
-                100.0
-            };
-            painter.text(
-                Pos2::new(info_x, action_y),
-                Align2::LEFT_TOP,
-                progress_phase(progress),
-                theme::ui(13.0),
-                theme::COPPER_BRIGHT,
-            );
-            painter.text(
-                Pos2::new(info_x + action_w, action_y),
-                Align2::RIGHT_TOP,
-                format!("{pct:.0}%"),
-                theme::ui(13.0),
-                theme::PAPER,
-            );
-            let bar = Rect::from_min_max(
-                Pos2::new(info_x, action_y + 25.0),
-                Pos2::new(info_x + action_w, action_y + 30.0),
-            );
-            painter.rect_filled(bar, 2.5, alpha(theme::PAPER, 0.12));
-            painter.rect_filled(
-                Rect::from_min_max(
-                    bar.min,
-                    Pos2::new(bar.left() + bar.width() * pct as f32 / 100.0, bar.bottom()),
-                ),
-                2.5,
-                theme::COPPER_BRIGHT,
-            );
-            let detail = match progress.current_title.as_ref() {
-                Some(title) if progress.phase == "downloading" => format!(
-                    "{}  /  {}  ·  {}",
-                    progress.tracks_done, progress.total_tracks, title
-                ),
-                _ => format!(
-                    "{}  /  {} 首  ·  {}",
-                    progress.tracks_done,
-                    progress.total_tracks,
-                    theme::fmt_bytes(progress.bytes_done)
-                ),
-            };
-            widgets::clipped_text(
-                &painter,
-                Pos2::new(info_x, action_y + 39.0),
-                &detail,
-                theme::ui(10.5),
-                theme::MUTED,
-                action_w,
-            );
-            if progress.phase == "downloading" {
-                let cancel =
-                    Rect::from_min_size(Pos2::new(info_x, action_y + 65.0), Vec2::new(116.0, 34.0));
-                if widgets::button(
-                    ui,
-                    cancel,
-                    "scores-cancel",
-                    "取消下载",
-                    ButtonKind::Ghost,
-                    true,
-                )
-                .clicked()
-                {
-                    if let Err(error) = self
-                        .classical
-                        .cancel(&NativeEvents::new(ui.ctx().clone()), &edition.id)
+                painter.rect_stroke(
+                    cover,
+                    12.0,
+                    Stroke::new(1.0, alpha(theme::COPPER_BRIGHT, 0.20)),
+                    StrokeKind::Inside,
+                );
+
+                let mut y = top + 1.0;
+                widgets::clipped_text(
+                    &painter,
+                    Pos2::new(info_x, y),
+                    &edition.composer_zh,
+                    theme::ui(13.0),
+                    theme::COPPER,
+                    info_w,
+                );
+                y += if compact { 24.0 } else { 27.0 };
+                let title_size = if info_w < 230.0 {
+                    22.0
+                } else if info_w < 250.0 {
+                    24.0
+                } else if info_w < 320.0 {
+                    27.0
+                } else {
+                    33.0
+                };
+                y += paragraph(
+                    &painter,
+                    Pos2::new(info_x, y),
+                    &edition.title_zh,
+                    theme::display(title_size),
+                    theme::PAPER,
+                    info_w,
+                ) + if compact { 6.0 } else { 10.0 };
+                y += paragraph(
+                    &painter,
+                    Pos2::new(info_x, y),
+                    &format!(
+                        "{}  ·  {}  ·  {}",
+                        edition.performer, edition.role_zh, edition.year
+                    ),
+                    theme::ui(13.5),
+                    theme::PAPER,
+                    info_w,
+                ) + if compact { 5.0 } else { 7.0 };
+                widgets::clipped_text(
+                    &painter,
+                    Pos2::new(info_x, y),
+                    &format!("录音  {}", edition.recording_zh),
+                    theme::ui(11.5),
+                    theme::MUTED,
+                    info_w,
+                );
+                y += if compact { 24.0 } else { 30.0 };
+
+                let action_y = (y + if compact { 8.0 } else { 12.0 }).max(top + cover_side - 62.0);
+                let action_w = info_w.min(310.0);
+                let mut hero_bottom = cover.bottom();
+                let own_progress = active
+                    .as_ref()
+                    .filter(|p| p.edition_id == edition.id)
+                    .cloned();
+                let own_active = own_progress
+                    .as_ref()
+                    .map(|p| matches!(p.phase.as_str(), "downloading" | "finishing" | "cancelling"))
+                    .unwrap_or(false);
+                if edition.installed_work_id.is_some() {
+                    let b =
+                        Rect::from_min_size(Pos2::new(info_x, action_y), Vec2::new(action_w, 46.0));
+                    if widgets::button(
+                        ui,
+                        b,
+                        "scores-listen",
+                        "去聆听室",
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked()
                     {
-                        self.error(error);
+                        let id = edition.installed_work_id.clone().unwrap_or_default();
+                        if let Err(error) = self.runtime.select_work(&id) {
+                            self.error(error);
+                        } else {
+                            self.screen = Screen::Room;
+                            self.refresh();
+                        }
                     }
-                }
-            }
-            hero_bottom = hero_bottom.max(
-                action_y
-                    + if progress.phase == "downloading" {
-                        99.0
+                    painter.text(
+                        Pos2::new(info_x, b.bottom() + 10.0),
+                        Align2::LEFT_TOP,
+                        "已下载  ·  离线可听",
+                        theme::ui(10.5),
+                        theme::COPPER,
+                    );
+                    hero_bottom = hero_bottom.max(b.bottom() + 27.0);
+                } else if let Some(progress) = own_progress.as_ref().filter(|_| own_active) {
+                    let pct = if progress.total_bytes > 0 {
+                        (progress.bytes_done as f64 / progress.total_bytes as f64 * 100.0)
+                            .clamp(0.0, 100.0)
                     } else {
-                        56.0
-                    },
-            );
-            ui.ctx().request_repaint_after(Duration::from_millis(150));
-        } else {
-            let blocked = active
-                .as_ref()
-                .map(|p| {
-                    p.edition_id != edition.id
-                        && matches!(p.phase.as_str(), "downloading" | "finishing" | "cancelling")
-                })
-                .unwrap_or(false);
-            let label = if own_progress.as_ref().map(|p| p.phase.as_str()) == Some("failed") {
-                "再试一次".to_owned()
-            } else {
-                format!("下载到馆藏  ·  {}", theme::fmt_bytes(edition.total_bytes))
-            };
-            let b = Rect::from_min_size(Pos2::new(info_x, action_y), Vec2::new(action_w, 46.0));
-            if widgets::button(ui, b, "scores-start", &label, ButtonKind::Primary, !blocked)
-                .clicked()
-                && !blocked
-            {
-                match self.classical.start(
-                    NativeEvents::new(ui.ctx().clone()),
-                    self.runtime.clone(),
-                    &edition.id,
-                ) {
-                    Ok(_) => self.notice(format!("《{}》开始入馆。", edition.title_zh)),
-                    Err(error) => self.error(error),
-                }
-            }
-            let mut action_bottom = b.bottom();
-            if blocked {
-                action_bottom += 11.0
-                    + paragraph(
+                        100.0
+                    };
+                    painter.text(
+                        Pos2::new(info_x, action_y),
+                        Align2::LEFT_TOP,
+                        progress_phase(progress),
+                        theme::ui(13.0),
+                        theme::COPPER_BRIGHT,
+                    );
+                    painter.text(
+                        Pos2::new(info_x + action_w, action_y),
+                        Align2::RIGHT_TOP,
+                        format!("{pct:.0}%"),
+                        theme::ui(13.0),
+                        theme::PAPER,
+                    );
+                    let bar = Rect::from_min_max(
+                        Pos2::new(info_x, action_y + 25.0),
+                        Pos2::new(info_x + action_w, action_y + 30.0),
+                    );
+                    painter.rect_filled(bar, 2.5, alpha(theme::PAPER, 0.12));
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            bar.min,
+                            Pos2::new(bar.left() + bar.width() * pct as f32 / 100.0, bar.bottom()),
+                        ),
+                        2.5,
+                        theme::COPPER_BRIGHT,
+                    );
+                    let detail = match progress.current_title.as_ref() {
+                        Some(title) if progress.phase == "downloading" => format!(
+                            "{}  /  {}  ·  {}",
+                            progress.tracks_done, progress.total_tracks, title
+                        ),
+                        _ => format!(
+                            "{}  /  {} 首  ·  {}",
+                            progress.tracks_done,
+                            progress.total_tracks,
+                            theme::fmt_bytes(progress.bytes_done)
+                        ),
+                    };
+                    widgets::clipped_text(
                         &painter,
-                        Pos2::new(info_x, b.bottom() + 11.0),
-                        "先完成当前下载。",
+                        Pos2::new(info_x, action_y + 39.0),
+                        &detail,
                         theme::ui(10.5),
                         theme::MUTED,
                         action_w,
                     );
-            } else if let Some(error) = own_progress
-                .as_ref()
-                .filter(|p| p.phase == "failed")
-                .and_then(|p| p.error.as_deref())
-            {
-                action_bottom += 11.0
-                    + paragraph(
-                        &painter,
-                        Pos2::new(info_x, b.bottom() + 11.0),
-                        error,
-                        theme::ui(10.5),
-                        Color32::from_rgb(228, 155, 136),
-                        action_w,
+                    if progress.phase == "downloading" {
+                        let cancel = Rect::from_min_size(
+                            Pos2::new(info_x, action_y + 65.0),
+                            Vec2::new(116.0, 34.0),
+                        );
+                        if widgets::button(
+                            ui,
+                            cancel,
+                            "scores-cancel",
+                            "取消下载",
+                            ButtonKind::Ghost,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if let Err(error) = self
+                                .classical
+                                .cancel(&NativeEvents::new(ui.ctx().clone()), &edition.id)
+                            {
+                                self.error(error);
+                            }
+                        }
+                    }
+                    hero_bottom = hero_bottom.max(
+                        action_y
+                            + if progress.phase == "downloading" {
+                                99.0
+                            } else {
+                                56.0
+                            },
                     );
-            }
-            if own_progress.as_ref().map(|p| p.phase.as_str()) == Some("cancelled") {
-                // The cancelled progress remains inspectable; the primary button above is a fresh start.
-            }
-            hero_bottom = hero_bottom.max(action_bottom);
-        }
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                } else {
+                    let blocked = active
+                        .as_ref()
+                        .map(|p| {
+                            p.edition_id != edition.id
+                                && matches!(
+                                    p.phase.as_str(),
+                                    "downloading" | "finishing" | "cancelling"
+                                )
+                        })
+                        .unwrap_or(false);
+                    let label = if own_progress.as_ref().map(|p| p.phase.as_str()) == Some("failed")
+                    {
+                        "再试一次".to_owned()
+                    } else {
+                        format!("下载到馆藏  ·  {}", theme::fmt_bytes(edition.total_bytes))
+                    };
+                    let b =
+                        Rect::from_min_size(Pos2::new(info_x, action_y), Vec2::new(action_w, 46.0));
+                    if widgets::button(ui, b, "scores-start", &label, ButtonKind::Primary, !blocked)
+                        .clicked()
+                        && !blocked
+                    {
+                        match self.classical.start(
+                            NativeEvents::new(ui.ctx().clone()),
+                            self.runtime.clone(),
+                            &edition.id,
+                        ) {
+                            Ok(_) => self.notice(format!("《{}》开始入馆。", edition.title_zh)),
+                            Err(error) => self.error(error),
+                        }
+                    }
+                    let mut action_bottom = b.bottom();
+                    if blocked {
+                        action_bottom += 11.0
+                            + paragraph(
+                                &painter,
+                                Pos2::new(info_x, b.bottom() + 11.0),
+                                "先完成当前下载。",
+                                theme::ui(10.5),
+                                theme::MUTED,
+                                action_w,
+                            );
+                    } else if let Some(error) = own_progress
+                        .as_ref()
+                        .filter(|p| p.phase == "failed")
+                        .and_then(|p| p.error.as_deref())
+                    {
+                        action_bottom += 11.0
+                            + paragraph(
+                                &painter,
+                                Pos2::new(info_x, b.bottom() + 11.0),
+                                error,
+                                theme::ui(10.5),
+                                Color32::from_rgb(228, 155, 136),
+                                action_w,
+                            );
+                    }
+                    if own_progress.as_ref().map(|p| p.phase.as_str()) == Some("cancelled") {
+                        // The cancelled progress remains inspectable; the primary button above is a fresh start.
+                    }
+                    hero_bottom = hero_bottom.max(action_bottom);
+                }
 
-        // Provenance lives under the jacket and stays part of the same page,
-        // never hidden behind a hover or a modal.
-        let meta_x = left;
-        let meta_w = (list_x - 28.0 - left).max(260.0);
-        let mut py = hero_bottom + if compact { 14.0 } else { 20.0 };
-        widgets::divider(&painter, py, meta_x, meta_x + meta_w);
-        py += if compact { 8.0 } else { 10.0 };
-        painter.text(
-            Pos2::new(meta_x, py),
-            Align2::LEFT_TOP,
-            "来源与许可",
-            theme::ui(9.5),
-            theme::COPPER,
-        );
-        py += if compact { 17.0 } else { 19.0 };
-        let source_resp = painter.text(
-            Pos2::new(meta_x, py),
-            Align2::LEFT_TOP,
-            format!("来源  {}  ↗", edition.source),
-            theme::ui(11.5),
-            theme::COPPER_BRIGHT,
-        );
-        let sr = ui
-            .interact(
-                Rect::from_min_size(source_resp.min, Vec2::new(source_resp.width() + 6.0, 20.0)),
-                ui.scope_id().with("scores-source-link-click"),
-                Sense::click(),
-            )
-            .on_hover_text("在浏览器里打开来源页");
-        if sr.clicked() {
-            open_external(if edition.source_page_url.is_empty() {
-                &edition.source_url
-            } else {
-                &edition.source_page_url
+                // Provenance lives under the jacket and stays part of the same page,
+                // never hidden behind a hover or a modal.
+                let meta_x = left;
+                let meta_w = (hero_rect.width() - 12.0).max(120.0);
+                let mut py = hero_bottom + if compact { 14.0 } else { 20.0 };
+                widgets::divider(&painter, py, meta_x, meta_x + meta_w);
+                py += if compact { 8.0 } else { 10.0 };
+                painter.text(
+                    Pos2::new(meta_x, py),
+                    Align2::LEFT_TOP,
+                    "来源与许可",
+                    theme::ui(9.5),
+                    theme::COPPER,
+                );
+                py += if compact { 17.0 } else { 19.0 };
+                let source_resp = painter.text(
+                    Pos2::new(meta_x, py),
+                    Align2::LEFT_TOP,
+                    format!("来源  {}  ↗", edition.source),
+                    theme::ui(11.5),
+                    theme::COPPER_BRIGHT,
+                );
+                let source_rect = Rect::from_min_size(
+                    source_resp.min,
+                    Vec2::new(source_resp.width() + 6.0, 20.0),
+                );
+                let sr = ui
+                    .interact(
+                        source_rect,
+                        ui.scope_id().with("scores-source-link-click"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("在浏览器里打开来源页");
+                if sr.has_focus() {
+                    paint_focus_ring(&painter, source_rect, 4.0);
+                }
+                sr.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Link,
+                        true,
+                        format!("来源 {}，在浏览器里打开来源页", edition.source),
+                    )
+                });
+                keep_focus_visible(&sr);
+                if sr.clicked() || row_keyboard_activated(ui, &sr, true) {
+                    open_external(if edition.source_page_url.is_empty() {
+                        &edition.source_url
+                    } else {
+                        &edition.source_page_url
+                    });
+                }
+                let license_pos = if compact {
+                    Pos2::new(meta_x, py + 18.0)
+                } else {
+                    Pos2::new(meta_x + 235.0, py)
+                };
+                let license = painter.text(
+                    license_pos,
+                    Align2::LEFT_TOP,
+                    format!("许可  {}  ↗", edition.license),
+                    theme::ui(11.5),
+                    theme::COPPER_BRIGHT,
+                );
+                let license_rect =
+                    Rect::from_min_size(license.min, Vec2::new(license.width() + 6.0, 20.0));
+                let lr = ui
+                    .interact(
+                        license_rect,
+                        ui.scope_id().with("scores-license-link"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("在浏览器里打开许可页");
+                if lr.has_focus() {
+                    paint_focus_ring(&painter, license_rect, 4.0);
+                }
+                lr.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Link,
+                        true,
+                        format!("许可 {}，在浏览器里打开许可页", edition.license),
+                    )
+                });
+                keep_focus_visible(&lr);
+                if lr.clicked() || row_keyboard_activated(ui, &lr, true) {
+                    open_external(&edition.license_url);
+                }
+                py += if compact { 36.0 } else { 21.0 };
+                py += paragraph(
+                    &painter,
+                    Pos2::new(meta_x, py),
+                    &edition.rights_note,
+                    theme::ui(11.0),
+                    theme::MUTED,
+                    meta_w,
+                ) + 5.0;
+                // Nothing is silently dropped any more: the scroll area grows to fit
+                // the transfer note and the recording stats.
+                py += paragraph(
+                    &painter,
+                    Pos2::new(meta_x, py),
+                    &edition.transfer_note_zh,
+                    theme::ui(11.0),
+                    alpha(theme::MUTED, 0.86),
+                    meta_w,
+                ) + 4.0;
+                painter.text(
+                    Pos2::new(meta_x, py + 2.0),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "{} 首  ·  {}  ·  {}",
+                        edition.track_count,
+                        theme::fmt_time(edition.total_duration_ms),
+                        theme::fmt_bytes(edition.total_bytes)
+                    ),
+                    theme::ui(10.0),
+                    theme::DIM,
+                );
+                let content_height = (py + 28.0 - origin.y).max(cover_side + 4.0);
+                ui.advance_cursor_after_rect(Rect::from_min_size(
+                    origin,
+                    Vec2::new(hero_rect.width(), content_height),
+                ));
             });
-        }
-        let license_pos = if compact {
-            Pos2::new(meta_x, py + 18.0)
-        } else {
-            Pos2::new(meta_x + 235.0, py)
-        };
-        let license = painter.text(
-            license_pos,
-            Align2::LEFT_TOP,
-            format!("许可  {}  ↗", edition.license),
-            theme::ui(11.5),
-            theme::COPPER_BRIGHT,
-        );
-        let lr = ui.interact(
-            Rect::from_min_size(license.min, Vec2::new(license.width() + 6.0, 20.0)),
-            ui.scope_id().with("scores-license-link"),
-            Sense::click(),
-        );
-        if lr.clicked() {
-            open_external(&edition.license_url);
-        }
-        py += if compact { 36.0 } else { 21.0 };
-        py += paragraph(
-            &painter,
-            Pos2::new(meta_x, py),
-            &edition.rights_note,
-            theme::ui(11.0),
-            theme::MUTED,
-            meta_w,
-        ) + 5.0;
-        if py + 28.0 < bottom {
-            py += paragraph(
-                &painter,
-                Pos2::new(meta_x, py),
-                &edition.transfer_note_zh,
-                theme::ui(11.0),
-                alpha(theme::MUTED, 0.86),
-                meta_w,
-            ) + 4.0;
-        }
-        if py + 22.0 < bottom {
-            painter.text(
-                Pos2::new(meta_x, py + 2.0),
-                Align2::LEFT_TOP,
-                format!(
-                    "{} 首  ·  {}  ·  {}",
-                    edition.track_count,
-                    theme::fmt_time(edition.total_duration_ms),
-                    theme::fmt_bytes(edition.total_bytes)
-                ),
-                theme::ui(10.0),
-                theme::DIM,
-            );
-        }
 
         // A three-step catalogue: composer → series → work. Search is the
         // flat shortcut; browsing keeps context and shows only one level.
@@ -4439,9 +5358,11 @@ impl MuranApp {
             } else {
                 "‹ 系列".to_owned()
             };
+            let back_rect =
+                Rect::from_min_size(Pos2::new(list_x, top - 4.0), Vec2::new(150.0, 32.0));
             let back = ui
                 .interact(
-                    Rect::from_min_size(Pos2::new(list_x, top - 4.0), Vec2::new(150.0, 32.0)),
+                    back_rect,
                     ui.scope_id().with("scores-browser-back"),
                     Sense::click(),
                 )
@@ -4450,6 +5371,21 @@ impl MuranApp {
                 } else {
                     "返回系列"
                 });
+            if back.has_focus() {
+                paint_focus_ring(&painter, back_rect, 8.0);
+            }
+            back.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    if series_filter.is_empty() {
+                        "返回全部作曲家"
+                    } else {
+                        "返回系列列表"
+                    },
+                )
+            });
+            keep_focus_visible(&back);
             painter.text(
                 Pos2::new(list_x + 1.0, top + 1.0),
                 Align2::LEFT_TOP,
@@ -4461,7 +5397,7 @@ impl MuranApp {
                     theme::COPPER_BRIGHT
                 },
             );
-            if back.clicked() {
+            if back.clicked() || row_keyboard_activated(ui, &back, false) {
                 if series_filter.is_empty() {
                     self.pages.scores_composer.clear();
                 }
@@ -4541,6 +5477,9 @@ impl MuranApp {
                             ui.painter()
                                 .rect_filled(row, 9.0, alpha(theme::PAPER, 0.055));
                         }
+                        if resp.has_focus() {
+                            paint_focus_ring(ui.painter(), row, 9.0);
+                        }
                         ui.painter().text(
                             Pos2::new(row.left() + 12.0, row.top() + 7.0),
                             Align2::LEFT_TOP,
@@ -4574,7 +5513,20 @@ impl MuranApp {
                             theme::ui(19.0),
                             theme::COPPER,
                         );
-                        if resp.clicked() {
+                        let en_label = composers
+                            .iter()
+                            .find(|x| x.1 == *zh)
+                            .map(|x| x.0.as_str())
+                            .unwrap_or("");
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("作曲家 {zh}，{en_label}，{count} 项"),
+                            )
+                        });
+                        keep_focus_visible(&resp);
+                        if resp.clicked() || row_keyboard_activated(ui, &resp, false) {
                             choose_composer =
                                 composers.iter().find(|x| x.1 == *zh).map(|x| x.0.clone());
                         }
@@ -4588,6 +5540,9 @@ impl MuranApp {
                         if resp.hovered() {
                             ui.painter()
                                 .rect_filled(row, 9.0, alpha(theme::PAPER, 0.055));
+                        }
+                        if resp.has_focus() {
+                            paint_focus_ring(ui.painter(), row, 9.0);
                         }
                         ui.painter().text(
                             Pos2::new(row.left() + 12.0, row.center().y - 1.0),
@@ -4610,7 +5565,15 @@ impl MuranApp {
                             theme::ui(19.0),
                             theme::COPPER,
                         );
-                        if resp.clicked() {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                format!("系列 {zh}，{count} 项"),
+                            )
+                        });
+                        keep_focus_visible(&resp);
+                        if resp.clicked() || row_keyboard_activated(ui, &resp, false) {
                             choose_series = series.iter().find(|x| x.1 == *zh).map(|x| x.0.clone());
                         }
                     }
@@ -4643,6 +5606,9 @@ impl MuranApp {
                         } else if resp.hovered() {
                             ui.painter()
                                 .rect_filled(row, 9.0, alpha(theme::PAPER, 0.055));
+                        }
+                        if resp.has_focus() {
+                            paint_focus_ring(ui.painter(), row, 9.0);
                         }
                         let thumb = Rect::from_min_size(
                             Pos2::new(row.left() + 7.0, row.center().y - 22.0),
@@ -4719,7 +5685,19 @@ impl MuranApp {
                                 theme::COPPER_BRIGHT,
                             );
                         }
-                        if resp.clicked() {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                selected,
+                                format!(
+                                    "{}，{}，{}",
+                                    item.title_zh, item.composer_zh, item.performer
+                                ),
+                            )
+                        });
+                        keep_focus_visible(&resp);
+                        if resp.clicked() || row_keyboard_activated(ui, &resp, false) {
                             choose_work = Some(item.id.clone());
                         }
                     }
@@ -4780,7 +5758,61 @@ impl MuranApp {
     }
 
     fn inbox_task(&mut self, ui: &mut Ui, task: &TransferView, width: f32) -> f32 {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 158.0), Sense::hover());
+        let status = task.status.as_str();
+        let assembling = status == "downloading" && task.phase == "finishing";
+        let active = matches!(status, "downloading" | "pausing" | "paused" | "cancelling");
+        let problem = reception_task_problem(task);
+        let detail = if status == "downloading" && !assembling {
+            let name = task
+                .current_file
+                .as_deref()
+                .map(|p| p.rsplit('/').next().unwrap_or(p))
+                .unwrap_or("");
+            format!(
+                "{} / {}  ·  {}    {} 路并行  ·  峰值 {}/s",
+                task.files_done,
+                task.files_total,
+                name,
+                task.connections,
+                theme::fmt_bytes(task.peak_bps)
+            )
+        } else if let Some(problem) = &problem {
+            problem.clone()
+        } else if status == "done" {
+            format!("{} 个文件，已存入馆藏。", task.files_total)
+        } else {
+            format!(
+                "{} / {} 个文件  ·  {} 路并行",
+                task.files_done, task.files_total, task.connections
+            )
+        };
+        let detail_w = (width - 44.0).max(80.0);
+        let detail_color = if problem.is_some() && status != "downloading" {
+            Color32::from_rgb(221, 155, 139)
+        } else {
+            theme::MUTED
+        };
+        // A failure or cleanup note is a full sentence, not a progress line:
+        // wrap it in the card and grow the card so it can be read in place.
+        // Ordinary progress stays on one line and gets a hover tooltip.
+        let detail_galley = if problem.is_some() && status != "downloading" {
+            let mut job = egui::text::LayoutJob::simple(
+                detail.clone(),
+                theme::ui(10.5),
+                detail_color,
+                detail_w,
+            );
+            job.wrap.break_anywhere = true;
+            Some(ui.painter().layout_job(job))
+        } else {
+            None
+        };
+        let extra = detail_galley
+            .as_ref()
+            .map(|galley| (galley.size().y - 15.0).max(0.0))
+            .unwrap_or(0.0);
+        let card_h = 158.0 + extra;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, card_h), Sense::hover());
         let painter = ui.painter().clone();
         widgets::card(
             &painter,
@@ -4788,10 +5820,6 @@ impl MuranApp {
             Color32::from_rgba_unmultiplied(34, 21, 30, 220),
             13.0,
         );
-        let status = task.status.as_str();
-        let assembling = status == "downloading" && task.phase == "finishing";
-        let active = matches!(status, "downloading" | "pausing" | "paused" | "cancelling");
-        let problem = reception_task_problem(task);
         let mark_color = match status {
             "done" => theme::COPPER_BRIGHT,
             "failed" => Color32::from_rgb(230, 146, 125),
@@ -4822,23 +5850,26 @@ impl MuranApp {
                 .clamp(0.0, 100.0) as u32
         };
         let percent_text = format!("{pct}%");
-        let percent_galley = painter.layout_no_wrap(
-            percent_text,
-            theme::display(25.0),
-            if status == "failed" {
-                mark_color
-            } else {
-                theme::PAPER
-            },
-        );
-        painter.galley(
-            Pos2::new(
-                rect.right() - 22.0 - percent_galley.size().x,
-                rect.top() + 13.0,
-            ),
-            percent_galley.clone(),
-            theme::PAPER,
-        );
+        let metrics = inbox_card_metrics(width);
+        if !metrics.narrow {
+            let percent_galley = painter.layout_no_wrap(
+                percent_text.clone(),
+                theme::display(25.0),
+                if status == "failed" {
+                    mark_color
+                } else {
+                    theme::PAPER
+                },
+            );
+            painter.galley(
+                Pos2::new(
+                    rect.right() - 22.0 - percent_galley.size().x,
+                    rect.top() + 13.0,
+                ),
+                percent_galley,
+                theme::PAPER,
+            );
+        }
         let title = displayed_title(&task.title, &[&task.work_id, &task.folder_name]);
         widgets::clipped_text(
             &painter,
@@ -4846,8 +5877,17 @@ impl MuranApp {
             &title,
             theme::ui(15.0),
             theme::PAPER,
-            width - 115.0 - percent_galley.size().x,
+            metrics.title_w,
         );
+        ui.interact(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 46.0, rect.top() + 10.0),
+                Vec2::new(metrics.title_w, 22.0),
+            ),
+            ui.scope_id().with(("task-title", task.id.as_str())),
+            Sense::hover(),
+        )
+        .on_hover_text(title.clone());
         let sub = reception_subtitle(task);
         widgets::clipped_text(
             &painter,
@@ -4881,12 +5921,16 @@ impl MuranApp {
             }
             "downloading" if task.connections > 0 => "等待下一份文件".to_owned(),
             "downloading" => "等待服务器响应".to_owned(),
-            "pausing" => "正在暂停…".to_owned(),
-            "paused" => "已暂停".to_owned(),
-            "failed" => "下载中断".to_owned(),
-            "cancelling" => "正在取消…".to_owned(),
-            "cancelled" => "已取消，未保留文件".to_owned(),
-            _ => "已存入馆藏".to_owned(),
+            "pausing" => "正在暂停…".into(),
+            "paused" => "已暂停".into(),
+            "failed" => "下载中断".into(),
+            "cancelling" => "正在取消…".into(),
+            // The terminal states only claim what is true: a card that still
+            // owns a staging folder to clean must not say "no files kept".
+            "cancelled" if problem.is_some() => "已取消 · 暂存待清理".into(),
+            "cancelled" => "已取消，未保留文件".into(),
+            "done" if problem.is_some() => "已存入馆藏 · 暂存待清理".into(),
+            _ => "已存入馆藏".into(),
         };
         painter.text(
             Pos2::new(rect.left() + 22.0, rect.top() + 76.0),
@@ -4902,52 +5946,52 @@ impl MuranApp {
         painter.text(
             Pos2::new(rect.right() - 22.0, rect.top() + 76.0),
             Align2::RIGHT_TOP,
-            format!(
-                "{} / {}",
-                theme::fmt_bytes(task.done_bytes),
-                theme::fmt_bytes(task.total_bytes)
-            ),
+            if metrics.narrow {
+                // The title takes the whole first row in the narrow layout;
+                // the percentage joins the status row instead of squeezing
+                // the title into ~80 px.
+                format!("{pct}%")
+            } else {
+                format!(
+                    "{} / {}",
+                    theme::fmt_bytes(task.done_bytes),
+                    theme::fmt_bytes(task.total_bytes)
+                )
+            },
             theme::ui(10.5),
             theme::MUTED,
         );
-        let detail = if status == "downloading" && !assembling {
-            let name = task
-                .current_file
-                .as_deref()
-                .map(|p| p.rsplit('/').next().unwrap_or(p))
-                .unwrap_or("");
-            format!(
-                "{} / {}  ·  {}    {} 路并行  ·  峰值 {}/s",
-                task.files_done,
-                task.files_total,
-                name,
-                task.connections,
-                theme::fmt_bytes(task.peak_bps)
-            )
-        } else if let Some(problem) = &problem {
-            problem.clone()
-        } else if status == "done" {
-            format!("{} 个文件，已存入馆藏。", task.files_total)
+        let detail_y = rect.top() + 94.0;
+        let detail_h = if let Some(galley) = &detail_galley {
+            let h = galley.size().y;
+            painter.galley(
+                Pos2::new(rect.left() + 22.0, detail_y),
+                galley.clone(),
+                detail_color,
+            );
+            h
         } else {
-            format!(
-                "{} / {} 个文件  ·  {} 路并行",
-                task.files_done, task.files_total, task.connections
-            )
+            widgets::clipped_text(
+                &painter,
+                Pos2::new(rect.left() + 22.0, rect.top() + 96.0),
+                &detail,
+                theme::ui(10.5),
+                detail_color,
+                detail_w,
+            );
+            16.0
         };
-        widgets::clipped_text(
-            &painter,
-            Pos2::new(rect.left() + 22.0, rect.top() + 96.0),
-            &detail,
-            theme::ui(10.5),
-            if problem.is_some() && status != "downloading" {
-                Color32::from_rgb(221, 155, 139)
-            } else {
-                theme::MUTED
-            },
-            width - 44.0,
-        );
+        ui.interact(
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 22.0, detail_y),
+                Vec2::new(detail_w, detail_h.max(16.0)),
+            ),
+            ui.scope_id().with(("task-detail", task.id.as_str())),
+            Sense::hover(),
+        )
+        .on_hover_text(detail.clone());
         // Actions are right-aligned in reading order, least destructive first.
-        let button_y = rect.top() + 116.0;
+        let button_y = rect.top() + 116.0 + extra;
         let mut button_x = rect.right() - 18.0;
         let mut push_button =
             |ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool, id: (&str, &str)| -> bool {
@@ -5062,7 +6106,7 @@ impl MuranApp {
                 if push_button(
                     ui,
                     if problem.is_some() {
-                        "再试清理"
+                        "重试清理"
                     } else {
                         "知道了"
                     },
@@ -5083,7 +6127,7 @@ impl MuranApp {
                 if push_button(
                     ui,
                     if problem.is_some() {
-                        "再试清理"
+                        "重试清理"
                     } else {
                         "知道了"
                     },
@@ -5105,10 +6149,16 @@ impl MuranApp {
                         ("task-again", &task.id),
                     )
                 {
-                    // Dismissing a clean cancellation only forgets its card;
-                    // the input on the right can be used to choose again.
-                    if let Err(error) = self.runtime.dismiss_transfer(&task.id) {
-                        self.error(reception_error(error));
+                    // A real restart: forget the cancelled card and inspect
+                    // the same public work address again. The address is
+                    // carried internally so an internal work id never appears
+                    // in the composer field.
+                    match self.runtime.dismiss_transfer(&task.id) {
+                        Ok(()) => {
+                            self.pages.inbox_again = Some(task.work_id.clone());
+                            ui.ctx().request_repaint();
+                        }
+                        Err(error) => self.error(reception_error(error)),
                     }
                 }
             }
@@ -5121,6 +6171,27 @@ impl MuranApp {
         let Some(mut inbox) = self.pages.inbox.take() else {
             return;
         };
+        if let Some(work_id) = self.pages.inbox_again.take() {
+            if inbox.inspection.is_none() && !inbox.inspecting && !inbox.planning {
+                let runtime = self.runtime.clone();
+                let tx = inbox.tx.clone();
+                let ctx = ui.ctx().clone();
+                inbox.input.clear();
+                inbox.inspected_input = work_id.clone();
+                inbox.inspection = None;
+                inbox.chosen.clear();
+                inbox.start_error = None;
+                inbox.inspect_pending = false;
+                inbox.inspecting = true;
+                let _ = std::thread::Builder::new()
+                    .name("muran-inspect".into())
+                    .spawn(move || {
+                        let result = runtime.inspect_transfer(&work_id);
+                        let _ = tx.send(InboxMessage::Inspected(result));
+                        ctx.request_repaint();
+                    });
+            }
+        }
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
         let left = 48.0;
@@ -5285,29 +6356,36 @@ impl MuranApp {
                     });
             }
         }
-        if self.snapshot.root.is_some() {
-            paragraph(
-                &painter,
-                Pos2::new(cx, composer.top() + 202.0),
-                "匿名访客只留内存；仅读取公开目录，整部核对后下载。",
-                theme::ui(11.0),
-                theme::MUTED,
-                cw,
-            );
-        }
-        if let Some(error) = &inbox.start_error {
-            let top = composer.bottom() - 84.0;
-            let err_galley = painter.layout(
+        // The privacy line and the failure sentence are stacked from the
+        // bottom of the composer, so a wrapped error can never paint over the
+        // privacy promise or the primary button above it.
+        let privacy_galley = painter.layout(
+            "匿名访客只留内存；仅读取公开目录，整部核对后下载。".to_owned(),
+            theme::ui(11.0),
+            theme::MUTED,
+            cw,
+        );
+        let error_galley = inbox.start_error.as_ref().map(|error| {
+            painter.layout(
                 reception_error(error.clone()),
                 theme::ui(11.0),
                 Color32::from_rgb(237, 157, 138),
                 cw,
-            );
+            )
+        });
+        let mut bottom_y = composer.bottom() - 12.0;
+        if let Some(galley) = error_galley {
+            bottom_y -= galley.size().y;
             painter.galley(
-                Pos2::new(cx, top),
-                err_galley.clone(),
+                Pos2::new(cx, bottom_y),
+                galley,
                 Color32::from_rgb(237, 157, 138),
             );
+            bottom_y -= 8.0;
+        }
+        if self.snapshot.root.is_some() {
+            bottom_y -= privacy_galley.size().y;
+            painter.galley(Pos2::new(cx, bottom_y), privacy_galley, theme::MUTED);
         }
         if inbox.inspecting || inbox.planning {
             ui.ctx().request_repaint_after(Duration::from_millis(70));
@@ -5327,48 +6405,72 @@ impl MuranApp {
     ) {
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
-        let panel = Rect::from_min_max(Pos2::new(48.0, 212.0), Pos2::new(w - 48.0, bottom - 20.0));
+        // Escape returns to the editable composer, exactly like the visible
+        // "返回修改" button. It is ignored while a plan is being prepared.
+        let mut leave = !inbox.planning
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let panel_top = inspection_panel_top(bottom);
+        let compact = panel_top < 200.0;
+        let panel = Rect::from_min_max(
+            Pos2::new(48.0, panel_top),
+            Pos2::new(w - 48.0, bottom - 20.0),
+        );
         widgets::card(
             &painter,
             panel,
             Color32::from_rgba_unmultiplied(32, 19, 28, 238),
             16.0,
         );
-        let x = panel.left() + 28.0;
-        let inner_w = panel.width() - 56.0;
-        let mut y = panel.top() + 28.0;
-        let title_color = theme::PAPER;
+        let inset = if compact { 20.0 } else { 28.0 };
+        let x = panel.left() + inset;
+        let inner_w = panel.width() - inset * 2.0;
         let title = displayed_title(
             &inspection.title,
             &[&inspection.work_id, &inspection.suggested_folder],
         );
-        let title_h = paragraph(
+        let title_y = if compact { 12.0 } else { 28.0 };
+        let title_h = paragraph_limited(
             &painter,
-            Pos2::new(x, y),
+            Pos2::new(x, panel.top() + title_y),
             &title,
-            theme::display(29.0),
-            title_color,
+            theme::display(if compact { 22.0 } else { 29.0 }),
+            theme::PAPER,
             inner_w - 70.0,
+            2,
         );
-        // Fit the fixed-height option and action zones even for long titles.
-        let y_after_title = y + title_h.min(76.0) + 5.0;
+        if title.chars().count() > 18 {
+            ui.interact(
+                Rect::from_min_size(
+                    Pos2::new(x, panel.top() + title_y),
+                    Vec2::new(inner_w - 70.0, title_h.max(1.0)),
+                ),
+                ui.scope_id().with("inbox-inspection-title"),
+                Sense::hover(),
+            )
+            .on_hover_text(title.clone());
+        }
+        // The geometry reserves a capped two-row title, one fixed line for
+        // the error, a bounded footer block and the action row. The option
+        // list is laid out strictly between heading and footer, so it can
+        // never paint over the coverage sentence or the buttons.
+        let geo = inspection_geometry(compact, panel.height(), title_h);
         let summary = inspection_summary(inspection);
         widgets::clipped_text(
             &painter,
-            Pos2::new(x, y_after_title),
+            Pos2::new(x, panel.top() + geo.summary_y),
             &summary,
             theme::ui(10.5),
             theme::MUTED,
-            inner_w,
+            if compact { inner_w - 130.0 } else { inner_w },
         );
-        y = y_after_title + 26.0;
-        widgets::divider(&painter, y, x, x + inner_w);
-        y += 14.0;
+        let divider_y = panel.top() + geo.summary_y + if compact { 10.0 } else { 26.0 };
+        widgets::divider(&painter, divider_y, x, x + inner_w);
+        let heading_y = panel.top() + geo.heading_y;
         painter.text(
-            Pos2::new(x, y),
+            Pos2::new(x, heading_y),
             Align2::LEFT_TOP,
             "选择要下载的音频（可多选）",
-            theme::ui(13.0),
+            theme::ui(if compact { 12.0 } else { 13.0 }),
             theme::PAPER,
         );
         let all_chosen = !inspection.options.is_empty()
@@ -5377,8 +6479,11 @@ impl MuranApp {
                 .iter()
                 .all(|option| option_is_chosen(&inbox.chosen, &option.id));
         let all_rect = Rect::from_min_size(
-            Pos2::new(x + inner_w - 122.0, y - 5.0),
-            Vec2::new(122.0, 28.0),
+            Pos2::new(
+                x + inner_w - 122.0,
+                heading_y - if compact { 7.0 } else { 5.0 },
+            ),
+            Vec2::new(122.0, if compact { 26.0 } else { 28.0 }),
         );
         if widgets::button(
             ui,
@@ -5401,12 +6506,11 @@ impl MuranApp {
             };
             inbox.start_error = None;
         }
-        y += 29.0;
-        let buttons_y = panel.bottom() - 60.0;
-        let guard_y = buttons_y - 45.0;
+        let buttons_y = panel.top() + geo.buttons_y;
+        let guard_y = panel.top() + geo.guard_y;
         let opt_area = Rect::from_min_max(
-            Pos2::new(x, y),
-            Pos2::new(x + inner_w, (guard_y - 34.0).max(y + 58.0)),
+            Pos2::new(x, panel.top() + geo.options_top),
+            Pos2::new(x + inner_w, panel.top() + geo.options_bottom),
         );
         // Rows with omitted captions need three separate lines: the option
         // name, its extras summary, and the warning naming omitted subtitles.
@@ -5419,6 +6523,7 @@ impl MuranApp {
         egui::ScrollArea::vertical()
             .id_salt("inbox-options-scroll")
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(&mut child, |ui| {
                 ui.set_width(inner_w);
                 for (i, option) in inspection.options.iter().enumerate() {
@@ -5440,14 +6545,24 @@ impl MuranApp {
             inner_w,
         );
         if let Some(error) = &inbox.start_error {
-            widgets::clipped_text(
+            let screened = reception_error(error.clone());
+            let error_y = panel.top() + geo.error_y;
+            paragraph_limited(
                 &painter,
-                Pos2::new(x, guard_y - 22.0),
-                &reception_error(error.clone()),
+                Pos2::new(x, error_y),
+                &screened,
                 theme::ui(11.0),
                 Color32::from_rgb(237, 157, 138),
                 inner_w,
+                2,
             );
+            let error_id = ui.scope_id().with("inbox-inspection-error");
+            ui.interact(
+                Rect::from_min_size(Pos2::new(x, error_y), Vec2::new(inner_w, 34.0)),
+                error_id,
+                Sense::hover(),
+            )
+            .on_hover_text(screened);
         }
         let primary_w = 158.0;
         let primary_rect = Rect::from_min_size(
@@ -5497,6 +6612,9 @@ impl MuranApp {
         )
         .clicked()
         {
+            leave = true;
+        }
+        if leave {
             inbox.inspection = None;
             inbox.start_error = None;
             inbox.input = inbox.inspected_input.clone();
@@ -5535,7 +6653,17 @@ impl MuranApp {
             theme::display(32.0),
             theme::PAPER,
         );
-        let Some(library) = self.snapshot.library.clone() else {
+        // An empty library view (or none at all) is shown through the same
+        // root-aware empty state below. This also keeps the detail rail from
+        // ever indexing into an empty work list.
+        let library = self
+            .snapshot
+            .library
+            .clone()
+            .filter(|library| !library.works.is_empty());
+        let Some(library) = library else {
+            let root = self.snapshot.root.clone();
+            let copy = empty_library_copy(root.as_deref());
             let panel = Rect::from_min_max(Pos2::new(left, 220.0), Pos2::new(right, bottom - 22.0));
             widgets::card(
                 &painter,
@@ -5543,38 +6671,151 @@ impl MuranApp {
                 Color32::from_rgba_unmultiplied(31, 18, 26, 170),
                 16.0,
             );
-            let c = Pos2::new(panel.center().x, panel.center().y - 44.0);
-            painter.circle_stroke(c, 42.0, Stroke::new(1.0, alpha(theme::COPPER, 0.45)));
-            widgets::draw_icon(&painter, "folder", c, 28.0, theme::COPPER_BRIGHT);
+            let c = Pos2::new(panel.center().x, panel.top() + 58.0);
+            painter.circle_stroke(c, 34.0, Stroke::new(1.0, alpha(theme::COPPER, 0.45)));
+            widgets::draw_icon(&painter, "folder", c, 24.0, theme::COPPER_BRIGHT);
             painter.text(
-                Pos2::new(c.x, c.y + 75.0),
+                Pos2::new(c.x, panel.top() + 112.0),
                 Align2::CENTER_CENTER,
-                "尚未选择文件夹",
-                theme::display(28.0),
+                copy.title,
+                theme::display(26.0),
                 theme::PAPER,
             );
-            painter.text(
-                Pos2::new(c.x, c.y + 112.0),
-                Align2::CENTER_CENTER,
-                "选一个存音乐的文件夹，原文件不会被移动。",
-                theme::ui(12.5),
-                theme::MUTED,
-            );
-            let b = Rect::from_center_size(Pos2::new(c.x, c.y + 160.0), Vec2::new(210.0, 44.0));
-            if widgets::button(
-                ui,
-                b,
-                "library-choose-empty",
-                "选一个聆听文件夹",
-                ButtonKind::Primary,
-                true,
-            )
-            .clicked()
-            {
-                if let Err(error) = self.runtime.choose_folder() {
-                    self.error(error);
-                } else {
-                    self.refresh();
+            if let Some(root) = root.as_deref() {
+                let path_w = (panel.width() - 80.0).max(160.0);
+                let path_x = panel.center().x - path_w * 0.5;
+                let path_y = panel.top() + 134.0;
+                widgets::clipped_text(
+                    &painter,
+                    Pos2::new(path_x, path_y),
+                    &format!("文件夹   {root}"),
+                    theme::ui(10.5),
+                    theme::MUTED,
+                    path_w,
+                );
+                let path_id = ui.scope_id().with("library-empty-root-path");
+                ui.interact(
+                    Rect::from_min_size(Pos2::new(path_x, path_y - 2.0), Vec2::new(path_w, 20.0)),
+                    path_id,
+                    Sense::hover(),
+                )
+                .on_hover_text(root.to_owned());
+                let body = painter.layout(
+                    copy.body.to_owned(),
+                    theme::ui(12.0),
+                    theme::MUTED,
+                    (panel.width() - 120.0).max(160.0),
+                );
+                painter.galley(
+                    Pos2::new(panel.center().x - body.size().x * 0.5, panel.top() + 156.0),
+                    body,
+                    theme::MUTED,
+                );
+                let button_y = panel.top() + 196.0;
+                let sizes = [
+                    (112.0, "重新扫描"),
+                    (128.0, "更换文件夹…"),
+                    (124.0, "看看开放古典"),
+                ];
+                let gap = 8.0;
+                let total: f32 = sizes.iter().map(|(w, _)| *w).sum::<f32>() + gap * 2.0;
+                let mut bx = panel.center().x - total * 0.5;
+                let rescan =
+                    Rect::from_min_size(Pos2::new(bx, button_y), Vec2::new(sizes[0].0, 38.0));
+                bx += sizes[0].0 + gap;
+                let change =
+                    Rect::from_min_size(Pos2::new(bx, button_y), Vec2::new(sizes[1].0, 38.0));
+                bx += sizes[1].0 + gap;
+                let scores =
+                    Rect::from_min_size(Pos2::new(bx, button_y), Vec2::new(sizes[2].0, 38.0));
+                if widgets::button(
+                    ui,
+                    rescan,
+                    "library-empty-rescan",
+                    "重新扫描",
+                    ButtonKind::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    match self.runtime.rescan() {
+                        Ok(snapshot) => {
+                            let still_empty = snapshot.library.is_none() && snapshot.root.is_some();
+                            self.snapshot = snapshot;
+                            self.pages.expanded_work = None;
+                            self.pages.art_page = 0;
+                            if still_empty {
+                                self.notice("重新扫描完成，这里还没有可播放的音频。");
+                            } else {
+                                self.notice("已重新扫描。");
+                            }
+                        }
+                        Err(error) if error == crate::backend::library::NO_AUDIO_MESSAGE => {
+                            self.notice("重新扫描完成，这里还没有可播放的音频。");
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+                if widgets::button(
+                    ui,
+                    change,
+                    "library-empty-change-root",
+                    "更换文件夹…",
+                    ButtonKind::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    match self.runtime.choose_folder() {
+                        Ok(snapshot) => {
+                            let notice = folder_change_notice(Some(root), snapshot.root.as_deref());
+                            self.snapshot = snapshot;
+                            self.pages.expanded_work = None;
+                            self.pages.art_page = 0;
+                            self.notice(notice);
+                        }
+                        Err(error) => self.error(error),
+                    }
+                }
+                if widgets::button(
+                    ui,
+                    scores,
+                    "library-empty-scores",
+                    "看看开放古典",
+                    ButtonKind::Soft,
+                    true,
+                )
+                .clicked()
+                {
+                    self.screen = Screen::Scores;
+                }
+            } else {
+                painter.text(
+                    Pos2::new(c.x, panel.top() + 132.0),
+                    Align2::CENTER_CENTER,
+                    copy.body,
+                    theme::ui(12.5),
+                    theme::MUTED,
+                );
+                let b = Rect::from_center_size(
+                    Pos2::new(c.x, panel.top() + 196.0),
+                    Vec2::new(210.0, 42.0),
+                );
+                if widgets::button(
+                    ui,
+                    b,
+                    "library-choose-empty",
+                    "选一个聆听文件夹",
+                    ButtonKind::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    if let Err(error) = self.runtime.choose_folder() {
+                        self.error(error);
+                    } else {
+                        self.refresh();
+                    }
                 }
             }
             return;
@@ -5644,46 +6885,6 @@ impl MuranApp {
             }
         }
         let top = layout.top;
-        if library.works.is_empty() {
-            let panel = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom - 22.0));
-            widgets::card(
-                &painter,
-                panel,
-                Color32::from_rgba_unmultiplied(31, 18, 26, 170),
-                16.0,
-            );
-            let c = Pos2::new(panel.center().x, panel.center().y - 30.0);
-            painter.circle_stroke(c, 42.0, Stroke::new(1.0, alpha(theme::COPPER, 0.45)));
-            widgets::draw_icon(&painter, "folder", c, 28.0, theme::COPPER_BRIGHT);
-            painter.text(
-                Pos2::new(c.x, c.y + 76.0),
-                Align2::CENTER_CENTER,
-                "这里还没有作品",
-                theme::display(27.0),
-                theme::PAPER,
-            );
-            painter.text(
-                Pos2::new(c.x, c.y + 112.0),
-                Align2::CENTER_CENTER,
-                "放入音乐后重新扫描，或从开放古典下载。",
-                theme::ui(12.5),
-                theme::MUTED,
-            );
-            let b = Rect::from_center_size(Pos2::new(c.x, c.y + 158.0), Vec2::new(170.0, 42.0));
-            if widgets::button(
-                ui,
-                b,
-                "library-empty-scores",
-                "看看开放古典",
-                ButtonKind::Primary,
-                true,
-            )
-            .clicked()
-            {
-                self.screen = Screen::Scores;
-            }
-            return;
-        }
         #[cfg(debug_assertions)]
         library_stage!("buttons");
         let selected_id = self
@@ -5739,11 +6940,13 @@ impl MuranApp {
                         ui.add_space(8.0);
                         continue;
                     }
-                    let resp = ui.interact(
-                        row,
-                        ui.scope_id().with(("library-work", work.id.as_str())),
-                        Sense::click(),
-                    );
+                    let resp = ui
+                        .interact(
+                            row,
+                            ui.scope_id().with(("library-work", work.id.as_str())),
+                            Sense::click(),
+                        )
+                        .on_hover_text(library_title(work));
                     let selected = work.id == selected_id;
                     let playing_here =
                         self.snapshot.playback.work_id.as_deref() == Some(work.id.as_str());
@@ -5771,6 +6974,9 @@ impl MuranApp {
                         ),
                         StrokeKind::Inside,
                     );
+                    if resp.has_focus() {
+                        paint_focus_ring(&painter, row, 12.0);
+                    }
                     let thumb = Rect::from_min_size(
                         Pos2::new(row.left() + 10.0, row.top() + 10.0),
                         Vec2::splat(66.0),
@@ -5853,7 +7059,21 @@ impl MuranApp {
                             theme::COPPER,
                         );
                     }
-                    if resp.clicked() {
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            selected,
+                            format!(
+                                "{}，{} 轨，{} 张画片",
+                                library_title(work),
+                                work.tracks.len(),
+                                work.artworks.len()
+                            ),
+                        )
+                    });
+                    keep_focus_visible(&resp);
+                    if resp.clicked() || row_keyboard_activated(ui, &resp, false) {
                         self.pages.expanded_work = Some(work.id.clone());
                         self.pages.art_page = 0;
                     }
@@ -5933,14 +7153,26 @@ impl MuranApp {
         let info_w = (info_right - info_x).max(1.0);
         let mut y = detail.top() + detail_pad;
         let title = library_title(work);
-        let title_h = paragraph(
+        let title_h = paragraph_limited(
             &painter,
             Pos2::new(info_x, y),
             &title,
             theme::display(if dense { 22.0 } else { 29.0 }),
             theme::PAPER,
             info_w,
+            2,
         );
+        if title.chars().count() > 22 {
+            let title_id = ui
+                .scope_id()
+                .with(("library-detail-title", work.id.as_str()));
+            ui.interact(
+                Rect::from_min_size(Pos2::new(info_x, y), Vec2::new(info_w, title_h.max(1.0))),
+                title_id,
+                Sense::hover(),
+            )
+            .on_hover_text(title.clone());
+        }
         y += title_h + 2.0;
         painter.text(
             Pos2::new(info_x, y),
@@ -5987,11 +7219,13 @@ impl MuranApp {
                     Pos2::new(info_x + (offset - start) as f32 * art_stride, art_top),
                     Vec2::splat(art_tile),
                 );
-                let resp = ui.interact(
-                    r,
-                    ui.scope_id().with(("library-art", path.as_str())),
-                    Sense::click(),
-                );
+                let resp = ui
+                    .interact(
+                        r,
+                        ui.scope_id().with(("library-art", path.as_str())),
+                        Sense::click(),
+                    )
+                    .on_hover_text("设为封面");
                 let tex = if ui.is_rect_visible(r) {
                     self.art.thumb_async(ui.ctx(), path, 128)
                 } else {
@@ -6036,7 +7270,19 @@ impl MuranApp {
                         StrokeKind::Outside,
                     );
                 }
-                if resp.clicked() && !chosen {
+                if resp.has_focus() {
+                    paint_focus_ring(&painter, r.expand(2.0), 7.0);
+                }
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        true,
+                        chosen,
+                        format!("画片 {} / {}，设为封面", offset + 1, work.artworks.len()),
+                    )
+                });
+                keep_focus_visible(&resp);
+                if (resp.clicked() || row_keyboard_activated(ui, &resp, false)) && !chosen {
                     match self.runtime.select_art(&work.id, path) {
                         Ok(snapshot) => {
                             self.snapshot = snapshot;
@@ -6129,11 +7375,13 @@ impl MuranApp {
                             ui.add_space(2.0);
                             continue;
                         }
-                        let resp = ui.interact(
-                            row,
-                            ui.scope_id().with(("library-track", track.id.as_str())),
-                            Sense::click(),
-                        );
+                        let resp = ui
+                            .interact(
+                                row,
+                                ui.scope_id().with(("library-track", track.id.as_str())),
+                                Sense::click(),
+                            )
+                            .on_hover_text(track.title.clone());
                         let active = self.snapshot.playback.track_id.as_deref()
                             == Some(track.id.as_str())
                             && self.snapshot.playback.work_id.as_deref() == Some(work.id.as_str());
@@ -6141,6 +7389,9 @@ impl MuranApp {
                             painter.rect_filled(row, 8.0, alpha(theme::COPPER, 0.10));
                         } else if resp.hovered() {
                             painter.rect_filled(row, 8.0, alpha(theme::PAPER, 0.055));
+                        }
+                        if resp.has_focus() {
+                            paint_focus_ring(&painter, row, 8.0);
                         }
                         painter.text(
                             Pos2::new(row.left() + 14.0, row.center().y),
@@ -6188,7 +7439,31 @@ impl MuranApp {
                                 34.0,
                             );
                         }
-                        if resp.clicked() {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                true,
+                                active,
+                                format!(
+                                    "{:02} {}，{}",
+                                    i + 1,
+                                    track.title,
+                                    if active {
+                                        if self.snapshot.playback.playing {
+                                            "正在听"
+                                        } else {
+                                            "停在这里"
+                                        }
+                                    } else if track.played {
+                                        "听过"
+                                    } else {
+                                        "未播放"
+                                    }
+                                ),
+                            )
+                        });
+                        keep_focus_visible(&resp);
+                        if resp.clicked() || row_keyboard_activated(ui, &resp, false) {
                             let result = (|| -> Result<(), String> {
                                 let before = self.runtime.snapshot();
                                 let same_work =
@@ -6228,6 +7503,17 @@ impl MuranApp {
                         ui.add_space(2.0);
                     }
                 });
+        } else {
+            // Never drop the track list silently: at the minimum window a
+            // long title can leave too little room, so say so instead.
+            paragraph(
+                &painter,
+                Pos2::new(detail.left() + detail_pad, list_top + 2.0),
+                "窗口较矮，曲目暂未显示。放大窗口后即可查看。",
+                theme::ui(11.0),
+                theme::MUTED,
+                (detail.width() - detail_pad * 2.0).max(120.0),
+            );
         }
         #[cfg(debug_assertions)]
         library_stage!("details-and-tracks");
@@ -6261,26 +7547,44 @@ impl MuranApp {
             self.refresh();
             self.screen = Screen::Room;
         }
-        let delete_b = Rect::from_min_size(
-            Pos2::new(detail.right() - detail_pad - 110.0, action_top),
-            Vec2::new(110.0, 30.0),
-        );
-        let del_label = if self.pages.delete_busy {
-            "正在移出…"
+        if is_root_work(&work.directory, &library.root) {
+            // The listening root itself cannot be deleted as an ordinary
+            // work. Do not offer an action that is guaranteed to fail.
+            let hint_w = 236.0;
+            let hint_x = detail.right() - detail_pad - hint_w;
+            widgets::clipped_text(
+                &painter,
+                Pos2::new(hint_x, action_top + 9.0),
+                ROOT_WORK_DELETE_ACTION,
+                theme::ui(10.5),
+                theme::MUTED,
+                hint_w,
+            );
+            let hint_id = ui.scope_id().with("library-delete-root-hint");
+            ui.interact(
+                Rect::from_min_size(Pos2::new(hint_x, action_top), Vec2::new(hint_w, 30.0)),
+                hint_id,
+                Sense::hover(),
+            )
+            .on_hover_text(ROOT_WORK_DELETE_TOOLTIP);
         } else {
-            "移出馆藏…"
-        };
-        if widgets::button(
-            ui,
-            delete_b,
-            "library-delete-open",
-            del_label,
-            ButtonKind::Danger,
-            !self.pages.delete_busy,
-        )
-        .clicked()
-        {
-            self.pages.delete_candidate = Some(work.id.clone());
+            let delete_b = Rect::from_min_size(
+                Pos2::new(detail.right() - detail_pad - 110.0, action_top),
+                Vec2::new(110.0, 30.0),
+            );
+            let del_label = delete_work_label(self.pages.delete_busy);
+            if widgets::button(
+                ui,
+                delete_b,
+                "library-delete-open",
+                del_label,
+                ButtonKind::Danger,
+                !self.pages.delete_busy,
+            )
+            .clicked()
+            {
+                self.pages.delete_candidate = Some(work.id.clone());
+            }
         }
         #[cfg(debug_assertions)]
         library_stage!("end");
@@ -6393,8 +7697,16 @@ impl MuranApp {
                     Pos2::new(glow_card.right() - 39.0, y + 28.0),
                     Vec2::new(44.0, 30.0),
                 );
-                if widgets::toggle(ui, glow_toggle, "pref-glow-toggle", prefs.glow_enabled)
-                    .clicked()
+                if widgets::toggle_labeled(
+                    ui,
+                    glow_toggle,
+                    "pref-glow-toggle",
+                    prefs.glow_enabled,
+                    true,
+                    "随声微光",
+                    "",
+                )
+                .clicked()
                 {
                     match self.runtime.set_glow(!prefs.glow_enabled, displayed_glow) {
                         Ok(snapshot) => {
@@ -6430,7 +7742,7 @@ impl MuranApp {
                     Pos2::new(x + 18.0, y + 92.0),
                     Vec2::new(left_w - 36.0, 22.0),
                 );
-                let (glow_resp, glow_next) = widgets::slider(
+                let (glow_resp, glow_next) = widgets::slider_labeled(
                     ui,
                     glow_slider,
                     "pref-glow-slider",
@@ -6439,6 +7751,8 @@ impl MuranApp {
                     1.0,
                     prefs.glow_enabled,
                     theme::COPPER,
+                    "随声微光亮度",
+                    "先打开随声微光",
                 );
                 let mut commit_glow = None;
                 if let Some(next) = glow_next {
@@ -6492,11 +7806,14 @@ impl MuranApp {
                     Pos2::new(relief_card.right() - 39.0, relief_y + 28.0),
                     Vec2::new(44.0, 30.0),
                 );
-                if widgets::toggle(
+                if widgets::toggle_labeled(
                     ui,
                     relief_toggle,
                     "pref-relief-toggle",
                     prefs.relief_enabled,
+                    true,
+                    "引力透镜 · 画片光场",
+                    "",
                 )
                 .clicked()
                 {
@@ -6537,7 +7854,7 @@ impl MuranApp {
                     Pos2::new(x + 18.0, relief_y + 93.0),
                     Vec2::new(left_w - 36.0, 22.0),
                 );
-                let (relief_resp, relief_next) = widgets::slider(
+                let (relief_resp, relief_next) = widgets::slider_labeled(
                     ui,
                     relief_slider,
                     "pref-relief-slider",
@@ -6546,6 +7863,8 @@ impl MuranApp {
                     100.0,
                     prefs.relief_enabled,
                     theme::COPPER,
+                    "引力透镜深度",
+                    "先打开引力透镜 · 画片光场",
                 );
                 let mut commit_relief = None;
                 if let Some(next) = relief_next {
@@ -6598,8 +7917,16 @@ impl MuranApp {
                     Pos2::new(auto_card.right() - 39.0, auto_y + 27.0),
                     Vec2::new(44.0, 30.0),
                 );
-                if widgets::toggle(ui, auto_toggle, "pref-auto-toggle", prefs.auto_organize)
-                    .clicked()
+                if widgets::toggle_labeled(
+                    ui,
+                    auto_toggle,
+                    "pref-auto-toggle",
+                    prefs.auto_organize,
+                    true,
+                    "自动整理",
+                    "",
+                )
+                .clicked()
                 {
                     match self.runtime.set_auto_organize(!prefs.auto_organize) {
                         Ok(snapshot) => {
@@ -6751,7 +8078,7 @@ impl MuranApp {
                         Pos2::new(rx + 18.0, row_y + 20.0),
                         Vec2::new(rw - 36.0, 22.0),
                     );
-                    let (response, next) = widgets::slider(
+                    let (response, next) = widgets::slider_labeled(
                         ui,
                         slider_r,
                         ("pref-rhythm-slider", i),
@@ -6760,6 +8087,8 @@ impl MuranApp {
                         *max,
                         true,
                         theme::COPPER,
+                        label,
+                        "",
                     );
                     if let Some(next) = next {
                         let quantized = ((next / *step).round() * *step).clamp(*min, *max) as u32;
