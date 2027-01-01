@@ -30,21 +30,14 @@ $installerScriptPath = Join-Path $native 'packaging\windows\installer.nsi'
 $packagingReadmePath = Join-Path $native 'packaging\windows\README.md'
 $verifySourcePath = Join-Path $native 'src\update\verify.rs'
 $nativeWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\native-release.yml'
-$disabledLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\legacy-tauri-release.yml.disabled'
-$activeLegacyWorkflowPath = Join-Path $RepositoryRoot '.github\workflows\release.yml'
+$signerManifestPath = Join-Path $PSScriptRoot 'sign-native\Cargo.toml'
+$signerLockPath = Join-Path $PSScriptRoot 'sign-native\Cargo.lock'
 $noticesGeneratorPath = Join-Path $PSScriptRoot 'New-NativeThirdPartyNotices.ps1'
 $noticesSourcesPath = Join-Path $PSScriptRoot 'third-party-license-overrides\SOURCES.json'
-foreach ($required in @($manifestPath, $lockPath, $licensePath, $noticesPath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath, $nativeWorkflowPath, $disabledLegacyWorkflowPath, $noticesGeneratorPath, $noticesSourcesPath)) {
+foreach ($required in @($manifestPath, $lockPath, $licensePath, $noticesPath, $rootLicensePath, $installerScriptPath, $packagingReadmePath, $verifySourcePath, $nativeWorkflowPath, $signerManifestPath, $signerLockPath, $noticesGeneratorPath, $noticesSourcesPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required native release input is missing: $required"
     }
-}
-if (Test-Path -LiteralPath $activeLegacyWorkflowPath -PathType Leaf) {
-    throw 'Legacy Tauri release workflow is active again: .github/workflows/release.yml would publish without the adopted LICENSE; keep it disabled and publish only the native channel.'
-}
-$disabledLegacyWorkflow = (Get-Content -Raw -LiteralPath $disabledLegacyWorkflowPath).Replace("`r`n", "`n")
-if (-not $disabledLegacyWorkflow.Contains('tauri-apps/tauri-action')) {
-    throw 'The disabled legacy Tauri release workflow must be retained as .github/workflows/legacy-tauri-release.yml.disabled.'
 }
 
 $cargo = Get-Command cargo -ErrorAction Stop

@@ -1,7 +1,7 @@
-//! Native update banner. It mirrors the legacy web banner: a one-line,
-//! top-centre notice at y=82 px, separate from the window chrome, with the
-//! same copy, progress bar and action order. The banner is a pure projection:
-//! it returns the action the user chose, never changes controller state.
+//! Native update banner: a one-line, top-centre notice at y=82 px, separate
+//! from the window chrome, with the action copy, progress bar and action
+//! order. The banner is a pure projection: it returns the action the user
+//! chose, never changes controller state.
 
 use super::controller::{FailureStage, Phase, UpdateView};
 use crate::theme::{self, alpha};

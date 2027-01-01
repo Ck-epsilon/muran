@@ -317,9 +317,6 @@ fn run_worker<E: AppEvents>(
             progress.bytes_done = edition.total_bytes;
             progress.tracks_done = edition.tracks.len();
             progress.work_id = Some(work_id);
-            // The artwork lives under the newly installed folder. The WebView
-            // shell admits it to its asset protocol; native reads it directly.
-            app.allow_artwork_root(&root);
             match runtime.rescan() {
                 Ok(snapshot) => app.library_changed(snapshot),
                 Err(error) => {

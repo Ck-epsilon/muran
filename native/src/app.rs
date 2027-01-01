@@ -723,8 +723,8 @@ const WELCOME_SCORES_SIZE: Vec2 = Vec2::new(142.0, 38.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WelcomeFailureKind {
-    /// A folder the shared runtime tried to open. The old Tauri page showed
-    /// this as "上次的文件夹现在打不开：{PlaybackView::error}".
+    /// A folder the shared runtime tried to open, shown as
+    /// "上次的文件夹现在打不开：{PlaybackView::error}".
     Folder,
     /// A refusal before any folder was opened, for example the incoming-transfer
     /// guard. It must not claim the folder itself could not be opened.
@@ -772,9 +772,8 @@ struct WelcomeRecovery {
 
 impl WelcomeRecovery {
     /// The block to paint. While the runtime snapshot carries a folder error
-    /// it is the source, exactly like the old Tauri `playback.error` block;
-    /// a local refusal (for example the incoming-transfer guard) fills in
-    /// when the snapshot has no error to show.
+    /// it is the source; a local refusal (for example the incoming-transfer
+    /// guard) fills in when the snapshot has no error to show.
     fn failure(&self, playback_error: Option<&str>) -> Option<WelcomeFailure> {
         playback_error
             .map(WelcomeFailure::folder)
@@ -795,7 +794,7 @@ impl WelcomeRecovery {
     /// The chooser returned Ok. `resolved` is whether that snapshot carries
     /// a new outcome: a library, an error, or a changed root. Ok without any
     /// of those is the dialog's cancel path: no failure is added or cleared,
-    /// just like the old Tauri page.
+    /// as in the earlier welcome page.
     fn chosen(&mut self, resolved: bool) {
         if resolved {
             self.local = None;
@@ -869,8 +868,8 @@ fn welcome_vignette_panel(rect: Rect) -> Rect {
 }
 
 /// Lay out the welcome page's text and its real controls. Without a failure
-/// every coordinate is the original welcome page. With one, the old Tauri
-/// failure block takes the slot above the actions and both actions move down.
+/// every coordinate is the original welcome page. With one, the failure block
+/// takes the slot above the actions and both actions move down.
 fn welcome_layout(
     painter: &egui::Painter,
     rect: Rect,
@@ -3310,7 +3309,6 @@ impl eframe::App for MuranApp {
         if self.activation.requested() {
             // A later launch of this same native app signals us instead of
             // showing a notice it cannot use to recover a hidden window.
-            // Tauri does the same for a second launch.
             self.restore_main(ctx);
         }
         let events = self.window_shell.poll(self.window_mode);

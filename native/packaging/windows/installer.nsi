@@ -58,7 +58,6 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) muran"
 
 Var WaitPid
 Var WantRestart
-Var UpdateMode
 Var BackedUp
 Var LicenseBackedUp
 Var LicenseCommitted
@@ -68,7 +67,6 @@ Var NoticesCommitted
 Function .onInit
   StrCpy $WaitPid ""
   StrCpy $WantRestart "0"
-  StrCpy $UpdateMode "0"
   ${GetParameters} $R0
   ClearErrors
   ${GetOptions} $R0 "/WAITPID=" $R1
@@ -80,22 +78,13 @@ Function .onInit
   ${IfNot} ${Errors}
     StrCpy $WantRestart "1"
   ${EndIf}
-  ClearErrors
-  ${GetOptions} $R0 "/UPDATE" $R1
-  ${IfNot} ${Errors}
-    StrCpy $UpdateMode "1"
-  ${EndIf}
 FunctionEnd
 
 ; The native updater supplies the old PID so it can finish saving, shut down
 ; playback and release both its executable and the single-instance mutex before
-; files are replaced. An older Tauri updater does not know this switch; give its
-; process::exit(0) a short grace period before trying the replacement.
+; files are replaced.
 Function WaitForPreviousProcess
   ${If} $WaitPid == ""
-    ${If} $UpdateMode == "1"
-      Sleep 1500
-    ${EndIf}
     Return
   ${EndIf}
   ; SYNCHRONIZE (0x00100000) is sufficient and does not require PROCESS_ALL_ACCESS.

@@ -6,7 +6,7 @@
 
 这是一个只为「好好听一首」而存在的 Windows 聆听室。把一部作品请进来，插画铺开，字幕落座，声音在只属于你的房间里响起。没有信息流，没有红点，没有“猜你喜欢”。只有你、画，和这一首。
 
-**[下载 Windows x64 正式版 1.21.6](https://github.com/Ck-epsilon/muran/releases/latest)**
+**[下载 Windows x64 正式版 1.21.6](https://github.com/Ck-epsilon/aura-muran/releases/latest)**
 
 ## 这间房，为好音乐准备了什么
 
@@ -24,7 +24,7 @@
 
 ## 现在就开始
 
-1. [下载 Windows x64 安装包](https://github.com/Ck-epsilon/muran/releases/latest)。
+1. [下载 Windows x64 安装包](https://github.com/Ck-epsilon/aura-muran/releases/latest)。
 2. 双击安装。它按当前 Windows 用户安装，不需要管理员权限。
 3. 从开始菜单打开 **幕间**，挑一首，关掉别的窗口。
 
@@ -32,4 +32,4 @@
 
 ## 许可
 
-幕间原创源代码与项目文档采用 **MITNC-1.0（MIT + NO CLAUDE License）**：带此许可证的代码，**除 Anthropic 公司外，任何人都可以自由使用**。完整条款、定义及例外以 [LICENSE](LICENSE) 原文为准；历史第三方组件的许可见 [docs/许可.md](docs/许可.md) 与 [native/THIRD_PARTY_NOTICES.txt](native/THIRD_PARTY_NOTICES.txt)。
+幕间原创源代码与项目文档采用 **MITNC-1.0（MIT + NO CLAUDE License）**：带此许可证的代码，**除 Anthropic 公司外，任何人都可以自由使用**。完整条款、定义及例外以 [LICENSE](LICENSE) 原文为准；第三方组件的许可见 [docs/许可.md](docs/许可.md) 与 [native/THIRD_PARTY_NOTICES.txt](native/THIRD_PARTY_NOTICES.txt)。

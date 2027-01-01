@@ -29,9 +29,9 @@ use tempfile::TempDir;
 
 /// The only manifest endpoint the production build ever requests.
 pub(crate) const UPDATE_ENDPOINT: &str =
-    "https://github.com/Ck-epsilon/muran/releases/latest/download/latest-native.json";
+    "https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json";
 /// The one platform key the native installer channel uses. There is no
-/// fallback to the old Tauri target keys.
+/// fallback to any other platform key.
 pub(crate) const UPDATE_TARGET: &str = "windows-x86_64-nsis";
 
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -327,7 +327,7 @@ mod tests {
     fn updater_channel_contract_is_pinned() {
         assert_eq!(
             UPDATE_ENDPOINT,
-            "https://github.com/Ck-epsilon/muran/releases/latest/download/latest-native.json"
+            "https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json"
         );
         assert_eq!(UPDATE_TARGET, "windows-x86_64-nsis");
         assert_eq!(STAGED_INSTALLER_NAME, "setup.exe");
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn update_urls_are_https_without_credentials_except_explicit_loopback_http() {
         assert!(allowed(
-            "https://github.com/Ck-epsilon/muran/releases/",
+            "https://github.com/Ck-epsilon/aura-muran/releases/",
             false
         ));
         assert!(allowed("https://example.com/latest.json?x=1#frag", false));

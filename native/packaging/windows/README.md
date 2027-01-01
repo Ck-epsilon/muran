@@ -1,12 +1,11 @@
 # Windows 原生安装器
 
-**路径基准：** 下文中的 `native/...` 和 `scripts/native-release/...` 均为发布仓路径，
-构建命令以 `native` 为当前目录。隔离开发仓 `native-1.21.0-dev` 没有 `native` 子目录及
-发布脚本：对应安装器和本说明在 `packaging/windows/`，许可与通知在仓根。
+**路径基准：** 下文中的 `native/...` 和 `scripts/native-release/...` 均为发布仓路径；
+构建命令以仓库根目录为基准。
 
-`installer.nsi` 是原生版的 per-user NSIS 安装器，默认沿用旧 Tauri 版的安装位置
-`%LOCALAPPDATA%\幕间\muran.exe`、卸载登记名「幕间」与应用身份，因此不会出现新旧两个
-幕间并存。聆听文件夹与 `%APPDATA%\studio.muran.listening-room` 下的数据不属于
+`installer.nsi` 是原生版的 per-user NSIS 安装器，使用安装位置
+`%LOCALAPPDATA%\幕间\muran.exe`、卸载登记名「幕间」与应用身份，升级保持同一位置。
+聆听文件夹与 `%APPDATA%\studio.muran.listening-room` 下的数据不属于
 安装目录，升级和卸载都不删除它们。
 
 ## 构建
@@ -14,7 +13,7 @@
 需要一个已构建的原生 exe（正式安装包使用启用 `native-updater` feature 的 release 构建）：
 
 ```powershell
-$makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
+$makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
 & $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.6 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
   "/DLICENSE_FILE=E:\path\to\muran\native\LICENSE" `
@@ -24,16 +23,16 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 ```
 
 `.github/workflows/native-release.yml` 在 `native-v<版本>` 标签上执行锁定测试、release
-构建、NSIS 打包、用受保护的旧 minisign 私钥给安装器签名、生成独立
-`latest-native.json`，并仅在资产检查通过后发布。它把原 v1.4.0 的 `latest.json` 原样
-附带到新 release，避免 GitHub 仓库级 latest 地址令旧 Tauri 客户端拿到混合更新源。
+构建、NSIS 打包、用 `scripts/native-release/sign-native` 的 Rust 签名器读取受保护的
+minisign 私钥给安装器签名、生成 `latest-native.json`，并仅在四项资产检查通过后发布：
+安装器、`.sig`、`.sha256` 与 `latest-native.json`。
 
 `LICENSE_FILE` 必须指向仓库中的 `native/LICENSE`（MITNC-1.0），源码根目录的 `LICENSE`
 与该文件逐字节相同。`NOTICES_FILE` 必须指向 `native/THIRD_PARTY_NOTICES.txt`。这份
 通知由 `scripts/native-release/New-NativeThirdPartyNotices.ps1` 从锁定的 Windows
 目标 Cargo 解析图与各 crate 归档中的实际许可文件生成；范围、来源哈希和每个条目的
-许可原文都在通知文件内。它包含解析图中 285 个第三方包（含构建时包及解析到、但当前
-特性未启用的条目），不等于断言这 285 个包都链接进最终可执行文件。发布预检固定这份
+许可原文都在通知文件内。它包含解析图中 296 个第三方包（含构建时包及解析到、但当前
+特性未启用的条目），不等于断言这 296 个包都链接进最终可执行文件。发布预检固定这份
 通知的 SHA-256，并在构建前用 `-Check` 重新从 `cargo metadata` 与随仓库保存的
 上游补充许可核对。
 
@@ -53,23 +52,25 @@ $makensis = "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"
 ## 更新协议
 
 - 应用只在用户点「重启更新」后启动本轮验签通过的安装器；
-- 原生参数为 `/S /UPDATE /R /WAITPID=<旧 PID>`；
+- 参数为 `/S /UPDATE /R /WAITPID=<旧 PID>`；安装器按 `/WAITPID` 等待旧进程退出，
+  `/UPDATE` 仅为保持既有调用形状而保留、不参与逻辑；
 - 安装器等待旧进程退出（最长 30 秒），先在同一目录写入 `muran.update.exe`；
 - 旧 `muran.exe` 改名为 `muran.exe.previous`，再把新文件改名到位；
 - 任何改名失败都恢复原 `muran.exe` 并移除未完成文件；成功安装后才保留上一版；
 - 更新失败不会覆盖用户数据。手动回滚时关闭幕间，把 `muran.exe.previous` 改名回
-  `muran.exe`；旧 Tauri 版在第一轮升级后也保存在这个回滚文件里。
-- 为兼容可能的旧 Tauri 更新器调用，接受 `/UPDATE /R` 并在没有 WAITPID 时给旧进程
-  1.5 秒退出时间；未把此兼容路径当作已验证的旧 Tauri 自动迁移方案。
+  `muran.exe`。
 
 ## 已验证范围
 
+以下小节是当时实际发布的验收记录，资产数量与安装器行为按当时版本记述；当前发布链
+只发布安装器、`.sig`、`.sha256` 与 `latest-native.json` 四项资产。
+
 ### 1.21.4 正式签名包（2026-12-26）
 
-[`native-v1.21.4`](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4) 是
+[`native-v1.21.4`](https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.4) 是
 该原生更新通道的正式发布，标签提交
 `647fe84736910aaaae55f18c2cf583bd8b761675`。run
-[51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919) 成功，
+[51904064919](https://github.com/Ck-epsilon/aura-muran/actions/runs/51904064919) 成功，
 2026-12-26T05:52:57Z 发布为正式、非预发布 Release，恰有五个公开资产。官方安装器
 10,481,946 字节，SHA-256
 `5f5bec1204950eab78c01b0274f02f2defe19df0f22035b9d012f1688abcc6f0`；独立验签器与
@@ -91,8 +92,8 @@ bundle 校验均退出 0。资产哈希、验签输出和匿名滚动地址回�
 - 用新包自带的 `uninstall.exe /S` 静默卸载 control 安装，退出 0；隔离安装目录、开始
   菜单快捷方式和 HKCU 登记消失，隔离房间数据指纹不变。最后恢复验收前的真实 1.21.2
   快照并独立回读，记录的全部基线字段一致、muran 进程数为 0。
-- 边界：这是已安装 1.21.2 的原机可逆验收，不是 clean-VM，不是从真实旧 Tauri 自动
-  迁移，也没有切换原机默认入口（仍为 1.21.2）。安装器没有 Authenticode 签名；磁盘满、
+- 边界：这是已安装 1.21.2 的原机可逆验收，不是 clean-VM，也不是从更早应用版本的
+  自动迁移，也没有切换原机默认入口（仍为 1.21.2）。安装器没有 Authenticode 签名；磁盘满、
   ACL 拒绝、掉电或进程被杀、恢复改名再次失败等失败域没有因这次验收而变为已覆盖。
 
 ### R27：1.21.3 含第三方通知的 test-mode 候选（2026-12-26）
@@ -128,7 +129,7 @@ MITNC `LICENSE.txt` 和开发调试 payload 编译出 16,602,775 字节的未签
   结束标记（501 个 crate 文件、35 个上游补充）与 CSV 逐包一致。
 
 R27 只覆盖这些本地可控分支。后续 1.21.4 的 run-03 已补上正式签名包、真实已安装旧
-原生版升级与卸载成功路径；仍未对真实旧 Tauri 自动迁移、磁盘满／ACL 拒绝写入／提交
+原生版升级与卸载成功路径；仍未对更早应用版本的自动迁移、磁盘满／ACL 拒绝写入／提交
 中途掉电或进程被杀、恢复改名再次失败、提交后快捷方式或登记写入失败、卸载占用等边界
 作验证；恢复改名仍不检查错误。不能把任一段记录当作整个安装过程或许可与通知之间的
 事务保证。

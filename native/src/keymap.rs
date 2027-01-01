@@ -283,11 +283,11 @@ fn help_command(chord: Chord) -> Option<HelpCommand> {
 pub fn route(mode: InputMode, chord: Chord) -> Option<UiCommand> {
     match mode {
         InputMode::Listening => binding_for(chord)
-            // The Tauri handler rejected Ctrl/Alt/Meta at the top, but did not
-            // reject Shift for its other keys: Shift+M, Shift+Enter and the
-            // physical Shift+digit/Space keys still reached the same action.
-            // Bindings that have a distinct Shift meaning (sentences and fine
-            // subtitle nudges) are matched first above and must not fall back.
+            // The handler rejects Ctrl/Alt/Meta at the top, but does not reject
+            // Shift for its other keys: Shift+M, Shift+Enter and the physical
+            // Shift+digit/Space keys still reach the same action. Bindings that
+            // have a distinct Shift meaning (sentences and fine subtitle
+            // nudges) are matched first above and must not fall back.
             // This is listening routing only: Shift+Tab and Shift+letter must
             // not become help-navigation commands.
             .or_else(|| {
@@ -342,7 +342,7 @@ pub fn key_input_available(ctx: &Context, modal_open: bool) -> bool {
     !modal_open && !ctx.egui_wants_keyboard_input()
 }
 
-/// Same inclusive `[0, duration - 60]` clamp as the Tauri2 handler.
+/// Same inclusive `[0, duration - 60]` clamp as the earlier handler.
 pub const fn seek_target(position_ms: u64, duration_ms: u64, delta_ms: i32) -> u64 {
     let upper = if duration_ms > 60 {
         duration_ms - 60

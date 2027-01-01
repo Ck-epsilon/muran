@@ -120,7 +120,7 @@ fn run() -> Result<(), String> {
     }
     let public_key_path =
         public_key_path.ok_or("missing --public-key <minisign-public-key-text>")?;
-    let signature_path = signature_path.ok_or("missing --signature <tauri-.sig-base64-file>")?;
+    let signature_path = signature_path.ok_or("missing --signature <updater-.sig-base64-file>")?;
     let installer_path = installer_path.ok_or("missing --installer <installer.exe>")?;
     let expected_raw = expected_version.ok_or("missing --version <MAJOR.MINOR.PATCH>")?;
     let expected = strict_stable_version(&expected_raw)?;
@@ -142,9 +142,9 @@ fn run() -> Result<(), String> {
     if signature_b64.is_empty() || signature_b64.len() > MAX_SIGNATURE_LEN {
         return Err("signature .sig text is empty or exceeds the updater's 8192-byte limit".into());
     }
-    let decoded = STANDARD
-        .decode(signature_b64.as_bytes())
-        .map_err(|_| "signature .sig is not standard base64 (the Tauri signature asset format)")?;
+    let decoded = STANDARD.decode(signature_b64.as_bytes()).map_err(|_| {
+        "signature .sig is not standard base64 (the native updater signature asset format)"
+    })?;
     let minisign_text = std::str::from_utf8(&decoded)
         .map_err(|_| "base64-decoded signature is not UTF-8 minisign text")?;
     let signature = Signature::decode(minisign_text)

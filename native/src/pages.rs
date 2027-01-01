@@ -1,5 +1,5 @@
 //! The non-listening rooms of the native shell. Every button here calls the
-//! shared production runtime directly; nothing is previewed with fake data.
+//! production runtime directly; nothing is previewed with fake data.
 
 use crate::app::{MuranApp, Screen};
 use crate::backend::classical::{self, ClassicalEdition, ClassicalProgress};
@@ -2431,10 +2431,10 @@ impl InboxState {
                     has_listening_folder,
                 )
             };
-            // The first accepted payload sets inspect_pending. Tauri ignores
-            // any further drops while its inspection is in flight, so do not
-            // overwrite that inspection or surface a busy toast for silently
-            // ignored later payloads from the same batch.
+            // The first accepted payload sets inspect_pending. Further drops
+            // are ignored while that inspection is in flight, so do not
+            // overwrite it or surface a busy toast for silently ignored later
+            // payloads from the same batch.
             if one.is_none() {
                 notice = None;
                 break;

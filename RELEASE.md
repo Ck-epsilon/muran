@@ -1,5 +1,7 @@
 # 发布记录：幕间原生版
 
+> 历史记录说明：以下各节是当时实际发布的记录，资产数量、校验脚本行为和附带文件均按当时版本记述。当前发布链已切换为纯原生 Rust 流程，只生成和发布四项资产（安装器、`.sig`、`.sha256`、`latest-native.json`），不再附带旧客户端兼容清单，也不再有旧 Tauri 发布工作流或 Tauri CLI 签名步骤；历史标签、Release 与资产保持原样。
+
 ## 1.21.6 发布记录（已发布，待用户更新验收）
 
 > 项目级固定参数见 [RELEASE_PROFILE.md](RELEASE_PROFILE.md)。本版从 0 / 2 开始；1.21.5 及更早记录保持原文。
@@ -8,7 +10,7 @@
 
 - 版本号：**1.21.6**；正式标签 `native-v1.21.6` → 提交 `64fc2fa3caad6a74b5329ca8a7df850a531cdc18`。公开 Release id `499115716`，`published_at=2026-12-27T02:59:13Z`，`draft=false`、`prerelease=false`，仓库 `/releases/latest`。
 - 交付范围：Windows x64 原生版 per-user 安装器、安装器签名与校验和、`latest-native.json` 原生更新源，以及为旧客户端保留的 `latest.json` 副本，共五个公开资产。安装器随附 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知；既有标签、Release 和历史记录不重写、不移动。
-- 交付给谁：GitHub `Ck-epsilon/muran` 的 Windows x64 原生版用户，包括已安装 1.21.5 的用户。本版是 1.21.5 之后的原生补丁发布。
+- 交付给谁：GitHub `Ck-epsilon/aura-muran` 的 Windows x64 原生版用户，包括已安装 1.21.5 的用户。本版是 1.21.5 之后的原生补丁发布。
 - 本版带入：应用图标嵌入 EXE；馆藏首帧异步缩略图与离屏行跳过；主聆听室字幕去黑底并移到画片下方；引力透镜在关闭 Windows 客户端动画时仍以指针快照可见；播放模式只画图标；收件台与更新图标区分；手账从当前界面、运行时、状态与文档移除；调音页增加左右声道峰值包络/12 段频谱/声像与相关度，以及 0.25 ms 近场串扰（默认 62%，可调）。这些改动在 R 提交前已完成的受影响模块定向回归与独立复核中验证；本轮只增加发布元数据。
 - 依赖与通知：本版已有 `embed-resource 3.0.12` 构建依赖；重新生成的通知为 296 个条目、3,134,689 字节、SHA-256 `98c17b956b8aa5deda82f30ced79599d6bf4d290571630a4b353dc3d2057b348`；CSV 296 行、54,983 字节、SHA-256 `41890d30038740253eac33a3e119e1652b654d8a4634b4211c55493c5b621e95`。
 
@@ -27,7 +29,7 @@
 - 开发用（不计 V）——检查：`git diff --check`；发布元数据预检与第三方通知 `-Check`；`cargo fmt --all -- --check`。
 - 开发用（不计 V）——调试构建 / 本地运行：本轮仅发布元数据变更，无新增调试构建；既有 release 可执行文件由 R 构建并可隔离预览。
 - 正式构建（不计次数，每次须登记）：推送 `refs/tags/native-v1.21.6`；它触发一次 `native-release.yml`，包含锁定全量验证、发布构建、NSIS 打包、签名、五项资产草稿下载复核与发布。
-- 验收：发布后下载公开五项资产，在隔离目录运行 `Test-NativeReleaseBundle.ps1 -Version 1.21.6 -Repository Ck-epsilon/muran -BundleDirectory <下载目录>`，并运行独立验签器核对安装器 `.sig`、版本和公钥。
+- 验收：发布后下载公开五项资产，在隔离目录运行 `Test-NativeReleaseBundle.ps1 -Version 1.21.6 -Repository Ck-epsilon/aura-muran -BundleDirectory <下载目录>`，并运行独立验签器核对安装器 `.sig`、版本和公钥。
 - 冒烟：发布工作流内的本地 stage 与草稿下载复验；发布后核对最新 tag、资产字节与更新清单、上一版资产未被改动。用户本人通过 1.21.5 的应用内更新入口（顶部更新箭头 → 重启更新）或手动下载安装完成验收；本机不代用户安装。
 
 ### 全量验证预算
@@ -36,7 +38,7 @@
 
 | 轮次 | 发起时间 | 源码提交 / 哈希 | 全量验证命令或 CI job | 结果 | 阻断缺陷 / 后续 |
 |---|---|---|---|---|---|
-| V1 | 2026-12-27 10:46:44 +08:00（10:46 预登记；workflow createdAt 02:46:52Z） | 标签提交 `64fc2fa3caad6a74b5329ca8a7df850a531cdc18`（由 S `71a1ebe` 仅追加发布记录） | `git push origin refs/tags/native-v1.21.6` → `.github/workflows/native-release.yml` / `windows-native-release`，同一次 run 的两种锁定测试配置与后续构建/签名/发布步骤合计为一次 | **通过**：run [52046393228](https://github.com/Ck-epsilon/muran/actions/runs/52046393228)，completed / success，02:46:52Z–02:59:53Z；两种锁定测试配置各 467 passed / 1 ignored；所有步骤成功 | 无阻断；唯一 annotation 是 actions 的 Node.js 20 弃用提示，不影响结果 |
+| V1 | 2026-12-27 10:46:44 +08:00（10:46 预登记；workflow createdAt 02:46:52Z） | 标签提交 `64fc2fa3caad6a74b5329ca8a7df850a531cdc18`（由 S `71a1ebe` 仅追加发布记录） | `git push origin refs/tags/native-v1.21.6` → `.github/workflows/native-release.yml` / `windows-native-release`，同一次 run 的两种锁定测试配置与后续构建/签名/发布步骤合计为一次 | **通过**：run [52046393228](https://github.com/Ck-epsilon/aura-muran/actions/runs/52046393228)，completed / success，02:46:52Z–02:59:53Z；两种锁定测试配置各 467 passed / 1 ignored；所有步骤成功 | 无阻断；唯一 annotation 是 actions 的 Node.js 20 弃用提示，不影响结果 |
 | V2 | 未使用 | — | — | — | — |
 | V3（仅在停止报告后经用户明确同意时填） | 未使用 | — | — | — | — |
 
@@ -49,15 +51,15 @@
 
 ### 回滚点
 
-- 上一版产物：`native-v1.21.5`；安装器 `Muran-Native_1.21.5_x64-setup.exe` 10,483,746 B，SHA-256 `6dbaee1614e4c9bc0ff71755c3ddd07ef60f22abb346d16fd6e012d951f769eb`，<https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.5>。
+- 上一版产物：`native-v1.21.5`；安装器 `Muran-Native_1.21.5_x64-setup.exe` 10,483,746 B，SHA-256 `6dbaee1614e4c9bc0ff71755c3ddd07ef60f22abb346d16fd6e012d951f769eb`，<https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.5>。
 - 上一版源码：`native-v1.21.5` 标签提交 `00ae1487f9da5ac475e26db83571e42bd70d3a06`。回退是在用户需要时用 1.21.5 公开签名安装器重装；不移动、不重写旧标签或 Release。回滚未在隔离环境演练。
 
 ### 公开读回与用户更新验收
 
-- GitHub Actions：[run 52046393228](https://github.com/Ck-epsilon/muran/actions/runs/52046393228)，`status=completed`、`conclusion=success`、`headSha=64fc2fa3caad6a74b5329ca8a7df850a531cdc18`；job `windows-native-release` 12m57s 全步骤成功。日志中两种锁定测试配置均显示 `467 passed; 0 failed; 1 ignored`（02:52:29Z 与 02:54:10Z）；通知校验为 296 entries / 3134689 bytes / SHA-256 `98c17b956b8aa5deda82f30ced79599d6bf4d290571630a4b353dc3d2057b348`；日志保存在 `E:\muran-relief-work\release-1-21-6\workflow-run-52046393228.log`。
-- 公开状态：`gh api repos/Ck-epsilon/muran/releases/tags/native-v1.21.6` → id `499115716`、`draft=false`、`prerelease=false`、`published_at=2026-12-27T02:59:13Z`、<https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.6>；`gh api repos/Ck-epsilon/muran/releases/latest` → `native-v1.21.6`。
+- GitHub Actions：[run 52046393228](https://github.com/Ck-epsilon/aura-muran/actions/runs/52046393228)，`status=completed`、`conclusion=success`、`headSha=64fc2fa3caad6a74b5329ca8a7df850a531cdc18`；job `windows-native-release` 12m57s 全步骤成功。日志中两种锁定测试配置均显示 `467 passed; 0 failed; 1 ignored`（02:52:29Z 与 02:54:10Z）；通知校验为 296 entries / 3134689 bytes / SHA-256 `98c17b956b8aa5deda82f30ced79599d6bf4d290571630a4b353dc3d2057b348`；日志保存在 `E:\muran-relief-work\release-1-21-6\workflow-run-52046393228.log`。
+- 公开状态：`gh api repos/Ck-epsilon/aura-muran/releases/tags/native-v1.21.6` → id `499115716`、`draft=false`、`prerelease=false`、`published_at=2026-12-27T02:59:13Z`、<https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.6>；`gh api repos/Ck-epsilon/aura-muran/releases/latest` → `native-v1.21.6`。
 - 公开五项资产（下载后的实测字节/哈希与 GitHub API digest 一致）：安装器 10,516,601 B / `5175cce38e58b3219d325c61eaa3ded6db8a2975c9c2bd26214497574a5c127b`；`.sig` 444 B / `e817247f2d8fa3f49078d702f3ed005a9cee48668543c0577fefe49e89f8deee`；`.sha256` 100 B / `43e9214583aa9222e01451afbb2fea2b0c6d855765c15f3903a27cda1b8cb375`；`latest-native.json` 844 B / `310515e860dd1e83afebd3b1b67d76f00279043646f2ca8278146568ec0d8ad8`；`latest.json` 8,106 B / `e5a3e4dfc1643865d6072ad47646f662e4151c083959c8a247f6a779944df787`。
-- 公开读回：`Test-NativeReleaseBundle.ps1 -Version 1.21.6 -Repository Ck-epsilon/muran -BundleDirectory E:\muran-relief-work\release-1-21-6\public` 通过（三项 VALID）；独立验签器对下载的安装器输出 `VERIFIED installer=… bytes=10516601 version=1.21.6 key_id=627893B4C1AF4C8E`，退出 0；经 `https://github.com/Ck-epsilon/muran/releases/latest/download/latest-native.json` 下载的字节 SHA-256 为 `310515e8…0d8ad8`、version 1.21.6、URL 指向本 tag、signature 与 `.sig` 字节一致；同地址 `latest.json` 仍为 `e5a3e4df…44df787`，上一版 `native-v1.21.5` 五项资产 digest 与其记录一致。
+- 公开读回：`Test-NativeReleaseBundle.ps1 -Version 1.21.6 -Repository Ck-epsilon/aura-muran -BundleDirectory E:\muran-relief-work\release-1-21-6\public` 通过（三项 VALID）；独立验签器对下载的安装器输出 `VERIFIED installer=… bytes=10516601 version=1.21.6 key_id=627893B4C1AF4C8E`，退出 0；经 `https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json` 下载的字节 SHA-256 为 `310515e8…0d8ad8`、version 1.21.6、URL 指向本 tag、signature 与 `.sig` 字节一致；同地址 `latest.json` 仍为 `e5a3e4df…44df787`，上一版 `native-v1.21.5` 五项资产 digest 与其记录一致。
 - 用户更新入口及结果：待用户通过 1.21.5 的顶部更新箭头（应用内更新）或 GitHub Release 手动安装 1.21.6 后验收；当前不写成已通过，也未代替用户在机器上安装。
 
 ### 当前状态
@@ -79,7 +81,7 @@
   `latest-native.json` 原生更新源、为旧客户端保留的 `latest.json` 副本，共五个资产；
   安装器随附 MITNC-1.0 `LICENSE.txt` 与完整原生第三方通知。既有 `native-v1.21.4`
   及更早的 Release、标签、资产不重写、不移动。
-- 交付给谁：GitHub `Ck-epsilon/muran` 的 Windows x64 原生版用户，包括已安装
+- 交付给谁：GitHub `Ck-epsilon/aura-muran` 的 Windows x64 原生版用户，包括已安装
   1.21.4 的用户。这是新补丁版本；用于交付 1.21.4 之后的四个修复，不复用旧标签。
 - 1.21.5 带入的修复：聆听室画片固定为 16:10 画框（非 16:10 源图居中裁切，
   不拉伸；源文件不改）；写权限恢复后清除旧的“无法写入设置”保存失败告警
@@ -110,7 +112,7 @@
   所在提交打轻量/普通标签并推送，触发一次 `.github/workflows/native-release.yml`
   完成锁定测试、release 构建、NSIS 打包、受保护密钥签名、草稿资产复验与发布。
 - 验收/冒烟：`scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.5
-  -Repository Ck-epsilon/muran -BundleDirectory <下载目录>` 及独立验签器；从公开
+  -Repository Ck-epsilon/aura-muran -BundleDirectory <下载目录>` 及独立验签器；从公开
   资产下载后用安装器更新当前实际入口，再实际启动确认画片为 16:10、旧失败告警清除。
   结果在发布后追记于此；正式发布资产哈希以工作流和验收记录为准。
 - 回滚点：上一版 Release `native-v1.21.4`，标签提交
@@ -120,11 +122,11 @@
 ### 正式发布结果与当前实际入口
 
 - 成功工作流 run
-  [51952731018](https://github.com/Ck-epsilon/muran/actions/runs/51952731018)：
+  [51952731018](https://github.com/Ck-epsilon/aura-muran/actions/runs/51952731018)：
   `headSha=00ae1487f9da5ac475e26db83571e42bd70d3a06`，`createdAt=2026-12-26T13:13:14Z`，
   `updatedAt=2026-12-26T13:26:58Z`，`status=completed`、`conclusion=success`；
   build/sign/draft-download-recheck/publish/latest 全步骤成功。公开 Release：
-  <https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.5>（五个资产）：
+  <https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.5>（五个资产）：
 
   | 资产 | 字节数 | SHA-256 |
   |---|---:|---|
@@ -187,19 +189,19 @@
 
 - 版本号：1.21.4；标签 `native-v1.21.4`；标签提交
   `647fe84736910aaaae55f18c2cf583bd8b761675`。
-- 2026-12-26 正式发布：[幕间原生版 1.21.4](https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.4)
+- 2026-12-26 正式发布：[幕间原生版 1.21.4](https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.4)
   （Release id `498092875`，`draft=false`、`prerelease=false`，发布 API 时间
   `2026-12-26T05:52:57Z`）。仓库 `releases/latest` 也指向该标签，恰有五个资产。
 - 交付范围：Windows x64 原生版的 per-user 安装器、安装器签名及校验和、`latest-native.json`
   原生更新源，以及为旧客户端保留的 `latest.json` 副本；安装器随附 adopted MITNC-1.0
   `LICENSE.txt` 与完整原生第三方通知。既有 `native-v1.21.3` 及更早的发布、标签和历史包
   不重写、不补发。
-- 交付给谁：GitHub `Ck-epsilon/muran` 的 Windows x64 原生版用户，包括从已安装原生版走
+- 交付给谁：GitHub `Ck-epsilon/aura-muran` 的 Windows x64 原生版用户，包括从已安装原生版走
   签名自动更新通道的用户。该版本使用新的版本号，没有复用旧的 `native-v1.21.3` 标签。
 
 ## 正式发布结果
 
-- [Native Release run 51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)：
+- [Native Release run 51904064919](https://github.com/Ck-epsilon/aura-muran/actions/runs/51904064919)：
   `push`、`headSha=647fe84736910aaaae55f18c2cf583bd8b761675`，status
   `completed`，conclusion **success**；`2026-12-26T05:38:26Z` 开始，
   `2026-12-26T05:53:53Z` 更新。唯一 job `160473991314` 也以 success 完成。
@@ -223,7 +225,7 @@
   去掉首尾空白后逐字相同；legacy `latest.json` 的字节未变。
 - 独立 verifier 用仓库固定公钥、`.sig` 和安装器核对，退出 0：`VERIFIED`，安装器
   10,481,946 字节，version 1.21.4，`key_id=627893B4C1AF4C8E`。
-- `Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/muran -BundleDirectory
+- `Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/aura-muran -BundleDirectory
   <下载目录>` 在独立 PowerShell 子进程中退出 0，逐项 `VALID` 安装器哈希、manifest 签名与
   legacy manifest 哈希。第一次直接点调用 `.ps1` 后外层脚本误把空 `$LASTEXITCODE` 当失败，
   原始日志保留；以子进程退出码及输出为准。
@@ -266,7 +268,7 @@
 ## 命令（已使用的历史记录）
 
 - 正式构建（计轮次）：把冻结提交上的 `native-v1.21.4` 标签推到
-  `https://github.com/Ck-epsilon/muran.git`，触发一次
+  `https://github.com/Ck-epsilon/aura-muran.git`，触发一次
   `.github/workflows/native-release.yml`，在其中构建、测试、签名、上传草稿、复验并发布。
   RC1 用 `git push origin refs/tags/native-v1.21.4`，失败。RC2 用一次
   `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`
@@ -278,7 +280,7 @@
   `cargo test --locked --features native-updater update::`；CI 在正式构建前另跑两种完整锁定
   测试矩阵。格式检查为 `cargo fmt --all -- --check`。
 - 发布资产验收：
-  `scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/muran -BundleDirectory <下载目录>`，
+  `scripts/native-release/Test-NativeReleaseBundle.ps1 -Version 1.21.4 -Repository Ck-epsilon/aura-muran -BundleDirectory <下载目录>`，
   以及独立验签器。实际签名包的结果见上。
 
 ## 正式构建的输入
@@ -296,7 +298,7 @@
 ## 回滚点
 
 - 上一版产物：GitHub Release `native-v1.21.3`（含包与 `.sig`、更新清单）；发布记录
-  `https://github.com/Ck-epsilon/muran/releases/tag/native-v1.21.3`。
+  `https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.3`。
 - 上一版源码：标签 `native-v1.21.3`，提交 `e436b0665c89c90e18936ab397189c1b6163e872`；
   旧发布仓库另保留在同仓标签中，不在本轮移动或删除。
 
@@ -306,8 +308,8 @@
 
 | 轮次 | 开始时间 | 构建命令 | 源码哈希 | 结果 | 产物与哈希 | 阻断缺陷 |
 |---|---|---|---|---|---|---|
-| RC1 | 2026-12-26 13:22:52 +08:00 发出；工作流 05:22:58Z 创建，05:23:54Z 结束 | `git push origin refs/tags/native-v1.21.4` | `3059c0921d806502f0504215fb7bbb2d199feaa6` | 失败：run [51902466117](https://github.com/Ck-epsilon/muran/actions/runs/51902466117)，第 7 步元数据预检 | 未生成产物；第 8–18 步全部 skipped，无 Release | Windows 检出 `core.autocrlf=true` 把 LF 的 LICENSE/通知等改成 CRLF。第 7 步期望 `b85ff5ed…90be6c`，实际得到 `6db9f8c3…301b28`；未开始编译或签名。 |
-| RC2 | 2026-12-26 13:38 +08:00 发出；run 05:38:26Z 开始，05:53:53Z 成功 | `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`（仅用一次） | 标签最终指向 `647fe84736910aaaae55f18c2cf583bd8b761675`；字节输入来自 `4f51f8fa2e012160079ee707464f451636ecb2d0` | **成功**：run [51904064919](https://github.com/Ck-epsilon/muran/actions/runs/51904064919)，发布于 05:52:57Z | 五个公开资产，安装器 10,481,946 字节，SHA-256 `5f5bec…bcc6f0`；完整表见上 | 无。修复 `.gitattributes`/LF 字节输入与预登记文档；独立只读复核确认无遗留阻断。 |
+| RC1 | 2026-12-26 13:22:52 +08:00 发出；工作流 05:22:58Z 创建，05:23:54Z 结束 | `git push origin refs/tags/native-v1.21.4` | `3059c0921d806502f0504215fb7bbb2d199feaa6` | 失败：run [51902466117](https://github.com/Ck-epsilon/aura-muran/actions/runs/51902466117)，第 7 步元数据预检 | 未生成产物；第 8–18 步全部 skipped，无 Release | Windows 检出 `core.autocrlf=true` 把 LF 的 LICENSE/通知等改成 CRLF。第 7 步期望 `b85ff5ed…90be6c`，实际得到 `6db9f8c3…301b28`；未开始编译或签名。 |
+| RC2 | 2026-12-26 13:38 +08:00 发出；run 05:38:26Z 开始，05:53:53Z 成功 | `git push --force-with-lease=refs/tags/native-v1.21.4:3059c0921d806502f0504215fb7bbb2d199feaa6 origin refs/tags/native-v1.21.4`（仅用一次） | 标签最终指向 `647fe84736910aaaae55f18c2cf583bd8b761675`；字节输入来自 `4f51f8fa2e012160079ee707464f451636ecb2d0` | **成功**：run [51904064919](https://github.com/Ck-epsilon/aura-muran/actions/runs/51904064919)，发布于 05:52:57Z | 五个公开资产，安装器 10,481,946 字节，SHA-256 `5f5bec…bcc6f0`；完整表见上 | 无。修复 `.gitattributes`/LF 字节输入与预登记文档；独立只读复核确认无遗留阻断。 |
 
 ## R28 验收时点状态
 
@@ -327,7 +329,7 @@ HKCU 卸载登记 `DisplayVersion=1.21.4`；活动程序 SHA-256
 时长与进度增长；R29 的备份沙箱复验了回滚材料副本，但**没有对真实安装执行完整回滚**。
 首启是程序化捕获和正常退出，不是人工键鼠、可听输出或全部功能路径的验收。
 
-本次是正式安装器的真实切换，不是旧 Tauri 2 的自动迁移；正式更新器的篡改、错签、旧清单
+本次由正式安装器完成真实切换，不是应用内自动迁移；正式更新器的篡改、错签、旧清单
 重放等在线负例仍未验证。详证和封存清单见
 `native-repair-evidence/r26/final-cutover-r29/report.md` 与该目录的 `manifest.sha256`
 （888 行，SHA-256 `dcebd7f7747f4e4714cd5476ec80067bd81afd16093e7e799afc3e2a073af2ce`）。

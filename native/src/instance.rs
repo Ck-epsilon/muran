@@ -97,8 +97,8 @@ fn signal_event(name: &str) -> bool {
 }
 
 /// Ask the already-running native primary to restore its main window. Never
-/// creates an event: if no native primary exists (for example an old Tauri
-/// process holds the legacy mutex), the caller keeps the explanatory notice.
+/// creates an event: if no native primary exists (for example an older release
+/// holds the legacy mutex), the caller keeps the explanatory notice.
 pub fn request_activation() -> bool {
     // The primary creates the event immediately after taking its locks. If a
     // second launch races that short startup window, a few short retries let
@@ -236,8 +236,8 @@ mod tests {
     #[test]
     fn an_old_version_mutex_blocks_startup_before_the_data_directory_is_created() {
         let _test = test_lock();
-        // The exact unprefixed name from tauri-plugin-single-instance 2.5.5's
-        // Windows implementation for the released v1.4.0 identifier.
+        // The exact unprefixed name the released v1.4.0 app used for its
+        // single-instance mutex.
         let name = wide("studio.muran.listening-room-sim");
         let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
         assert!(!handle.is_null());

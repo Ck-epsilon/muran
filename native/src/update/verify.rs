@@ -11,9 +11,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-/// The public key from the existing Tauri configuration, already decoded from
-/// its outer base64. It is a public value compiled into the executable and is
-/// never read from settings, the manifest, the environment or the network.
+/// The native updater's public key, already decoded from its outer base64. It
+/// is a public value compiled into the executable and is never read from
+/// settings, the manifest, the environment or the network.
 pub(crate) const PRODUCTION_PUBLIC_KEY_TEXT: &str = "\
 untrusted comment: minisign public key: 627893B4C1AF4C8E
 RWSOTK/BtJN4Yqf6OJqqoUgTSv61Wef8lFp+HyKAjaX0GnfwoZGSFxIm
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn production_key_is_the_embedded_old_tauri_key_and_still_decodes() {
+    fn production_key_is_the_embedded_updater_key_and_still_decodes() {
         assert_eq!(
             PRODUCTION_PUBLIC_KEY_TEXT,
             "untrusted comment: minisign public key: 627893B4C1AF4C8E\n\

@@ -88,7 +88,7 @@ impl UpdateView {
         }
     }
 
-    /// The legacy `updateActionLabel` text, used as the icon tooltip.
+    /// The update action label, used as the icon tooltip.
     pub(crate) fn action_label(&self) -> String {
         match &self.phase {
             Phase::Idle => "检查更新".to_owned(),
@@ -509,9 +509,9 @@ impl UpdateController {
                 }
                 self.finish_job();
                 let manual = self.job_manual;
-                // Legacy observable behavior: an automatic up-to-date check
-                // hides any banner left over from a previous failure; a manual
-                // check shows "已是最新版本" for a short while.
+                // An automatic up-to-date check hides any banner left over
+                // from a previous failure; a manual check shows
+                // "已是最新版本" for a short while.
                 self.phase = Phase::Current { manual };
                 self.visible = manual;
                 self.current_hide_at_ms = if manual {
@@ -582,7 +582,7 @@ impl UpdateController {
                         version,
                         manual: self.job_manual,
                     };
-                    // Legacy download failures keep the previous visibility.
+                    // Download failures keep the previous visibility.
                 }
                 _ => {}
             },

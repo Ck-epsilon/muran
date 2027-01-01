@@ -39,8 +39,7 @@ $expectedNames = @(
     $installerName,
     "$installerName.sig",
     $checksumName,
-    'latest-native.json',
-    'latest.json'
+    'latest-native.json'
 )
 $actualNames = @(Get-ChildItem -LiteralPath $bundle -File -Force | ForEach-Object { $_.Name })
 if ($actualNames.Count -ne $expectedNames.Count) {
@@ -128,15 +127,6 @@ try {
     $document.Dispose()
 }
 
-$legacyPath = Join-Path $bundle 'latest.json'
-$legacyHash = Get-Sha256Hex $legacyPath
-if ($legacyHash -cne $script:LegacyManifestSha256) {
-    throw 'latest.json is not the byte-exact published v1.4.0 legacy Tauri manifest.'
-}
-if ((Get-Item -LiteralPath $legacyPath).Length -ne 8106) {
-    throw 'The legacy latest.json size is not the published 8106 bytes.'
-}
-
 Write-Host "VALID bundle version=$Version installer=$installerName bytes=$((Get-Item -LiteralPath $installerPath).Length)"
 Write-Host "VALID installer SHA256=$actualHash"
-Write-Host "VALID manifest signature matches .sig; legacy latest.json SHA256=$legacyHash"
+Write-Host "VALID manifest signature matches .sig"

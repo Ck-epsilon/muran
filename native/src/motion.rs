@@ -1,8 +1,7 @@
 //! The real Windows client-area animation preference, with a small cache.
 //!
-//! The old Tauri page read the webview's `prefers-reduced-motion` media
-//! query. For native Windows, Chromium's underlying user preference is
-//! exposed by `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`: a zero
+//! The Windows user preference is exposed by
+//! `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`: a zero
 //! client-area-animation value means the user asked Windows to reduce motion.
 //! We read that API at startup and at most every 500ms while UI passes run.
 //! There is no environment-variable override in production; tests inject a

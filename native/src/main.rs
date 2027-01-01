@@ -30,8 +30,8 @@ mod update;
 mod widgets;
 mod window_shell;
 
-// The shared backend sources resolve each other through `crate::<module>`.
-// Re-export the very same modules at the native crate root as well.
+// The backend modules resolve each other through `crate::<module>`, so the
+// native crate root re-exports those module names.
 pub(crate) use backend::{
     audio, classical, download, events, identity, library, model, moments, organize, prefs,
     runtime, subtitles,

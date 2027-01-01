@@ -35,8 +35,8 @@ if ($signatureLines.Count -lt 4 -or
     throw 'The updater signature does not decode to a four-line minisign signature.'
 }
 
-# Tauri's signer writes the manifest signature encoding as the .sig asset. Store
-# both without a trailing newline so the two are byte-for-byte text equal.
+# Store the updater signature encoding as the .sig asset without a trailing
+# newline so the manifest and .sig remain byte-for-byte text equal.
 $utf8NoBom = [Text.UTF8Encoding]::new($false)
 [IO.File]::WriteAllText($signaturePath, $signature, $utf8NoBom)
 
@@ -62,16 +62,5 @@ $manifest = [ordered]@{
 $manifestJson = ($manifest | ConvertTo-Json -Depth 8) + "`n"
 [IO.File]::WriteAllText((Join-Path $bundle 'latest-native.json'), $manifestJson, $utf8NoBom)
 
-$legacySource = Join-Path $PSScriptRoot 'legacy-latest-v1.4.0.json'
-$legacyHash = Get-Sha256Hex $legacySource
-if ($legacyHash -cne $script:LegacyManifestSha256) {
-    throw "The vendored v1.4.0 latest.json has SHA256 $legacyHash, not the published value."
-}
-$legacyDestination = Join-Path $bundle 'latest.json'
-[IO.File]::WriteAllBytes($legacyDestination, [IO.File]::ReadAllBytes($legacySource))
-if ((Get-Sha256Hex $legacyDestination) -cne $script:LegacyManifestSha256) {
-    throw 'The copied legacy latest.json did not retain its exact published bytes.'
-}
-
 Write-Host "SHA256 $installerName = $installerHash"
-Write-Host "Wrote latest-native.json, $checksumName, and byte-identical legacy latest.json to $bundle"
+Write-Host "Wrote latest-native.json and $checksumName to $bundle"

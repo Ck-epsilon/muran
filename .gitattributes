@@ -1,7 +1,3 @@
-# The legacy Tauri feed is a byte-preserved published artifact, not editable
-# text: disable line-ending conversion so checkout keeps its SHA-256 and size.
-scripts/native-release/legacy-latest-v1.4.0.json binary
-
 # This exact LF text must match the string embedded in the native updater.
 scripts/native-release/native-updater-public-key.txt text eol=lf
 
@@ -12,5 +8,6 @@ scripts/native-release/native-updater-public-key.txt text eol=lf
 /native/LICENSE text eol=lf
 /native/THIRD_PARTY_NOTICES.txt text eol=lf
 /native/Cargo.lock text eol=lf
+/scripts/native-release/sign-native/Cargo.lock text eol=lf
 /scripts/native-release/third-party-license-overrides/** text eol=lf
 /docs/native-third-party-components.csv text eol=lf

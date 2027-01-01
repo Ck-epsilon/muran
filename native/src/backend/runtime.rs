@@ -1897,8 +1897,8 @@ impl Runtime {
 
     /// Nudge one track's subtitle offset and report whether the clamped value
     /// actually changed. Callers use this to avoid announcing an adjustment at
-    /// the bounds. Keeping the old method as a wrapper preserves the Tauri
-    /// command signature.
+    /// the bounds. Keeping the older method as a wrapper preserves its
+    /// existing callers.
     pub fn nudge_offset_changed(&self, delta_ms: f64) -> Result<bool, String> {
         if !delta_ms.is_finite() {
             return Ok(false);

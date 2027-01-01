@@ -1,0 +1,12 @@
+[package]
+name = "muran-native-release-signer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "=0.23.1"
+minisign = "=0.10.0"
+
+[dev-dependencies]
+minisign-verify = "=0.3.2"
