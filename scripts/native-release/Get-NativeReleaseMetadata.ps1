@@ -78,8 +78,8 @@ foreach ($requiredLicenseText in @('MIT + NO CLAUDE License (MITNC-1.0)', 'SPDX-
 }
 
 $noticesBytes = [IO.File]::ReadAllBytes($noticesPath)
-$adoptedNoticesSha256 = '98c17b956b8aa5deda82f30ced79599d6bf4d290571630a4b353dc3d2057b348'
-$adoptedNoticesLength = 3134689
+$adoptedNoticesSha256 = 'b805490ee9f2e5bdffe9cafe2ce72c8929e6ddd728a15d94c4d97d742492c524'
+$adoptedNoticesLength = 3221761
 $noticesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($noticesBytes)).ToLowerInvariant()
 if ($noticesBytes.Length -ne $adoptedNoticesLength -or $noticesSha256 -cne $adoptedNoticesSha256) {
     throw "The native third-party notices must be the reviewed candidate (length $adoptedNoticesLength, SHA-256 $adoptedNoticesSha256); found length $($noticesBytes.Length), SHA-256 $noticesSha256. Regenerate them with New-NativeThirdPartyNotices.ps1 and review the change."

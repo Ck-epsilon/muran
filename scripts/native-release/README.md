@@ -67,17 +67,17 @@ expected native updater key id `627893B4C1AF4C8E`.
 ## Native third-party notices
 
 `native/THIRD_PARTY_NOTICES.txt` is delivered beside the executable and MITNC
-license. The 1.21.6 file has 296 package entries, 3,134,689 bytes and
-SHA-256 `98c17b956b8aa5deda82f30ced79599d6bf4d290571630a4b353dc3d2057b348`. `New-NativeThirdPartyNotices.ps1` runs locked
+license. The 1.21.7 file has 306 package entries, 3,221,761 bytes and
+SHA-256 `b805490ee9f2e5bdffe9cafe2ce72c8929e6ddd728a15d94c4d97d742492c524`. `New-NativeThirdPartyNotices.ps1` runs locked
 `cargo metadata --filter-platform x86_64-pc-windows-msvc`, includes every
 external package in the Windows resolved graph (normal, build-time and
 alternative entries; not an assertion that each is linked), and reproduces
 each package's declared license expression and complete UTF-8 license/notice
-text. Recursive filename matching finds 518 files in 272 crate archives (including
+text. Recursive filename matching finds 529 files in 278 crate archives (including
 `cfg_aliases`'s plural `NOTICES.md`).
-For the 24 archives without license-named files, the script reads the reviewed
-upstream files pinned in `third-party-license-overrides/SOURCES.json` (35 file
-copies from 12 source records, each keyed to the crate's exact
+For the 28 archives without license-named files, the script reads the reviewed
+upstream files pinned in `third-party-license-overrides/SOURCES.json` (45 file
+copies from 16 source records, each keyed to the crate's exact
 `.cargo_vcs_info.json` commit) and verifies every file hash. No local absolute
 path is stored in that index.
 

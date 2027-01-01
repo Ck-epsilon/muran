@@ -14,11 +14,11 @@
 
 ```powershell
 $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.6 `
+& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.7 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
   "/DLICENSE_FILE=E:\path\to\muran\native\LICENSE" `
   "/DNOTICES_FILE=E:\path\to\muran\native\THIRD_PARTY_NOTICES.txt" `
-  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.6_x64-setup.exe" `
+  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.7_x64-setup.exe" `
   packaging\windows\installer.nsi
 ```
 
@@ -31,8 +31,8 @@ minisign 私钥给安装器签名、生成 `latest-native.json`，并仅在四�
 与该文件逐字节相同。`NOTICES_FILE` 必须指向 `native/THIRD_PARTY_NOTICES.txt`。这份
 通知由 `scripts/native-release/New-NativeThirdPartyNotices.ps1` 从锁定的 Windows
 目标 Cargo 解析图与各 crate 归档中的实际许可文件生成；范围、来源哈希和每个条目的
-许可原文都在通知文件内。它包含解析图中 296 个第三方包（含构建时包及解析到、但当前
-特性未启用的条目），不等于断言这 296 个包都链接进最终可执行文件。发布预检固定这份
+许可原文都在通知文件内。它包含解析图中 306 个第三方包（含构建时包及解析到、但当前
+特性未启用的条目），不等于断言这 306 个包都链接进最终可执行文件。发布预检固定这份
 通知的 SHA-256，并在构建前用 `-Check` 重新从 `cargo metadata` 与随仓库保存的
 上游补充许可核对。
 
