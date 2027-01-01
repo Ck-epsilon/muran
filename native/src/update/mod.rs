@@ -363,12 +363,12 @@ mod tests {
         // The updater compares the manifest against env!("CARGO_PKG_VERSION").
         // If the installer default stayed behind, every installed release
         // would immediately see the same version as "newer" and loop.
-        assert_eq!(env!("CARGO_PKG_VERSION"), "1.21.7");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "1.21.8");
         let installer = include_str!("../../packaging/windows/installer.nsi");
-        assert!(installer.contains("!define APP_VERSION \"1.21.7\""));
+        assert!(installer.contains("!define APP_VERSION \"1.21.8\""));
         let readme = include_str!("../../packaging/windows/README.md");
-        assert!(readme.contains("/DAPP_VERSION=1.21.7"));
-        assert!(readme.contains("Muran-Native_1.21.7_x64-setup.exe"));
+        assert!(readme.contains("/DAPP_VERSION=1.21.8"));
+        assert!(readme.contains("Muran-Native_1.21.8_x64-setup.exe"));
     }
 
     #[test]

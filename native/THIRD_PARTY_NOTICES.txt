@@ -1,8 +1,8 @@
 MURAN NATIVE — THIRD-PARTY NOTICES
 ====================================
 
-Application package: muran-native 1.21.7
-Cargo.lock SHA-256: 0a40069220efe8bba24b47f5cb8fec473fb93a43b7d408e22ffcff0b9df8fd32
+Application package: muran-native 1.21.8
+Cargo.lock SHA-256: 11736bf8864c17114960e996059db5fc3b609dabdad74353485fcf825462fac4
 Inventory entries: 306
 
 This file accompanies the muran-native Windows application. The inventory is

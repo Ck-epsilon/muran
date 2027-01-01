@@ -21,7 +21,7 @@
   - `native/THIRD_PARTY_NOTICES.txt`（由 `New-NativeThirdPartyNotices.ps1` 重新生成，更新 `scripts/native-release/Get-NativeReleaseMetadata.ps1` 的固定 SHA-256）
   - 随包文档与当前版本说明：`README.md`、`docs/使用与迁移.md`、`docs/原生第三方通知.md`、`docs/第三方组件.md`；`scripts/native-release/README.md` 中的通知版本说明；`RELEASE.md` 的本次记录
   - `RELEASE_PROFILE.md` 自身（如本次修正其事实）
-- 下一版本规则：取 GitHub `/repos/Ck-epsilon/aura-muran/releases/latest` 的稳定原生标签 `native-vX.Y.Z`，只将 `PATCH` 加一（本次 `1.21.6` → `1.21.7`）；若 latest 不是原生标签、本地/远端 tag 已存在，或需要 MINOR/MAJOR 跳版，则停下请用户给定版本。
+- 下一版本规则：取 GitHub `/repos/Ck-epsilon/aura-muran/releases/latest` 的稳定原生标签 `native-vX.Y.Z`，只将 `PATCH` 加一（本次 `1.21.7` → `1.21.8`）；若 latest 不是原生标签、本地/远端 tag 已存在，或需要 MINOR/MAJOR 跳版，则停下请用户给定版本。
 - 正式 tag 规则：轻量标签 `native-vX.Y.Z`，指向包含本次版本元数据与发布记录的 `main` 提交；只推一次 `git push origin refs/tags/native-vX.Y.Z`，不得移动、删除或重写旧标签。
 - 已发布版本的查询方式：`git ls-remote --tags origin 'refs/tags/native-v*'`；`gh release view native-vX.Y.Z`；`gh api repos/Ck-epsilon/aura-muran/releases/latest --jq .tag_name`。
 
@@ -53,16 +53,16 @@
   2. `gh api repos/Ck-epsilon/aura-muran/releases/latest --jq .tag_name` 必须等于新 tag；`gh release view native-vX.Y.Z --json isDraft,isPrerelease,assets,url` 核对已发布且恰好四项资产，核对大小与 GitHub 的 sha256 digest。
   3. `gh release download native-vX.Y.Z --dir <隔离目录>`，在下载目录运行 `scripts/native-release/Test-NativeReleaseBundle.ps1 -Version X.Y.Z -Repository Ck-epsilon/aura-muran -BundleDirectory <隔离目录>`；构建并在下载字节上运行 `scripts/native-release/verify-signature/target/release/muran-native-release-verifier.exe --public-key scripts/native-release/native-updater-public-key.txt --signature <sig> --installer <installer> --version X.Y.Z`。
   4. 下载公开 `latest-native.json`，核对 version、平台下载 URL、signature 与一个 `.sig` 文件字节一致；确认上一版 Release 及标签未改动。
-- 用户入口的更新验收方式（由用户执行，不在本机代替）：现有 1.21.6 正式安装版中，应用约启动 1.8 秒后检查更新；点顶部向下箭头 → 等「新版本 1.21.7 已备好」→ 点「重启更新」，或从 GitHub Release 手动下载并双击安装。更新后确认版本为 1.21.7；验收前只记“已发布，待用户更新验收”，不写“已通过”。
+- 用户入口的更新验收方式（由用户执行，不在本机代替）：现有 1.21.7 正式安装版中，应用约启动 1.8 秒后检查更新；点顶部向下箭头 → 等「新版本 1.21.8 已备好」→ 点「重启更新」，或从 GitHub Release 手动下载并双击安装。更新后确认版本为 1.21.8；验收前只记“已发布，待用户更新验收”，不写“已通过”。
 
 ## “进行发布”的授权范围
 
 - 用户在当前 main 集成会话说“进行发布”时，允许执行的标准动作：修改并提交版本号、发布说明与随包/发布文档（发布元数据）；更新并提交 `RELEASE_PROFILE.md` 与本版 `RELEASE.md` 记录；把本次发布所需提交 push 到 `origin` 的 `main`；创建并推送本次正式 tag；触发一次 `native-release.yml` 发布；读回公开更新源、验证并记录结果；回写并推送 RELEASE.md。
-- 不得自动执行的动作：修改产品行为、依赖或构建脚本；合并未审核功能分支或解冲突；force push；移动/删除旧 tag 或旧 Release；改密钥、仓库权限、分支保护或 secret；直接在用户机器上安装新版本；在没有停止报告和用户明确同意时发起第三次全量验证；改写已归档的 1.21.6 及更早发布记录。
+- 不得自动执行的动作：修改产品行为、依赖或构建脚本；合并未审核功能分支或解冲突；force push；移动/删除旧 tag 或旧 Release；改密钥、仓库权限、分支保护或 secret；直接在用户机器上安装新版本；在没有停止报告和用户明确同意时发起第三次全量验证；改写已归档的 1.21.7 及更早发布记录。
 - 需要再次确认的例外：V2 后仍有阻断而需发起第三次全量验证；上一次发布读回不一致需要重发；需要更改签名/权限/发布基础设施；发布工作流失败后需要超出本档案的重试条件；对已发布 Release 做非新增式修复。
 
 ## 回滚
 
-- 上一版可用的产物 / 版本 / tag：`native-v1.21.6`（Release tag 提交 `64fc2fa3caad6a74b5329ca8a7df850a531cdc18`）；安装器 `Muran-Native_1.21.6_x64-setup.exe` 10,516,601 B，SHA-256 `5175cce38e58b3219d325c61eaa3ded6db8a2975c9c2bd26214497574a5c127b`，地址 `https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.6`。
-- 回滚步骤：保留旧 Release 和 tag 不重写；用户需要回退时用 1.21.6 公开签名安装器重新安装。是否回退更新源的 latest 指针属于额外决定，另取用户确认。
+- 上一版可用的产物 / 版本 / tag：`native-v1.21.7`（Release tag 提交 `8006b9f086f7bea496b4b1b26b44c8f5de3d3e39`）；安装器 `Muran-Native_1.21.7_x64-setup.exe` 10,590,094 B，SHA-256 `97278661c64e03cf148879815fdc9ace801b9e3a559d6cc4c9f26706b9d8b0c3`，地址 `https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.7`。
+- 回滚步骤：保留旧 Release 和 tag 不重写；用户需要回退时用 1.21.7 公开签名安装器重新安装。是否回退更新源的 latest 指针属于额外决定，另取用户确认。
 - 是否已在隔离环境验证过回滚：否（仅保留上一版公开可用的经过记录安装/更新产物；本轮不演练回滚，也不声称回滚已验收）。

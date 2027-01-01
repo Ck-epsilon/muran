@@ -67,8 +67,8 @@ expected native updater key id `627893B4C1AF4C8E`.
 ## Native third-party notices
 
 `native/THIRD_PARTY_NOTICES.txt` is delivered beside the executable and MITNC
-license. The 1.21.7 file has 306 package entries, 3,221,761 bytes and
-SHA-256 `b805490ee9f2e5bdffe9cafe2ce72c8929e6ddd728a15d94c4d97d742492c524`. `New-NativeThirdPartyNotices.ps1` runs locked
+license. The 1.21.8 file has 306 package entries, 3,221,761 bytes and
+SHA-256 `639fb2c7e94c4fe5a7f8f0b3d40089f765d01a16f8659f8b2dbeba108f1c84b5`. `New-NativeThirdPartyNotices.ps1` runs locked
 `cargo metadata --filter-platform x86_64-pc-windows-msvc`, includes every
 external package in the Windows resolved graph (normal, build-time and
 alternative entries; not an assertion that each is linked), and reproduces

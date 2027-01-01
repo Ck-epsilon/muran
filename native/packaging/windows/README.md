@@ -14,11 +14,11 @@
 
 ```powershell
 $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
-& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.7 `
+& $makensis /V2 /INPUTCHARSET UTF8 /DAPP_VERSION=1.21.8 `
   "/DPAYLOAD_FILE=E:\path\to\muran-native.exe" `
   "/DLICENSE_FILE=E:\path\to\muran\native\LICENSE" `
   "/DNOTICES_FILE=E:\path\to\muran\native\THIRD_PARTY_NOTICES.txt" `
-  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.7_x64-setup.exe" `
+  "/DOUT_FILE=E:\path\to\Muran-Native_1.21.8_x64-setup.exe" `
   packaging\windows\installer.nsi
 ```
 
