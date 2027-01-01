@@ -2,13 +2,13 @@
 
 > 历史记录说明：以下各节是当时实际发布的记录，资产数量、校验脚本行为和附带文件均按当时版本记述。当前发布链已切换为纯原生 Rust 流程，只生成和发布四项资产（安装器、`.sig`、`.sha256`、`latest-native.json`），不再附带旧客户端兼容清单，也不再有旧 Tauri 发布工作流或 Tauri CLI 签名步骤；历史标签、Release 与资产保持原样。
 
-## 1.21.8 发布记录（进行中）
+## 1.21.8 发布记录（已发布，待用户更新验收）
 
 > 项目级固定参数见 [RELEASE_PROFILE.md](RELEASE_PROFILE.md)。本版从 0 / 2 开始；1.21.7 及更早记录保持原文。
 
 ### 交付版本
 
-- 版本号：**1.21.8**；正式标签 `native-v1.21.8`（轻量）→ 本轮发布记录提交（待创建；创建后回填完整 SHA）。公开 Release 与资产待标签触发的发布工作流完成后回填。
+- 版本号：**1.21.8**；正式标签 `native-v1.21.8`（轻量）→ 提交 `075eceb1cd011731d8b9d2f8612bb9a9f872ad47`。公开 Release id `506264388`，`published_at=2027-01-01T08:15:30Z`，`draft=false`、`prerelease=false`，仓库 `/releases/latest`。
 - 交付范围：Windows x64 原生版 per-user 安装器、安装器签名与校验和、`latest-native.json` 原生更新源，共四项公开资产。安装器随附 MITNC-1.0 `LICENSE.txt` 与完整 306 项原生第三方通知；既有标签、Release 和历史记录不重写、不移动。
 - 交付给谁：GitHub `Ck-epsilon/aura-muran` 的 Windows x64 原生版用户，包括已安装 1.21.7、反馈界面缺陷的用户。本版是 1.21.7 之后用于交付六组实际界面缺陷修复的原生补丁发布。
 - 本版带入：合入候选 `e3750d0b08e835f15734255a33363706997178ae`（合并提交 `fc30162ea323a7e3b0ce241be85d3e7baa453f76`），修复字幕与跟读 Modal 外框只包空横条、馆藏曲目列表越出滚动视口压住操作栏、调音统计被下一张卡片覆盖、更新横幅遮挡页标题/控件/房间画片、720×500 快捷键帮助裁切且说明不换行，以及馆藏选中行不可见、缩略图无序和目录缺失文案不准确。新增 7 项真实 egui 渲染回归测试，并补齐各模块布局、滚动与优先队列测试；没有新增依赖或改变播放、调音与更新安全行为。
@@ -18,7 +18,7 @@
 
 - main 验证起点 R：`fc30162ea323a7e3b0ce241be85d3e7baa453f76`（`Merge session-c976d6d9-7fcd-4539-b8ae-8c7fe49da0b8 candidate fix-1-21-8-ui into main`）；父提交为 1.21.7 发布结果提交 `4d830201ccea2e0e19e8035d5fa33ffafa7201b2` 与候选 `e3750d0b08e835f15734255a33363706997178ae`，无冲突，R 的树与候选相同。集成在仓库外临时 worktree 验证后以 `--ff-only` 更新本地 main；临时 worktree 与集成分支已清理，原功能分支未动。
 - 发布候选提交 S：`77efbe77f9787c0233f9f6703db77d3ffa4fbde4`（`Prepare native 1.21.8 release metadata`），父提交为 R。
-- 发布记录提交 C：由 S 仅追加本 1.21.8 发布记录后创建；标签 `native-v1.21.8` 将指向 C。C 的完整 SHA 与时间在发布结果回写时补齐（提交号不能写进自身）。
+- 发布记录提交 C：`075eceb1cd011731d8b9d2f8612bb9a9f872ad47`（`Pre-register native 1.21.8 V2 and build 1`），父提交为 S；只追加本 1.21.8 发布记录，标签 `native-v1.21.8` 指向 C。C 的提交号不能写进自身，本节的 C SHA、运行结果与发布读回由后续只更新 `RELEASE.md` 的回写提交补记；产品、发布元数据与标签均不再改动。
 - S 相对 R 只改动 11 个文件：`RELEASE_PROFILE.md`、`docs/原生第三方通知.md`、`docs/第三方组件.md`、`native/Cargo.lock`、`native/Cargo.toml`、`native/THIRD_PARTY_NOTICES.txt`、`native/packaging/windows/README.md`、`native/packaging/windows/installer.nsi`、`native/src/update/mod.rs`（仅打包版本断言）、`scripts/native-release/Get-NativeReleaseMetadata.ps1`、`scripts/native-release/README.md`。没有产品行为、依赖集合或构建脚本改动。
 - 独立只读复核：通过，**0 阻断**（复核 S 相对 R 的 11 文件范围、版本与通知哈希、本记录、候选修复 diff；并复跑元数据、通知 `-Check`、两种配置 version 测试、fmt 与 diff 检查）。复核过程中误运行了一次未过滤的默认配置完整 `cargo test`，已按严格计数规则如实计入本版 V1，未将其当作定向测试。非阻断残余风险：Ripples 页未随横幅避让（既有行为，非本次修复范围）；本版证据为无头 egui render shape 断言，真实 DPI/人工鼠标与用户更新验收待完成。
 - 候选输入：`native/Cargo.lock` 145,874 字节、SHA-256 `11736bf8864c17114960e996059db5fc3b609dabdad74353485fcf825462fac4`；`native/THIRD_PARTY_NOTICES.txt` 3,221,761 字节、SHA-256 `639fb2c7e94c4fe5a7f8f0b3d40089f765d01a16f8659f8b2dbeba108f1c84b5`。
@@ -35,19 +35,19 @@
 
 ### 全量验证预算
 
-已用次数：1 / 2（V1 已由复核时的完整默认配置测试使用并如实计入；V2 已预登记，等待标签触发）
+已用次数：2 / 2（V1 已用于复核时未预登记的完整默认配置测试并如实计入；V2 已通过，与正式构建第 1 次为同一标签触发）
 
 | 轮次 | 发起时间 | 源码提交 / 哈希 | 全量验证命令或 CI job | 结果 | 阻断缺陷 / 后续 |
 |---|---|---|---|---|---|
 | V1 | 2027-01-01 15:50:48 +08:00 开始，15:53:23 +08:00 结束（复核者误运行，**未预登记**；已如实计入） | S `77efbe77f9787c0233f9f6703db77d3ffa4fbde4`（工作树仅多出 RELEASE.md 预登记草稿；测试期间 HEAD 未变） | `cd native; cargo test --locked -- --test-threads=1`（未过滤的默认配置完整测试；不是发布入口） | **通过**：524 passed / 0 failed / 1 ignored（525 项），退出码 0，测试耗时 153.19s；未运行 updater 配置、构建、签名或发布 | 无阻断；但为未预登记的非定向大范围运行，按严格规则计入 V1，未当作定向测试。V2 标签触发将执行完整的发布入口全量验证 |
-| V2 | 2027-01-01 16:01 +08:00（本记录提交前预登记；标签尚未推送，实际推送时间与完成结果发布后回填） | 标签提交 C（基于 S `77efbe77f9787c0233f9f6703db77d3ffa4fbde4`，仅追加本发布记录；SHA 待创建后回填） | `git push origin refs/tags/native-v1.21.8` → `.github/workflows/native-release.yml` / `windows-native-release`，同一次 run 的两种锁定测试配置与后续构建/签名/发布步骤合计为一次 | 待执行 | — |
+| V2 | 2027-01-01 16:02:47 +08:00 推送（16:01 已预登记；workflow createdAt `08:02:52Z`） | C `075eceb1cd011731d8b9d2f8612bb9a9f872ad47`（由 S 仅追加本发布记录） | `git push origin refs/tags/native-v1.21.8` → `.github/workflows/native-release.yml` / `windows-native-release`，同一次 run 的两种锁定测试配置与后续构建/签名/发布步骤合计为一次 | **通过**：run [53110476029](https://github.com/Ck-epsilon/aura-muran/actions/runs/53110476029)，completed / success，`08:02:52Z`–`08:16:08Z`，headSha=C；两种锁定测试配置各 524 passed / 0 failed / 1 ignored（各 525 项） | 无阻断；通知校验通过；唯一 annotation 是 actions 的 Node.js 20 弃用提示，不影响结果 |
 | V3（仅在停止报告后经用户明确同意时填） | 未使用 | — | — | — | — |
 
 ### 正式构建记录（次数不限，每次发出前先增加一行并填写输入）
 
 | 序号 | 发起时间 | 构建命令 | 源码提交 / 哈希 | 锁文件哈希 / 工具链 | 结果 | 产物与哈希 | 验收 / 冒烟 | 阻断缺陷 / 后续 |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 2027-01-01 15:46 +08:00（预登记；实际推送时间与结果发布后回填） | `git push origin refs/tags/native-v1.21.8` | 标签提交 C（基于 S `77efbe77f9787c0233f9f6703db77d3ffa4fbde4`；SHA 待回填） | `11736bf8864c17114960e996059db5fc3b609dabdad74353485fcf825462fac4` / rustc 1.100.1、cargo 1.100.1 | 待执行 | — | 待执行 | — |
+| 1 | 2027-01-01 16:02:47 +08:00 推送（15:46 预登记，V2 改记；`08:02:52Z` workflow created） | `git push origin refs/tags/native-v1.21.8` | C `075eceb1cd731d8b9d2f8612bb9a9f872ad47` | `11736bf8864c17114960e996059db5fc3b609dabdad74353485fcf825462fac4` / rustc 1.100.1、cargo 1.100.1 | **成功**：run 53110476029，`08:02:52Z`–`08:16:08Z`（job 13m13s），conclusion=success | 安装器 `Muran-Native_1.21.8_x64-setup.exe` 10,591,714 B，SHA-256 `8e9aed633d9723c80b0ea25b2ed6b7b2717eb6708f9a5e1c9cb3244829e3395f`；`.sig` 460 B，SHA-256 `dd6255a079da26d731d401cb462614a8efab4a653828f8ed1a67ad8ba6f16d7b`；`.sha256` 100 B，SHA-256 `9c7e62c175e9ed85a460d59affa768156f2a6920e326a8d7ff73062ffe0aa3aa`；`latest-native.json` 865 B，SHA-256 `4ac4f57023debde2e6b64f8ff6a76d86f0c04d85cb3a36aaf2cd672372767211` | `Test-NativeReleaseBundle.ps1` 三项 VALID（子进程退出 0）；独立验签器 `VERIFIED installer=… bytes=10591714 version=1.21.8 key_id=627893B4C1AF4C8E`，退出 0；公开 `latest-native.json` 读回 version=1.21.8 | 无 |
 | 2 | 未使用 | — | — | — | — | — | — | — |
 
 ### 回滚点
@@ -57,17 +57,17 @@
 
 ### 公开读回与用户更新验收
 
-- GitHub Actions：待标签触发后回填 run id、headSha、时间与结论。
-- 公开状态：待发布后回填 Release id、发布状态与 latest 指针。
-- 公开四项资产：待发布后回填字节数与 SHA-256。
-- 公开读回：待发布后回填 `Test-NativeReleaseBundle.ps1`、独立验签器、`latest-native.json` 与上一版未变的实测结果。
+- GitHub Actions：[run 53110476029](https://github.com/Ck-epsilon/aura-muran/actions/runs/53110476029)，`status=completed`、`conclusion=success`、`headSha=075eceb1cd011731d8b9d2f8612bb9a9f872ad47`；job `164463051790`（windows-native-release）耗时 13m13s、全部步骤成功。两种锁定测试配置各 524 passed / 0 failed / 1 ignored（08:08:26Z、08:10:22Z，各 525 项）；通知校验 `THIRD-PARTY NOTICES MATCH: 306 entries, 3221761 bytes, SHA-256 639fb2c7e94c4fe5a7f8f0b3d40089f765d01a16f8659f8b2dbeba108f1c84b5`；唯一 annotation 是 actions 的 Node.js 20 弃用提示。
+- 公开状态：`gh api repos/Ck-epsilon/aura-muran/releases/tags/native-v1.21.8` 返回 `id=506264388`、`draft=false`、`prerelease=false`、`published_at=2027-01-01T08:15:30Z`，<https://github.com/Ck-epsilon/aura-muran/releases/tag/native-v1.21.8>；`releases/latest` 的 tag 为 `native-v1.21.8`；远端 `native-v1.21.8` 指向 C。
+- 公开四项资产（下载后实测，与 API digest 一致）：安装器 10,591,714 B / SHA-256 `8e9aed633d9723c80b0ea25b2ed6b7b2717eb6708f9a5e1c9cb3244829e3395f`；`.sig` 460 B / `dd6255a079da26d731d401cb462614a8efab4a653828f8ed1a67ad8ba6f16d7b`；`.sha256` 100 B / `9c7e62c175e9ed85a460d59affa768156f2a6920e326a8d7ff73062ffe0aa3aa`（内容为安装器哈希与文件名）；`latest-native.json` 865 B / `4ac4f57023debde2e6b64f8ff6a76d86f0c04d85cb3a36aaf2cd672372767211`（`version=1.21.8`、`pub_date=2027-01-01T08:15:19Z`、平台键 `windows-x86_64-nsis`、URL 指向本 tag 安装器，manifest signature 与 `.sig` 去空白后逐字一致）。
+- 公开读回：四项资产下载到 E 盘隔离临时目录 `E:\aura\tmp\release-1-21-8\public`（用后已清理）；`Test-NativeReleaseBundle.ps1 -Version 1.21.8 -Repository Ck-epsilon/aura-muran -BundleDirectory <目录>` 以子进程运行，输出三项 `VALID`（bundle、installer SHA256、manifest signature），退出码 0；独立验签器 `muran-native-release-verifier.exe` 输出 `VERIFIED installer=… bytes=10591714 version=1.21.8 key_id=627893B4C1AF4C8E`，退出码 0；公开更新源 `https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json` 下载后为 865 B / SHA-256 `4ac4f57023debde2e6b64f8ff6a76d86f0c04d85cb3a36aaf2cd672372767211`，与 Release 资产逐字节相同。上一版 `native-v1.21.7` 基线未变：tag 仍为 `8006b9f086f7bea496b4b1b26b44c8f5de3d3e39`，Release id `506183408`、`published_at=2027-01-01T06:06:36Z`，四项资产字节与 SHA-256 均与发布前基线一致。
 - 用户更新入口及结果：待用户通过 1.21.7 的顶部更新箭头（应用内更新）或 GitHub Release 手动安装 1.21.8 后验收；当前不写成已通过，也未代替用户在机器上安装。
 
 ### 当前状态
 
-进行中
+已发布，待用户更新验收
 
-说明：本版从 0 / 2 开始；V1 已用于独立复核时未预登记的非定向完整默认配置测试（已通过并如实计入），V2 已预登记并将由同一次标签推送触发（同时是正式构建第 1 次与发布）。若 V2 失败而需第三次全量验证，必须先停止报告并取得用户明确同意。用户反馈更新成功前不改为「已通过」。
+说明：本版从 0 / 2 开始；V1 已用于独立复核时未预登记的非定向完整默认配置测试（已通过并如实计入），V2 与正式构建第 1 次由同一次标签推送触发并成功；本版 V 预算已用 2 / 2，不发起第三次全量验证。发布的公开读回与四项资产校验已完成，用户仍须通过 1.21.7 的应用内更新入口或手动安装完成验收；在用户反馈更新成功前不改为「已通过」。
 
 ---
 
