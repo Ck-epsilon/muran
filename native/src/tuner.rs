@@ -255,8 +255,99 @@ fn draw_stat(painter: &egui::Painter, rect: Rect, label: &str, value: String, no
     );
 }
 
+/// The page header is positioned from the title top supplied by the app. When
+/// the update banner is visible the app lowers this origin so the title,
+/// subtitle, tone switches and scroll viewport all move down together.
+const SUBTITLE_OFFSET: f32 = 47.0;
+const TONE_TOGGLES_OFFSET: f32 = 6.0;
+const SCROLL_TOP_OFFSET: f32 = 88.0;
+const SCROLL_BOTTOM_MARGIN: f32 = 16.0;
+const TONE_ORIGINAL_WIDTH: f32 = 108.0;
+const TONE_TUNED_WIDTH: f32 = 128.0;
+const TONE_TOGGLE_HEIGHT: f32 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeaderLayout {
+    title_y: f32,
+    subtitle_y: f32,
+    toggles_y: f32,
+    scroll_top: f32,
+}
+
+/// Pure header geometry so the banner offset can be checked without painting.
+fn header_layout(header_y: f32) -> HeaderLayout {
+    HeaderLayout {
+        title_y: header_y,
+        subtitle_y: header_y + SUBTITLE_OFFSET,
+        toggles_y: header_y + TONE_TOGGLES_OFFSET,
+        scroll_top: header_y + SCROLL_TOP_OFFSET,
+    }
+}
+
+/// Vertical positions inside the tuner's scrollable content, measured from the
+/// content top (which is also the diagnostic panel top). Every value the panel,
+/// stats row, spatial card, note and scroll extent depend on is derived here
+/// so those pieces cannot drift back into each other.
+const LANE_TOP: f32 = 72.0;
+const LANE_HEIGHT: f32 = 78.0;
+const LANE_GAP: f32 = 8.0;
+const SPECTRUM_GAP: f32 = 16.0;
+const SPECTRUM_HEIGHT: f32 = 118.0;
+const STATS_GAP: f32 = 12.0;
+const STAT_HEIGHT: f32 = 62.0;
+/// Padding between the stats row's bottom edge and the diagnostic panel's
+/// bottom edge. The stats row is painted inside the panel card, so this must
+/// stay visible instead of spilling over the next card.
+const PANEL_BOTTOM_PADDING: f32 = 24.0;
+/// Space between the diagnostic panel and the spatial control card.
+const CONTROL_GAP: f32 = 12.0;
+const CONTROL_HEIGHT: f32 = 96.0;
+const NOTE_GAP: f32 = 7.0;
+/// Single-line height of the small note under the spatial card at 10px.
+const NOTE_HEIGHT: f32 = 14.0;
+const CONTENT_BOTTOM_PADDING: f32 = 12.0;
+
+const STATS_TOP: f32 =
+    LANE_TOP + LANE_HEIGHT * 2.0 + LANE_GAP + SPECTRUM_GAP + SPECTRUM_HEIGHT + STATS_GAP;
+const STATS_BOTTOM: f32 = STATS_TOP + STAT_HEIGHT;
+const PANEL_HEIGHT: f32 = STATS_BOTTOM + PANEL_BOTTOM_PADDING;
+const CONTROL_TOP: f32 = PANEL_HEIGHT + CONTROL_GAP;
+const CONTROL_BOTTOM: f32 = CONTROL_TOP + CONTROL_HEIGHT;
+const NOTE_TOP: f32 = CONTROL_BOTTOM + NOTE_GAP;
+const CONTENT_HEIGHT: f32 = NOTE_TOP + NOTE_HEIGHT + CONTENT_BOTTOM_PADDING;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ContentMetrics {
+    panel_height: f32,
+    stats_top: f32,
+    stats_bottom: f32,
+    control_top: f32,
+    control_bottom: f32,
+    note_top: f32,
+    note_height: f32,
+    content_height: f32,
+}
+
+/// Pure content geometry shared by `page` and the layout tests: the panel
+/// contains the stats row, the next card clears the panel, and the scroll
+/// content reserves the note and bottom padding below that card.
+fn content_metrics() -> ContentMetrics {
+    ContentMetrics {
+        panel_height: PANEL_HEIGHT,
+        stats_top: STATS_TOP,
+        stats_bottom: STATS_BOTTOM,
+        control_top: CONTROL_TOP,
+        control_bottom: CONTROL_BOTTOM,
+        note_top: NOTE_TOP,
+        note_height: NOTE_HEIGHT,
+        content_height: CONTENT_HEIGHT,
+    }
+}
+
 /// Draw the tuner screen into the native content area below the chrome.
-pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
+/// `header_y` is the top of the page title; the app lowers it while the update
+/// banner is visible so nothing in the page header is covered by the banner.
+pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect, header_y: f32) {
     let preferences = app.snapshot.preferences.clone();
     let tone = app.snapshot.playback.tone.clone();
     let (spatial_enabled, spatial_hint) = spatial_slider_state(&tone);
@@ -268,16 +359,17 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
     let left = 48.0;
     let right = w - 48.0;
     let usable = (right - left).max(1.0);
+    let header = header_layout(header_y);
     let painter = ui.painter().clone();
     painter.text(
-        Pos2::new(left, 96.0),
+        Pos2::new(left, header.title_y),
         Align2::LEFT_TOP,
         "调音",
         theme::display(32.0),
         theme::PAPER,
     );
     painter.text(
-        Pos2::new(left, 143.0),
+        Pos2::new(left, header.subtitle_y),
         Align2::LEFT_TOP,
         "双耳声场 · 看清左右，再把声音请回颅内",
         theme::ui(12.0),
@@ -286,7 +378,10 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
 
     // Tone selection lives here as well as in the transport; both call one
     // runtime method and persist the same setting.
-    let original = Rect::from_min_size(Pos2::new(right - 244.0, 102.0), Vec2::new(108.0, 36.0));
+    let original = Rect::from_min_size(
+        Pos2::new(right - 244.0, header.toggles_y),
+        Vec2::new(TONE_ORIGINAL_WIDTH, TONE_TOGGLE_HEIGHT),
+    );
     if widgets::button_toggle(
         ui,
         original,
@@ -302,7 +397,10 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
             Err(error) => app.error(error),
         }
     }
-    let tuned = Rect::from_min_size(Pos2::new(right - 128.0, 102.0), Vec2::new(128.0, 36.0));
+    let tuned = Rect::from_min_size(
+        Pos2::new(right - 128.0, header.toggles_y),
+        Vec2::new(TONE_TUNED_WIDTH, TONE_TOGGLE_HEIGHT),
+    );
     if widgets::button_toggle(
         ui,
         tuned,
@@ -320,10 +418,11 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
     }
 
     let area = Rect::from_min_max(
-        Pos2::new(left, 184.0),
-        Pos2::new(right, rect.bottom() - 16.0),
+        Pos2::new(left, header.scroll_top),
+        Pos2::new(right, rect.bottom() - SCROLL_BOTTOM_MARGIN),
     );
-    let content_height = 560.0;
+    let metrics = content_metrics();
+    let content_height = metrics.content_height;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(area)
@@ -338,7 +437,7 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
             let p = ui.painter().clone();
             let x = content.left();
             let y = content.top();
-            let panel = Rect::from_min_size(Pos2::new(x, y), Vec2::new(usable, 430.0));
+            let panel = Rect::from_min_size(Pos2::new(x, y), Vec2::new(usable, metrics.panel_height));
             widgets::card(&p, panel, card_color(), 16.0);
             let inner_left = panel.left() + 24.0;
             let inner_right = panel.right() - 24.0;
@@ -361,8 +460,14 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
             let lane_left = inner_left + 78.0;
             let lane_right = inner_right;
             let lane_w = (lane_right - lane_left).max(80.0);
-            let first = Rect::from_min_size(Pos2::new(lane_left, panel.top() + 72.0), Vec2::new(lane_w, 78.0));
-            let second = Rect::from_min_size(Pos2::new(lane_left, first.bottom() + 8.0), Vec2::new(lane_w, 78.0));
+            let first = Rect::from_min_size(
+                Pos2::new(lane_left, panel.top() + LANE_TOP),
+                Vec2::new(lane_w, LANE_HEIGHT),
+            );
+            let second = Rect::from_min_size(
+                Pos2::new(lane_left, first.bottom() + LANE_GAP),
+                Vec2::new(lane_w, LANE_HEIGHT),
+            );
             p.text(
                 Pos2::new(inner_left, first.center().y),
                 Align2::LEFT_CENTER,
@@ -399,10 +504,13 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
                 "实时波形 · 峰值包络",
             );
 
-            let spectrum = Rect::from_min_size(Pos2::new(inner_left, second.bottom() + 16.0), Vec2::new(inner_right - inner_left, 118.0));
+            let spectrum = Rect::from_min_size(
+                Pos2::new(inner_left, second.bottom() + SPECTRUM_GAP),
+                Vec2::new(inner_right - inner_left, SPECTRUM_HEIGHT),
+            );
             draw_spectrum(&p, spectrum, &analysis);
 
-            let stat_top = spectrum.bottom() + 12.0;
+            let stat_top = y + metrics.stats_top;
             let gap = 8.0;
             let cell_w = ((inner_right - inner_left) - gap * 3.0) / 4.0;
             let correlations = if analysis.left_rms + analysis.right_rms < 0.00005 {
@@ -424,12 +532,15 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
             for (index, (label, value, note)) in stats.iter().enumerate() {
                 let cell = Rect::from_min_size(
                     Pos2::new(inner_left + index as f32 * (cell_w + gap), stat_top),
-                    Vec2::new(cell_w, 62.0),
+                    Vec2::new(cell_w, STAT_HEIGHT),
                 );
                 draw_stat(&p, cell, label, value.clone(), note);
             }
 
-            let control = Rect::from_min_size(Pos2::new(x, y + 442.0), Vec2::new(usable, 96.0));
+            let control = Rect::from_min_size(
+                Pos2::new(x, y + metrics.control_top),
+                Vec2::new(usable, CONTROL_HEIGHT),
+            );
             widgets::card(&p, control, Color32::from_rgba_unmultiplied(30, 17, 25, 214), 14.0);
             p.text(
                 Pos2::new(control.left() + 22.0, control.top() + 13.0),
@@ -508,7 +619,7 @@ pub(crate) fn page(app: &mut MuranApp, ui: &mut Ui, rect: Rect) {
                 }
             }
             p.text(
-                Pos2::new(x, control.bottom() + 7.0),
+                Pos2::new(x, y + metrics.note_top),
                 Align2::LEFT_TOP,
                 "串扰与延迟是简化的双耳声学提示，不是个性化 HRTF；实际颅内感会随录音、耳机和佩戴方式变化。",
                 theme::ui(10.0),
@@ -530,5 +641,115 @@ mod tests {
         );
         assert_eq!(spatial_slider_state("tuned"), (true, ""));
         assert_eq!(spatial_slider_state(""), (false, "先切到调音"));
+    }
+
+    #[test]
+    fn header_moves_title_subtitle_toggles_and_scroll_with_the_supplied_y() {
+        let normal = header_layout(96.0);
+        assert_eq!(normal.title_y, 96.0);
+        assert_eq!(normal.subtitle_y, 143.0);
+        assert_eq!(normal.toggles_y, 102.0);
+        assert_eq!(normal.scroll_top, 184.0);
+        assert!(
+            normal.toggles_y + TONE_TOGGLE_HEIGHT <= normal.scroll_top,
+            "the tone switches must stay above the scroll viewport"
+        );
+
+        // The app passes banner_bottom + 8 while the update banner is visible.
+        let lowered = header_layout(133.0);
+        assert_eq!(lowered.title_y, 133.0);
+        assert_eq!(lowered.subtitle_y, 180.0);
+        assert_eq!(lowered.toggles_y, 139.0);
+        assert_eq!(lowered.scroll_top, 221.0);
+        assert!(
+            lowered.toggles_y + TONE_TOGGLE_HEIGHT <= lowered.scroll_top,
+            "the lowered header must keep the same gap above the scroll viewport"
+        );
+    }
+
+    #[test]
+    fn diagnostic_panel_contains_the_stats_row_with_bottom_padding() {
+        let layout = content_metrics();
+        assert!(
+            layout.stats_bottom + 12.0 <= layout.panel_height,
+            "stats bottom {} must leave at least 12px inside the {}px panel",
+            layout.stats_bottom,
+            layout.panel_height
+        );
+        assert_eq!(layout.stats_top + STAT_HEIGHT, layout.stats_bottom);
+        assert_eq!(
+            layout.stats_top,
+            spectrum_bottom_relative() + STATS_GAP,
+            "the stats row must start one gap below the spectrum"
+        );
+        assert_eq!(
+            layout.panel_height,
+            layout.stats_bottom + PANEL_BOTTOM_PADDING
+        );
+    }
+
+    /// Bottom edge of the spectrum relative to the panel top, mirroring the
+    /// lane and spectrum geometry used by `page`.
+    fn spectrum_bottom_relative() -> f32 {
+        LANE_TOP + LANE_HEIGHT + LANE_GAP + LANE_HEIGHT + SPECTRUM_GAP + SPECTRUM_HEIGHT
+    }
+
+    #[test]
+    fn spatial_control_card_starts_clearly_below_the_stats_row() {
+        let layout = content_metrics();
+        assert!(
+            layout.control_top >= layout.stats_bottom + 8.0,
+            "control top {} must clear stats bottom {} by at least 8px",
+            layout.control_top,
+            layout.stats_bottom
+        );
+        assert!(
+            layout.control_top >= layout.panel_height,
+            "the next card must not start inside the diagnostic panel"
+        );
+        assert_eq!(layout.control_bottom, layout.control_top + CONTROL_HEIGHT);
+    }
+
+    #[test]
+    fn content_height_reaches_the_control_note_and_bottom_padding() {
+        let layout = content_metrics();
+        assert_eq!(layout.note_top, layout.control_bottom + NOTE_GAP);
+        assert!(
+            layout.content_height >= layout.note_top + layout.note_height + 12.0,
+            "content height {} must cover the note at {} plus at least 12px of bottom padding",
+            layout.content_height,
+            layout.note_top
+        );
+        assert_eq!(
+            layout.content_height,
+            layout.note_top + layout.note_height + CONTENT_BOTTOM_PADDING
+        );
+    }
+
+    #[test]
+    fn smallest_window_keeps_a_scroll_viewport_that_can_reach_the_note() {
+        let layout = content_metrics();
+        // The app hands `page` a rect whose bottom is the window bottom; test
+        // the two shipped window sizes with and without the update banner.
+        for (window_height, header_y) in
+            [(500.0, 96.0), (500.0, 133.0), (760.0, 96.0), (760.0, 133.0)]
+        {
+            let header = header_layout(header_y);
+            let viewport = window_height - SCROLL_BOTTOM_MARGIN - header.scroll_top;
+            assert!(
+                viewport > 0.0,
+                "scroll viewport must have room at {window_height}px with header_y {header_y}"
+            );
+            assert!(
+                layout.content_height > viewport,
+                "the {:.0}px content must scroll inside the {:.0}px viewport",
+                layout.content_height,
+                viewport
+            );
+            assert!(
+                layout.content_height >= layout.note_top + layout.note_height,
+                "the scroll extent must include the note under the control card"
+            );
+        }
     }
 }

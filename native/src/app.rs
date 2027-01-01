@@ -90,7 +90,7 @@ fn handle_exit_save(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Room,
     Ripples,
@@ -121,7 +121,19 @@ const ROOM_ART_SHIFT: f32 = 12.0;
 const ROOM_INFO_GAP: f32 = 28.0;
 const ROOM_INFO_MARGIN: f32 = 24.0;
 const ROOM_INFO_MIN_WIDTH: f32 = 196.0;
+/// Page heading top used by every non-room page. The update banner occupies
+/// the band above it; a visible banner pushes headings down by its own height
+/// plus this gap while the content body keeps its normal position.
+const PAGE_HEADER_TOP: f32 = 96.0;
+const PAGE_BANNER_GAP: f32 = 8.0;
 const CHROME_HEIGHT: f32 = 64.0;
+
+/// Top edge of page headings once the update banner's band is accounted for.
+/// Content bodies keep their existing top; only the heading row moves so the
+/// banner can never paint over titles, search fields or the room's artwork.
+fn page_header_y(banner_bottom: Option<f32>) -> f32 {
+    banner_bottom.map_or(PAGE_HEADER_TOP, |bottom| bottom + PAGE_BANNER_GAP)
+}
 const CHROME_NAV_START_BIAS: f32 = 188.0;
 const CHROME_NAV_MINIMUM_START: f32 = 190.0;
 const CHROME_NAV_STRIDE: f32 = 42.0;
@@ -220,12 +232,26 @@ struct RoomStage {
 /// strip below the sleeve is kept for the track caption, which never covers
 /// the illustration. Caption actions live in the window chrome.
 fn room_stage(rect: Rect, warning_height: f32, aspect: f32) -> RoomStage {
+    room_stage_with_reserve(rect, warning_height, aspect, 0.0)
+}
+
+/// The listening-room geometry with an extra top reservation for overlays
+/// drawn above the page (currently the update banner). `rect` itself is not
+/// shifted: the helper already ignores its top edge and places the sleeve at
+/// (`ROOM_ART_TOP` + reservations), so leaving the rect alone keeps captions
+/// and transport geometry anchored to the same frame.
+fn room_stage_with_reserve(
+    rect: Rect,
+    warning_height: f32,
+    aspect: f32,
+    top_reserve: f32,
+) -> RoomStage {
     let warning_shift = if warning_height > 0.0 {
         warning_height + 8.0
     } else {
         0.0
     };
-    let band_top = ROOM_ART_TOP + warning_shift;
+    let band_top = ROOM_ART_TOP + top_reserve.max(0.0) + warning_shift;
     let band_height =
         (rect.height() - ROOM_ART_BOTTOM_CLEARANCE - band_top - ROOM_CAPTION_BAND).max(1.0);
     let height_limit = band_height.min(ROOM_ART_MAX_HEIGHT);
@@ -909,12 +935,15 @@ fn welcome_layout(
     rect: Rect,
     warning_height: f32,
     failure: Option<&WelcomeFailure>,
+    header_y: f32,
+    warning_top: f32,
 ) -> WelcomeLayout {
     let (w, h) = (rect.width(), rect.height());
     let left = (w * 0.10).max(62.0);
     let top = (((h - 64.0) * 0.5) - 102.0)
         .max(105.0)
-        .max(80.0 + warning_height + 12.0);
+        .max(header_y)
+        .max(warning_top + warning_height + 12.0);
     let mut actions_top = top + WELCOME_ACTIONS_TOP;
     let recovery = failure.map(|failure| {
         // Stop before the brand vignette on the right. At the supported
@@ -1614,6 +1643,14 @@ impl MuranApp {
         calm_empty.then(WelcomeFailure::empty_root)
     }
 
+    /// The library's empty state shares the welcome page's vocabulary. Only
+    /// an actual folder-open failure gets the unavailable copy; a calmly empty
+    /// saved folder must keep saying that there is no playable audio yet.
+    pub(crate) fn root_open_error(&self) -> Option<String> {
+        let failure = self.welcome_failure()?;
+        (failure.kind == WelcomeFailureKind::Folder).then_some(failure.message)
+    }
+
     /// The welcome page's real choose-folder action. A failure keeps its
     /// block (and the existing toast); a snapshot with a new result clears it.
     /// An unchanged Ok snapshot is the native chooser's cancel path.
@@ -2072,6 +2109,7 @@ impl MuranApp {
         &self,
         painter: &egui::Painter,
         rect: Rect,
+        top: f32,
     ) -> Option<(Pos2, std::sync::Arc<egui::Galley>)> {
         let error = self.snapshot.playback.storage_warning.as_deref()?;
         let left = ((rect.width() - 880.0) * 0.5).max(48.0);
@@ -2081,7 +2119,7 @@ impl MuranApp {
             Color32::from_rgb(236, 172, 136),
             (rect.width() - left * 2.0).max(1.0),
         );
-        Some((Pos2::new(left, 80.0), galley))
+        Some((Pos2::new(left, top), galley))
     }
 
     fn toggle_pinned(&mut self, ctx: &egui::Context) {
@@ -2181,6 +2219,9 @@ impl MuranApp {
                     && std::env::var_os("MURAN_NATIVE_NAV_PROBE").is_some()
                 {
                     self.library_click_probe = Some(Instant::now());
+                }
+                if screen == Screen::Library {
+                    self.pages.library_rail_reveal = true;
                 }
                 self.screen = screen;
             }
@@ -2355,11 +2396,11 @@ impl MuranApp {
         }
     }
 
-    fn room(&mut self, ui: &mut Ui, rect: Rect, reduced_motion: bool) {
+    fn room(&mut self, ui: &mut Ui, rect: Rect, reduced_motion: bool, header_y: f32) {
         let snap = self.snapshot.clone();
         let painter = ui.painter().clone();
         let Some(library) = snap.library.as_ref() else {
-            self.welcome(ui, rect);
+            self.welcome(ui, rect, header_y);
             return;
         };
         let playback = &snap.playback;
@@ -2369,7 +2410,7 @@ impl MuranApp {
             .and_then(|id| library.works.iter().find(|w| &w.id == id))
             .or_else(|| library.works.first());
         let Some(work) = work else {
-            self.welcome(ui, rect);
+            self.welcome(ui, rect, header_y);
             return;
         };
         let track = playback
@@ -2378,7 +2419,17 @@ impl MuranApp {
             .and_then(|id| work.tracks.iter().find(|t| &t.id == id))
             .or_else(|| work.tracks.first());
         let (w, h) = (rect.width(), rect.height());
-        let warning = self.storage_warning_galley(&painter, rect);
+        let banner_shift = if header_y > PAGE_HEADER_TOP {
+            (header_y - ROOM_ART_TOP).max(0.0)
+        } else {
+            0.0
+        };
+        let warning_top = if header_y > PAGE_HEADER_TOP {
+            header_y
+        } else {
+            80.0
+        };
+        let warning = self.storage_warning_galley(&painter, rect, warning_top);
         let warning_height = warning.as_ref().map_or(0.0, |(_, galley)| galley.size().y);
         let art_path = work
             .selected_art
@@ -2393,7 +2444,7 @@ impl MuranApp {
             .unwrap_or(1.0);
         // Reserve the warning's real wrapped height and the fixed 16:10
         // artwork card before placing it and the caption column.
-        let stage = room_stage(rect, warning_height, ROOM_ART_ASPECT);
+        let stage = room_stage_with_reserve(rect, warning_height, ROOM_ART_ASPECT, banner_shift);
         let art = stage.art;
         let art_uv = room_art_uv(art_aspect);
 
@@ -2526,6 +2577,7 @@ impl MuranApp {
 
         let feedback_top_limit = rect.top()
             + ROOM_ART_TOP
+            + banner_shift
             + if warning_height > 0.0 {
                 warning_height + 8.0
             } else {
@@ -2951,12 +3003,24 @@ impl MuranApp {
         }
     }
 
-    fn welcome(&mut self, ui: &mut Ui, rect: Rect) {
+    fn welcome(&mut self, ui: &mut Ui, rect: Rect, header_y: f32) {
         let painter = ui.painter().clone();
-        let warning = self.storage_warning_galley(&painter, rect);
+        let warning_top = if header_y > PAGE_HEADER_TOP {
+            header_y
+        } else {
+            80.0
+        };
+        let warning = self.storage_warning_galley(&painter, rect, warning_top);
         let warning_height = warning.as_ref().map_or(0.0, |(_, galley)| galley.size().y);
         let failure = self.welcome_failure();
-        let layout = welcome_layout(&painter, rect, warning_height, failure.as_ref());
+        let layout = welcome_layout(
+            &painter,
+            rect,
+            warning_height,
+            failure.as_ref(),
+            header_y,
+            warning_top,
+        );
         let top = layout.top;
         let left = (rect.width() * 0.10).max(62.0);
         painter.text(
@@ -3080,6 +3144,7 @@ impl MuranApp {
         self.screen = Screen::Library;
         self.pages.expanded_work = self.snapshot.playback.work_id.clone();
         self.pages.art_page = 0;
+        self.pages.library_rail_reveal = true;
     }
 
     fn has_listening_target(&self) -> bool {
@@ -3373,8 +3438,12 @@ impl MuranApp {
                 self.pages.expanded_work = Some(current);
                 self.pages.art_page = 0;
                 self.screen = Screen::Library;
+                self.pages.library_rail_reveal = true;
             }
-            Shortcut::OpenLibrary => self.screen = Screen::Library,
+            Shortcut::OpenLibrary => {
+                self.pages.library_rail_reveal = true;
+                self.screen = Screen::Library;
+            }
             Shortcut::OpenHelp => self.shortcuts_help.open(ctx),
             Shortcut::ChooseFolder => match self.runtime.choose_folder() {
                 Ok(next) => {
@@ -3410,7 +3479,7 @@ impl MuranApp {
         // the room's storage warning. Measure both and move below whatever
         // is actually on screen this frame.
         let warning_height = if self.screen == Screen::Room {
-            self.storage_warning_galley(ui.painter(), rect)
+            self.storage_warning_galley(ui.painter(), rect, 80.0)
                 .map_or(0.0, |(_, galley)| galley.size().y)
         } else {
             0.0
@@ -3504,11 +3573,16 @@ impl MuranApp {
 /// rule is testable without a window.
 fn toast_top(banner_visible: bool, warning_height: f32) -> f32 {
     let mut top = 80.0_f32;
+    let warning_top = if banner_visible {
+        crate::update::banner_bottom_value() + PAGE_BANNER_GAP
+    } else {
+        80.0
+    };
     if banner_visible {
         top = top.max(crate::update::banner_bottom_value() + 10.0);
     }
     if warning_height > 0.0 {
-        top = top.max(80.0 + warning_height + 10.0);
+        top = top.max(warning_top + warning_height + 10.0);
     }
     top
 }
@@ -3619,6 +3693,7 @@ impl eframe::App for MuranApp {
                     if std::env::var_os("MURAN_NATIVE_NAV_PROBE").is_some() {
                         self.library_click_probe = Some(Instant::now());
                     }
+                    self.pages.library_rail_reveal = true;
                     self.screen = Screen::Library;
                 }
             }
@@ -3731,14 +3806,24 @@ impl eframe::App for MuranApp {
         self.ripples.set_keyboard_suspended(
             self.close_dialog.is_open() || help_was_open || self.shortcuts_help.is_open(),
         );
+        // Reserve the banner's band before laying out the page. A page action
+        // can open a modal later in this same frame; that only makes the
+        // reservation harmless because the banner is then not painted.
+        let update_view = self.update.view();
+        let update_banner_bottom = if self.pages.any_modal() || self.shortcuts_help.is_open() {
+            None
+        } else {
+            update::banner_bottom(&update_view)
+        };
+        let header_y = page_header_y(update_banner_bottom);
         match active_screen {
-            Screen::Room => self.room(ui, rect, reduced_motion),
+            Screen::Room => self.room(ui, rect, reduced_motion, header_y),
             Screen::Ripples => self.ripples.page(ui, rect),
-            Screen::Scores => self.scores(ui, content),
-            Screen::Inbox => self.inbox(ui, content),
-            Screen::Library => self.library(ui, content),
-            Screen::Tuner => crate::tuner::page(self, ui, content),
-            Screen::Preferences => self.preferences(ui, content),
+            Screen::Scores => self.scores(ui, content, header_y),
+            Screen::Inbox => self.inbox(ui, content, header_y),
+            Screen::Library => self.library(ui, content, header_y),
+            Screen::Tuner => crate::tuner::page(self, ui, content, header_y),
+            Screen::Preferences => self.preferences(ui, content, header_y),
         }
         #[cfg(debug_assertions)]
         if active_screen == Screen::Library {
@@ -3765,7 +3850,6 @@ impl eframe::App for MuranApp {
         crate::shortcuts_help::show(ui.ctx(), &mut self.shortcuts_help);
         let installing = self.update.is_installing();
         let modal_open = self.pages.any_modal() || self.shortcuts_help.is_open();
-        let update_view = self.update.view();
         let banner_visible = !modal_open && update::banner_bottom(&update_view).is_some();
         self.toast(ui, rect, banner_visible);
         if installing && !modal_open {
@@ -4295,10 +4379,10 @@ mod background_inbox_tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct AppTestProfile(PathBuf);
+    pub(super) struct AppTestProfile(PathBuf);
 
     impl AppTestProfile {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "muran-{label}-{}-{}",
                 std::process::id(),
@@ -4311,7 +4395,7 @@ mod background_inbox_tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -4322,7 +4406,7 @@ mod background_inbox_tests {
         }
     }
 
-    fn app_without_window(profile: &Path, screen: Screen) -> MuranApp {
+    pub(super) fn app_without_window(profile: &Path, screen: Screen) -> MuranApp {
         let runtime = Runtime::new(Some(profile.to_path_buf()));
         let snapshot = runtime.snapshot();
         let overlay_runtime = runtime.clone();
@@ -5839,7 +5923,14 @@ mod welcome_recovery_tests {
         let mut action = None;
         let output = ctx.run_ui(input, |ui| {
             let painter = ui.painter().clone();
-            let layout = welcome_layout(&painter, rect, warning_height, failure);
+            let layout = welcome_layout(
+                &painter,
+                rect,
+                warning_height,
+                failure,
+                PAGE_HEADER_TOP,
+                80.0,
+            );
             probe = Some(WelcomeProbe::from_layout(&layout));
             action = draw_welcome_interactions(ui, &layout);
         });
@@ -6424,9 +6515,9 @@ mod shell_helper_tests {
         assert_eq!(toast_top(false, 0.0), 80.0);
         assert_eq!(toast_top(true, 0.0), 135.0);
         assert_eq!(toast_top(false, 40.0), 130.0);
-        assert_eq!(toast_top(true, 40.0), 135.0);
+        assert_eq!(toast_top(true, 40.0), 183.0);
         assert_eq!(toast_top(false, 100.0), 190.0);
-        assert_eq!(toast_top(true, 100.0), 190.0);
+        assert_eq!(toast_top(true, 100.0), 243.0);
     }
 
     #[test]
@@ -6438,5 +6529,502 @@ mod shell_helper_tests {
         assert_eq!(volume_percent(1.0), 100);
         assert_eq!(volume_percent(1.4), 100);
         assert_eq!(volume_percent(-0.2), 0);
+    }
+}
+
+#[cfg(test)]
+mod ui_render_tests {
+    use super::background_inbox_tests::{app_without_window, AppTestProfile};
+    use super::*;
+    use crate::backend::model::{LibraryView, TrackView};
+    use crate::update::{Phase, UpdateView};
+
+    fn raw_input(screen: Rect, time: f64) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            focused: true,
+            ..Default::default()
+        }
+    }
+
+    fn headless_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx
+    }
+
+    fn text_shapes(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                out.push((text.galley.text().to_owned(), rect));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    text_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_entries(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            let mut local = Vec::new();
+            text_shapes(&clipped.shape, &mut local);
+            for (text, rect) in local {
+                out.push((text, rect, rect.intersect(clipped.clip_rect)));
+            }
+        }
+        out
+    }
+
+    fn rect_shapes(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+        match shape {
+            egui::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    rect_shapes(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn filled_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32)> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            let mut local = Vec::new();
+            rect_shapes(&clipped.shape, &mut local);
+            out.extend(local);
+        }
+        out
+    }
+
+    fn synthetic_track(id: &str, title: &str) -> TrackView {
+        TrackView {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            audio_path: String::new(),
+            subtitle_name: None,
+            subtitle_status: String::new(),
+            subtitle_error: None,
+            cues: Vec::new(),
+            offset_ms: 0.0,
+            played: false,
+        }
+    }
+
+    fn synthetic_work(index: usize, prefix: &str, track_count: usize) -> WorkView {
+        let id = format!("{prefix}-{index:02}");
+        let tracks = (1..=track_count)
+            .map(|track| synthetic_track(&format!("{id}-t{track:02}"), &format!("TRACK{track:02}")))
+            .collect();
+        WorkView {
+            id,
+            title: format!("{prefix}WORK{index:02}"),
+            directory: String::new(),
+            tracks,
+            artworks: Vec::new(),
+            selected_art: None,
+        }
+    }
+
+    fn install_library(app: &mut MuranApp, works: Vec<WorkView>, selected: &str, reveal: bool) {
+        let track_id = works
+            .iter()
+            .find(|work| work.id == selected)
+            .and_then(|work| work.tracks.first())
+            .map(|track| track.id.clone());
+        app.snapshot.library = Some(LibraryView {
+            root: r"E:\fixtures\ui-library".into(),
+            works,
+        });
+        app.snapshot.root = Some(r"E:\fixtures\ui-library".into());
+        app.snapshot.playback.work_id = Some(selected.to_owned());
+        app.snapshot.playback.track_id = track_id;
+        app.snapshot.playback.playing = false;
+        app.snapshot.playback.error = None;
+        app.snapshot.playback.storage_warning = None;
+        app.pages.expanded_work = Some(selected.to_owned());
+        app.pages.art_page = 0;
+        app.pages.library_rail_reveal = reveal;
+    }
+
+    fn page_shapes(
+        app: &mut MuranApp,
+        screen: Screen,
+        rect: Rect,
+        header_y: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = headless_context();
+        let content = Rect::from_min_max(Pos2::new(0.0, 64.0), rect.max);
+        let output = ctx.run_ui(raw_input(rect, 0.0), |ui| match screen {
+            Screen::Scores => app.scores(ui, content, header_y),
+            Screen::Inbox => app.inbox(ui, content, header_y),
+            Screen::Library => app.library(ui, content, header_y),
+            Screen::Tuner => crate::tuner::page(app, ui, content, header_y),
+            Screen::Preferences => app.preferences(ui, content, header_y),
+            Screen::Room | Screen::Ripples => unreachable!("page_shapes is for tab pages"),
+        });
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
+    fn update_view_showing_ready() -> UpdateView {
+        UpdateView {
+            phase: Phase::Ready {
+                version: "1.21.8".into(),
+            },
+            visible: true,
+            enabled: true,
+            failure: None,
+            reinstall: false,
+        }
+    }
+
+    #[test]
+    fn subtitle_modal_frame_wraps_the_scrollable_body_at_both_supported_sizes() {
+        let profile = AppTestProfile::new("subtitle-modal-render");
+        let mut app = app_without_window(profile.path(), Screen::Room);
+        app.pages.subtitle_open = true;
+        for (width, height) in [(720.0_f32, 500.0_f32), (1180.0, 760.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let ctx = headless_context();
+            let mut shapes = Vec::new();
+            for frame in 0..3 {
+                let output = ctx.run_ui(raw_input(screen, frame as f64 * 0.1), |ui| {
+                    crate::pages::subtitle_modal(&mut app, ui.ctx());
+                });
+                shapes = output.shapes.clone();
+                output.drop_without_applying_deltas();
+            }
+            let frame = filled_rects(&shapes)
+                .into_iter()
+                .filter(|(_, fill)| *fill == Color32::from_rgb(33, 20, 27))
+                .map(|(rect, _)| rect)
+                .max_by(|a, b| {
+                    a.width()
+                        .mul_add(a.height(), 0.0)
+                        .partial_cmp(&b.width().mul_add(b.height(), 0.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .expect("subtitle modal paints its warm frame");
+            assert!(
+                frame.height() > 300.0,
+                "{width}x{height}: modal frame {frame:?} must wrap the scroll body, not just the empty cursor row"
+            );
+            assert!(
+                frame.top() >= 0.0 && frame.bottom() <= height,
+                "{width}x{height}: modal frame leaves the window: {frame:?}"
+            );
+            assert!(
+                text_entries(&shapes)
+                    .iter()
+                    .any(|(text, _, _)| text.contains("字幕与跟读")),
+                "{width}x{height}: modal title is not painted inside the wrapped body"
+            );
+            // The body is taller than the wrapped viewport at both supported
+            // sizes; scrolling over the modal must bring the bottom rhythm
+            // control fully into view without any text leaking outside the
+            // frame. This is what a clipped, unwrapped sheet would fail.
+            let mut reached = false;
+            let mut time = 1.0;
+            for _ in 0..120 {
+                time += 1.0 / 60.0;
+                let mut input = raw_input(screen, time);
+                input.events = vec![
+                    egui::Event::PointerMoved(frame.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let output = ctx.run_ui(input, |ui| {
+                    crate::pages::subtitle_modal(&mut app, ui.ctx());
+                });
+                let entries = text_entries(&output.shapes);
+                output.drop_without_applying_deltas();
+                if entries.iter().any(|(text, shape, visible)| {
+                    text.contains("跟读这一句")
+                        && visible.height() >= shape.height() - 0.5
+                        && visible.top() >= frame.top()
+                        && visible.bottom() <= frame.bottom()
+                }) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(
+                reached,
+                "{width}x{height}: scrolling the modal body could not reveal the bottom control inside {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_track_text_is_clipped_to_the_track_scroll_viewport() {
+        let profile = AppTestProfile::new("library-track-clip");
+        let mut app = app_without_window(profile.path(), Screen::Library);
+        install_library(
+            &mut app,
+            vec![synthetic_work(1, "CLIP", 8)],
+            "CLIP-01",
+            false,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0));
+        let shapes = page_shapes(&mut app, Screen::Library, screen, PAGE_HEADER_TOP);
+        let list_bottom = 500.0 - 22.0 - 46.0;
+        let tracks: Vec<_> = text_entries(&shapes)
+            .into_iter()
+            .filter(|(text, _, _)| text.contains("TRACK"))
+            .collect();
+        let overflowing: Vec<_> = tracks
+            .iter()
+            .filter(|(_, shape_rect, _)| shape_rect.bottom() > list_bottom + 0.5)
+            .collect();
+        assert!(
+            !overflowing.is_empty(),
+            "the 720x500 track viewport should partially expose a second row whose text would otherwise extend below it"
+        );
+        for (text, shape_rect, visible_rect) in &tracks {
+            assert!(
+                visible_rect.bottom() <= list_bottom + 0.5,
+                "track text {text:?} at {shape_rect:?} is still visible down to {:?}, past the scroll viewport bottom {list_bottom}",
+                visible_rect.bottom()
+            );
+        }
+    }
+
+    #[test]
+    fn library_rail_scrolls_the_selected_work_into_view() {
+        let profile = AppTestProfile::new("library-rail-reveal");
+        let mut app = app_without_window(profile.path(), Screen::Library);
+        let works: Vec<_> = (1..=12)
+            .map(|index| synthetic_work(index, "RAIL", 1))
+            .collect();
+        install_library(&mut app, works, "RAIL-12", true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let content = Rect::from_min_max(Pos2::new(0.0, 64.0), screen.max);
+        let ctx = headless_context();
+        let mut shapes = Vec::new();
+        for frame in 0..6 {
+            let output = ctx.run_ui(raw_input(screen, frame as f64 * 0.1), |ui| {
+                app.library(ui, content, PAGE_HEADER_TOP);
+            });
+            shapes = output.shapes.clone();
+            output.drop_without_applying_deltas();
+        }
+        let selected_in_rail = text_entries(&shapes).into_iter().any(|(text, _, visible)| {
+            text.contains("RAILWORK12") && visible.width() > 0.0 && visible.left() < 300.0
+        });
+        assert!(
+            selected_in_rail,
+            "the selected work's rail row must be scrolled into view; detail title alone is not enough"
+        );
+        assert!(
+            !app.pages.library_rail_reveal,
+            "the reveal request should clear once the selected row is visible"
+        );
+    }
+
+    #[test]
+    fn library_empty_state_names_an_unavailable_root_and_keeps_calm_empty_copy() {
+        let profile = AppTestProfile::new("library-empty-root");
+        let mut app = app_without_window(profile.path(), Screen::Library);
+        app.snapshot.library = None;
+        app.snapshot.root = Some(r"E:\fixtures\missing-library".into());
+        app.snapshot.playback.error = Some("这个聆听文件夹现在不可用".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0));
+        let shapes = page_shapes(&mut app, Screen::Library, screen, PAGE_HEADER_TOP);
+        let texts: Vec<String> = text_entries(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("上次的文件夹现在打不开")),
+            "an unavailable root must use the welcome page's folder-failure wording: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("这个聆听文件夹现在不可用")),
+            "the library empty state should retain the runtime's folder reason"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("这里还没有作品")),
+            "a missing folder must not be described as an ordinary empty folder"
+        );
+
+        app.snapshot.playback.error = None;
+        let shapes = page_shapes(&mut app, Screen::Library, screen, PAGE_HEADER_TOP);
+        let texts: Vec<String> = text_entries(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("这里还没有作品")),
+            "a saved, calmly empty folder keeps the empty-library copy: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn tuner_stats_row_and_spatial_card_do_not_overlap_in_real_paint() {
+        let profile = AppTestProfile::new("tuner-paint");
+        let mut app = app_without_window(profile.path(), Screen::Tuner);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let shapes = page_shapes(&mut app, Screen::Tuner, screen, PAGE_HEADER_TOP);
+        let rects = filled_rects(&shapes);
+        let stat_fill = theme::alpha(theme::PAPER, 0.035);
+        let stats: Vec<Rect> = rects
+            .iter()
+            .filter(|(rect, fill)| *fill == stat_fill && (rect.height() - 62.0).abs() < 0.5)
+            .map(|(rect, _)| *rect)
+            .collect();
+        assert_eq!(
+            stats.len(),
+            4,
+            "expected the four tuner stat cells in the paint list, got {stats:?}"
+        );
+        let stats_bottom = stats
+            .iter()
+            .map(|rect| rect.bottom())
+            .fold(f32::MIN, f32::max);
+        let control_fill = Color32::from_rgba_unmultiplied(30, 17, 25, 214);
+        let control = rects
+            .iter()
+            .filter(|(_, fill)| *fill == control_fill)
+            .map(|(rect, _)| *rect)
+            .max_by(|a, b| {
+                a.width()
+                    .partial_cmp(&b.width())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("the spatial control card is painted");
+        assert!(
+            control.top() >= stats_bottom + 8.0,
+            "spatial card top {} must clear the stats row bottom {stats_bottom} by at least 8px",
+            control.top()
+        );
+        let last_note = text_entries(&shapes)
+            .into_iter()
+            .find(|(text, _, _)| text.contains("只作用于调音"))
+            .expect("the last stat cell's note is painted");
+        assert!(
+            control.top() >= last_note.2.bottom() + 8.0,
+            "spatial card top {} must stay below the last stat note bottom {}",
+            control.top(),
+            last_note.2.bottom()
+        );
+    }
+
+    #[test]
+    fn update_banner_never_overlaps_tab_headings_or_controls_at_supported_sizes() {
+        let view = update_view_showing_ready();
+        for (width, height) in [(720.0_f32, 500.0_f32), (1180.0, 760.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let ctx = headless_context();
+            let mut banner_rect = None;
+            let output = ctx.run_ui(raw_input(screen, 0.0), |ui| {
+                banner_rect = update::banner(ui.ctx(), screen, &view).rect;
+            });
+            output.drop_without_applying_deltas();
+            let banner = banner_rect.expect("ready update banner paints a rect");
+            let header_y = page_header_y(Some(banner.bottom()));
+            assert!(header_y > banner.bottom());
+
+            let profile = AppTestProfile::new("banner-pages");
+            let mut app = app_without_window(profile.path(), Screen::Room);
+            install_library(
+                &mut app,
+                vec![synthetic_work(1, "BANNER", 2)],
+                "BANNER-01",
+                false,
+            );
+            for screen_name in [
+                Screen::Scores,
+                Screen::Inbox,
+                Screen::Library,
+                Screen::Tuner,
+                Screen::Preferences,
+            ] {
+                let shapes = page_shapes(&mut app, screen_name, screen, header_y);
+                for (text, shape_rect, visible) in text_entries(&shapes) {
+                    if visible.width() > 0.0 && visible.height() > 0.0 && banner.intersects(visible)
+                    {
+                        panic!(
+                            "{width}x{height} {screen_name:?}: page text {text:?} at {shape_rect:?} (visible {visible:?}) is painted under the update banner {banner:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_banner_reserves_room_art_welcome_copy_and_storage_warning() {
+        let banner_bottom = 125.0;
+        let header_y = page_header_y(Some(banner_bottom));
+        let rect = Rect::from_min_max(Pos2::new(0.0, 64.0), Pos2::new(1180.0, 760.0));
+        let reserve = (header_y - ROOM_ART_TOP).max(0.0);
+        let stage = room_stage_with_reserve(rect, 0.0, ROOM_ART_ASPECT, reserve);
+        assert!(
+            stage.art.top() >= header_y,
+            "room artwork top {} must clear the banner floor {header_y}",
+            stage.art.top()
+        );
+        let warning_height = 30.0;
+        let stage_with_warning =
+            room_stage_with_reserve(rect, warning_height, ROOM_ART_ASPECT, reserve);
+        assert!(
+            stage_with_warning.art.top() >= header_y + warning_height + 8.0 - 0.01,
+            "room artwork must also clear the warning moved below the banner"
+        );
+
+        let ctx = headless_context();
+        let mut welcome_top = 0.0;
+        let output = ctx.run_ui(raw_input(rect, 0.0), |ui| {
+            let layout =
+                welcome_layout(ui.painter(), rect, warning_height, None, header_y, header_y);
+            welcome_top = layout.top;
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            welcome_top >= header_y + warning_height + 12.0 - 0.01,
+            "welcome copy top {welcome_top} must sit below a storage warning moved under the banner"
+        );
+
+        let profile = AppTestProfile::new("banner-room-warning");
+        let mut app = app_without_window(profile.path(), Screen::Room);
+        install_library(
+            &mut app,
+            vec![synthetic_work(1, "ROOM", 2)],
+            "ROOM-01",
+            false,
+        );
+        app.snapshot.playback.storage_warning = Some("合成存储警告：剩余空间不足".into());
+        let ctx = headless_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0));
+        let output = ctx.run_ui(raw_input(screen, 0.0), |ui| {
+            app.room(ui, screen, false, header_y);
+        });
+        let warning = text_entries(&output.shapes)
+            .into_iter()
+            .find(|(text, _, _)| text.contains("合成存储警告"))
+            .expect("room paints the moved storage warning");
+        output.drop_without_applying_deltas();
+        assert!(
+            warning.1.top() >= banner_bottom + PAGE_BANNER_GAP - 0.01,
+            "storage warning at {:?} must start under the banner band ending at {banner_bottom}",
+            warning.1
+        );
     }
 }

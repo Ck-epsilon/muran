@@ -17,7 +17,7 @@ mod manifest;
 mod verify;
 mod view;
 
-pub(crate) use controller::{FailureStage, UpdateController};
+pub(crate) use controller::{FailureStage, Phase, UpdateController, UpdateView};
 pub(crate) use view::{banner, banner_bottom, banner_bottom_value, BannerAction};
 
 use std::path::{Path, PathBuf};
