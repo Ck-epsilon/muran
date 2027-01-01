@@ -807,7 +807,7 @@ const SUBTITLE_MODAL_HEIGHT: f32 = 558.0;
 const MODAL_INNER_MARGIN: f32 = 24.0;
 const MODAL_SCREEN_GAP: f32 = 14.0;
 
-fn subtitle_modal_viewport_height(screen_height: f32) -> f32 {
+pub(crate) fn subtitle_modal_viewport_height(screen_height: f32) -> f32 {
     let available = screen_height - 2.0 * (MODAL_INNER_MARGIN + MODAL_SCREEN_GAP);
     SUBTITLE_MODAL_HEIGHT.min(available.max(120.0))
 }
@@ -857,23 +857,31 @@ fn is_root_work(work_directory: &str, library_root: &str) -> bool {
 /// Copy for the two genuinely different "no works" states. A chosen folder
 /// whose library is empty is not the same as never having chosen a folder;
 /// the former shows its path and the rescan / change / Open Scores actions.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct EmptyLibraryCopy {
     title: &'static str,
-    body: &'static str,
+    body: String,
     has_root: bool,
 }
 
-fn empty_library_copy(root: Option<&str>) -> EmptyLibraryCopy {
+fn empty_library_copy(root: Option<&str>, root_error: Option<&str>) -> EmptyLibraryCopy {
     match root {
+        Some(_) if root_error.is_some() => {
+            let reason = root_error.unwrap_or_default().trim_end_matches(['。', '.']);
+            EmptyLibraryCopy {
+                title: "上次的文件夹现在打不开",
+                body: format!("{reason}。重新扫描、更换文件夹，或先浏览开放古典都可以。"),
+                has_root: true,
+            }
+        }
         Some(_) => EmptyLibraryCopy {
             title: "这里还没有作品",
-            body: "里面还没有可播放的音频。放入音乐后重新扫描，或从开放古典下载。",
+            body: "里面还没有可播放的音频。放入音乐后重新扫描，或从开放古典下载。".into(),
             has_root: true,
         },
         None => EmptyLibraryCopy {
             title: "尚未选择文件夹",
-            body: "选一个存音乐的文件夹，原文件不会被移动。",
+            body: "选一个存音乐的文件夹，原文件不会被移动。".into(),
             has_root: false,
         },
     }
@@ -1251,7 +1259,7 @@ mod tests {
             (1180.0, 760.0),
         ] {
             let rect = Rect::from_min_max(Pos2::new(0.0, 64.0), Pos2::new(width, bottom));
-            let layout = library_layout(rect);
+            let layout = library_layout(rect, 96.0);
             assert_eq!(layout.dense, width < 860.0 || bottom < 560.0);
             assert!(layout.top >= layout.root_y + 30.0);
             let rail_right = 48.0 + layout.rail_w;
@@ -1275,7 +1283,13 @@ mod tests {
                 assert!(layout.top + pad + side + 9.0 <= bottom - 22.0 - 46.0 - 24.0);
             }
         }
-        assert!(library_layout(Rect::from_min_max(Pos2::ZERO, Pos2::new(720.0, 500.0))).dense);
+        assert!(
+            library_layout(
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(720.0, 500.0)),
+                96.0
+            )
+            .dense
+        );
     }
 
     #[test]
@@ -1855,13 +1869,13 @@ mod tests {
         assert!(!is_root_work(r"E:\music", r""));
         assert!(!is_root_work(r"C:\music", r"E:\music"));
 
-        let empty_root = empty_library_copy(Some(r"E:\music"));
+        let empty_root = empty_library_copy(Some(r"E:\music"), None);
         assert!(empty_root.has_root);
         assert_eq!(empty_root.title, "这里还没有作品");
         assert!(empty_root.body.contains("重新扫描"));
         assert!(empty_root.body.contains("开放古典"));
         assert_ne!(empty_root.title, "尚未选择文件夹");
-        let never_chosen = empty_library_copy(None);
+        let never_chosen = empty_library_copy(None, None);
         assert!(!never_chosen.has_root);
         assert_eq!(never_chosen.title, "尚未选择文件夹");
     }
@@ -3237,6 +3251,10 @@ pub struct PagesState {
     pub library_tx: Sender<LibraryMessage>,
     pub library_rx: Receiver<LibraryMessage>,
     pub art_page: usize,
+    /// Set when the library opens or its selection is reset, so the work
+    /// rail scrolls the selected row into view once instead of fighting the
+    /// user's own scrolling on every frame.
+    pub library_rail_reveal: bool,
 }
 
 impl PagesState {
@@ -3279,6 +3297,7 @@ impl PagesState {
             delete_busy: false,
             inbox_again: None,
             art_page: 0,
+            library_rail_reveal: true,
         }
     }
     pub(crate) fn any_modal(&self) -> bool {
@@ -3672,20 +3691,16 @@ pub(crate) fn subtitle_modal(app: &mut MuranApp, ctx: &egui::Context) {
             // The 570x558 canvas is taller than the supported 720x500 window.
             // Give it a bounded viewport and let the whole modal body scroll
             // so the rhythm controls at the bottom are always reachable.
-            let mut body = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_size(
-                        ui.cursor().min,
-                        Vec2::new(width, viewport_height),
-                    ))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
+            // The scroll area must be a real child of the modal's own Ui:
+            // an unregistered `new_child` lets the modal frame measure only
+            // the empty cursor row while the body is painted outside it.
             egui::ScrollArea::vertical()
                 .id_salt("subtitle-modal-body-scroll")
                 .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
                 .max_height(viewport_height)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(&mut body, |ui| {
+                .show(ui, |ui| {
                     ui.set_width(width);
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -4751,13 +4766,16 @@ struct LibraryLayout {
     rail_gap: f32,
 }
 
-fn library_layout(rect: Rect) -> LibraryLayout {
+fn library_layout(rect: Rect, header_y: f32) -> LibraryLayout {
     let width = rect.width();
     let dense = width < 860.0 || rect.bottom() < 560.0;
+    let base_root_y: f32 = if dense { 174.0 } else { 194.0 };
+    let root_y = base_root_y.max(header_y + 46.0);
+    let base_top: f32 = if dense { 210.0 } else { 232.0 };
     LibraryLayout {
         dense,
-        top: if dense { 210.0 } else { 232.0 },
-        root_y: if dense { 174.0 } else { 194.0 },
+        top: base_top.max(root_y + 36.0),
+        root_y,
         rail_w: if width < 860.0 {
             (width * 0.25).clamp(188.0, 230.0)
         } else {
@@ -4767,14 +4785,49 @@ fn library_layout(rect: Rect) -> LibraryLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LibraryArtPage {
+    tile: f32,
+    stride: f32,
+    start: usize,
+    per_page: usize,
+    pages: usize,
+    page: usize,
+}
+
+/// One source of truth for the detail card's artwork strip. The same page
+/// calculation is used to request the visible thumbnails *before* the work
+/// rail asks for its own 160 px thumbnails, so the selected cover and the
+/// artwork strip do not wait behind a screenful of small rail decodes.
+fn library_art_page(
+    info_w: f32,
+    dense: bool,
+    total: usize,
+    requested_page: usize,
+) -> LibraryArtPage {
+    let tile = if dense { 32.0 } else { 42.0 };
+    let stride = tile + if dense { 4.0 } else { 7.0 };
+    let per_page = ((info_w - 72.0) / stride).floor().clamp(3.0, 8.0) as usize;
+    let pages = total.div_ceil(per_page);
+    let page = requested_page.min(pages.saturating_sub(1));
+    LibraryArtPage {
+        tile,
+        stride,
+        start: page * per_page,
+        per_page,
+        pages,
+        page,
+    }
+}
+
 impl MuranApp {
-    pub(crate) fn scores(&mut self, ui: &mut Ui, rect: Rect) {
+    pub(crate) fn scores(&mut self, ui: &mut Ui, rect: Rect, header_y: f32) {
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
         let left = 48.0;
         let right = w - 48.0;
         painter.text(
-            Pos2::new(left, 96.0),
+            Pos2::new(left, header_y),
             Align2::LEFT_TOP,
             "开放古典",
             theme::display(32.0),
@@ -4818,7 +4871,7 @@ impl MuranApp {
 
         let search_w = 288.0;
         let search = Rect::from_min_size(
-            Pos2::new(right - search_w, 103.0),
+            Pos2::new(right - search_w, header_y + 7.0),
             Vec2::new(search_w, 38.0),
         );
         text_field(
@@ -6167,7 +6220,7 @@ impl MuranApp {
         rect.height() + 10.0
     }
 
-    pub(crate) fn inbox(&mut self, ui: &mut Ui, rect: Rect) {
+    pub(crate) fn inbox(&mut self, ui: &mut Ui, rect: Rect, header_y: f32) {
         let Some(mut inbox) = self.pages.inbox.take() else {
             return;
         };
@@ -6197,14 +6250,14 @@ impl MuranApp {
         let left = 48.0;
         let right = w - 48.0;
         painter.text(
-            Pos2::new(left, 96.0),
+            Pos2::new(left, header_y),
             Align2::LEFT_TOP,
             "收件台",
             theme::display(32.0),
             theme::PAPER,
         );
         if let Some(inspection) = inbox.inspection.clone() {
-            self.inbox_inspection(ui, rect, &mut inbox, &inspection);
+            self.inbox_inspection(ui, rect, &mut inbox, &inspection, header_y);
             if inbox.drop_active {
                 transfer_drop_overlay(ui.ctx(), inbox.inspecting);
             }
@@ -6402,6 +6455,7 @@ impl MuranApp {
         rect: Rect,
         inbox: &mut InboxState,
         inspection: &TransferInspection,
+        header_y: f32,
     ) {
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
@@ -6409,7 +6463,7 @@ impl MuranApp {
         // "返回修改" button. It is ignored while a plan is being prepared.
         let mut leave = !inbox.planning
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let panel_top = inspection_panel_top(bottom);
+        let panel_top = inspection_panel_top(bottom).max(header_y + 50.0);
         let compact = panel_top < 200.0;
         let panel = Rect::from_min_max(
             Pos2::new(48.0, panel_top),
@@ -6623,7 +6677,7 @@ impl MuranApp {
             ui.ctx().request_repaint_after(Duration::from_millis(70));
         }
     }
-    pub(crate) fn library(&mut self, ui: &mut Ui, rect: Rect) {
+    pub(crate) fn library(&mut self, ui: &mut Ui, rect: Rect, header_y: f32) {
         #[cfg(debug_assertions)]
         let _page_probe = LibraryPageProbe::start();
         #[cfg(debug_assertions)]
@@ -6642,12 +6696,12 @@ impl MuranApp {
         }
         let painter = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
-        let layout = library_layout(rect);
+        let layout = library_layout(rect, header_y);
         let dense = layout.dense;
         let left = 48.0;
         let right = w - 48.0;
         painter.text(
-            Pos2::new(left, 96.0),
+            Pos2::new(left, header_y),
             Align2::LEFT_TOP,
             "馆藏",
             theme::display(32.0),
@@ -6663,7 +6717,8 @@ impl MuranApp {
             .filter(|library| !library.works.is_empty());
         let Some(library) = library else {
             let root = self.snapshot.root.clone();
-            let copy = empty_library_copy(root.as_deref());
+            let root_error = self.root_open_error();
+            let copy = empty_library_copy(root.as_deref(), root_error.as_deref());
             let panel = Rect::from_min_max(Pos2::new(left, 220.0), Pos2::new(right, bottom - 22.0));
             widgets::card(
                 &painter,
@@ -6701,7 +6756,7 @@ impl MuranApp {
                 )
                 .on_hover_text(root.to_owned());
                 let body = painter.layout(
-                    copy.body.to_owned(),
+                    copy.body.clone(),
                     theme::ui(12.0),
                     theme::MUTED,
                     (panel.width() - 120.0).max(160.0),
@@ -6793,7 +6848,7 @@ impl MuranApp {
                 painter.text(
                     Pos2::new(c.x, panel.top() + 132.0),
                     Align2::CENTER_CENTER,
-                    copy.body,
+                    copy.body.as_str(),
                     theme::ui(12.5),
                     theme::MUTED,
                 );
@@ -6832,9 +6887,13 @@ impl MuranApp {
             theme::MUTED,
             (right - left - 295.0).max(120.0),
         );
-        let rescan = Rect::from_min_size(Pos2::new(right - 118.0, 103.0), Vec2::new(118.0, 37.0));
+        let header_controls_y = header_y + 7.0;
+        let rescan = Rect::from_min_size(
+            Pos2::new(right - 118.0, header_controls_y),
+            Vec2::new(118.0, 37.0),
+        );
         let change = Rect::from_min_size(
-            Pos2::new(rescan.left() - 132.0, 103.0),
+            Pos2::new(rescan.left() - 132.0, header_controls_y),
             Vec2::new(122.0, 37.0),
         );
         if widgets::button(
@@ -6903,6 +6962,7 @@ impl MuranApp {
         if self.pages.expanded_work.as_ref() != Some(&selected_id) {
             self.pages.expanded_work = Some(selected_id.clone());
             self.pages.art_page = 0;
+            self.pages.library_rail_reveal = true;
         }
         let rail_w = layout.rail_w;
         let rail = Rect::from_min_max(
@@ -6913,6 +6973,35 @@ impl MuranApp {
             Pos2::new(rail.right() + layout.rail_gap, top),
             Pos2::new(right, bottom - 22.0),
         );
+        // The detail cover and artwork strip are the slowest-to-miss pixels
+        // on this page. Request them before the rail queues a screenful of
+        // smaller 160 px thumbnails; the art store's priority queue keeps
+        // them ahead even when a selection changes while decodes are running.
+        {
+            let detail_pad = if dense { 14.0 } else { 22.0 };
+            let side = if dense { 112.0 } else { 148.0 };
+            let info_w =
+                (detail.width() - detail_pad * 2.0 - side - if dense { 16.0 } else { 26.0 })
+                    .max(1.0);
+            if let Some(work) = library.works.iter().find(|work| work.id == selected_id) {
+                let cover_path = work.selected_art.as_ref().or_else(|| work.artworks.first());
+                if let Some(path) = cover_path {
+                    self.art.thumb_async_priority(ui.ctx(), path, 384);
+                }
+                if !work.artworks.is_empty() {
+                    let art_page =
+                        library_art_page(info_w, dense, work.artworks.len(), self.pages.art_page);
+                    for path in work
+                        .artworks
+                        .iter()
+                        .skip(art_page.start)
+                        .take(art_page.per_page)
+                    {
+                        self.art.thumb_async_priority(ui.ctx(), path, 128);
+                    }
+                }
+            }
+        }
         painter.text(
             Pos2::new(left, top),
             Align2::LEFT_TOP,
@@ -6924,6 +7013,7 @@ impl MuranApp {
         #[cfg(debug_assertions)]
         library_stage!("rail-enter");
         let rail_area = Rect::from_min_max(Pos2::new(left, rail_top), rail.max);
+        let mut reveal_pending = self.pages.library_rail_reveal;
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rail_area)
@@ -6932,10 +7022,20 @@ impl MuranApp {
         egui::ScrollArea::vertical()
             .id_salt("library-work-scroll")
             .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(&mut child, |ui| {
+                let painter = ui.painter().clone();
                 ui.set_width(rail_w);
                 for work in &library.works {
                     let (row, _) = ui.allocate_exact_size(Vec2::new(rail_w, 86.0), Sense::hover());
+                    let selected = work.id == selected_id;
+                    if selected && reveal_pending {
+                        if ui.clip_rect().contains_rect(row) {
+                            reveal_pending = false;
+                        } else {
+                            ui.scroll_to_rect(row, Some(egui::Align::Center));
+                        }
+                    }
                     if !ui.is_rect_visible(row) {
                         ui.add_space(8.0);
                         continue;
@@ -6947,7 +7047,6 @@ impl MuranApp {
                             Sense::click(),
                         )
                         .on_hover_text(library_title(work));
-                    let selected = work.id == selected_id;
                     let playing_here =
                         self.snapshot.playback.work_id.as_deref() == Some(work.id.as_str());
                     painter.rect_filled(
@@ -7080,6 +7179,7 @@ impl MuranApp {
                     ui.add_space(8.0);
                 }
             });
+        self.pages.library_rail_reveal = reveal_pending;
         #[cfg(debug_assertions)]
         library_stage!("rail");
         let Some(work) = library.works.iter().find(|w| w.id == selected_id) else {
@@ -7205,19 +7305,24 @@ impl MuranApp {
             );
             y += 38.0;
         } else {
-            let art_tile = if dense { 32.0 } else { 42.0 };
-            let art_stride = art_tile + if dense { 4.0 } else { 7.0 };
-            let per_page = ((info_w - 72.0) / art_stride).floor().clamp(3.0, 8.0) as usize;
-            let pages = work.artworks.len().div_ceil(per_page);
-            let page = self.pages.art_page.min(pages.saturating_sub(1));
-            if page != self.pages.art_page {
-                self.pages.art_page = page;
+            let art_page =
+                library_art_page(info_w, dense, work.artworks.len(), self.pages.art_page);
+            if art_page.page != self.pages.art_page {
+                self.pages.art_page = art_page.page;
             }
-            let start = page * per_page;
-            for (offset, path) in work.artworks.iter().enumerate().skip(start).take(per_page) {
+            for (offset, path) in work
+                .artworks
+                .iter()
+                .enumerate()
+                .skip(art_page.start)
+                .take(art_page.per_page)
+            {
                 let r = Rect::from_min_size(
-                    Pos2::new(info_x + (offset - start) as f32 * art_stride, art_top),
-                    Vec2::splat(art_tile),
+                    Pos2::new(
+                        info_x + (offset - art_page.start) as f32 * art_page.stride,
+                        art_top,
+                    ),
+                    Vec2::splat(art_page.tile),
                 );
                 let resp = ui
                     .interact(
@@ -7292,8 +7397,8 @@ impl MuranApp {
                     }
                 }
             }
-            y += art_stride;
-            if pages > 1 {
+            y += art_page.stride;
+            if art_page.pages > 1 {
                 let by = art_top - 3.0;
                 let prev =
                     Rect::from_min_size(Pos2::new(info_right - 66.0, by), Vec2::new(29.0, 30.0));
@@ -7303,16 +7408,16 @@ impl MuranApp {
                     "library-art-prev",
                     "‹",
                     ButtonKind::Ghost,
-                    page > 0,
+                    art_page.page > 0,
                 )
                 .clicked()
                 {
-                    self.pages.art_page = page.saturating_sub(1);
+                    self.pages.art_page = art_page.page.saturating_sub(1);
                 }
                 painter.text(
                     Pos2::new(info_right - 35.0, by + 15.0),
                     Align2::CENTER_CENTER,
-                    format!("{}/{}", page + 1, pages),
+                    format!("{}/{}", art_page.page + 1, art_page.pages),
                     theme::ui(9.5),
                     theme::MUTED,
                 );
@@ -7324,11 +7429,11 @@ impl MuranApp {
                     "library-art-next",
                     "›",
                     ButtonKind::Ghost,
-                    page + 1 < pages,
+                    art_page.page + 1 < art_page.pages,
                 )
                 .clicked()
                 {
-                    self.pages.art_page = page + 1;
+                    self.pages.art_page = art_page.page + 1;
                 }
             }
         }
@@ -7364,7 +7469,12 @@ impl MuranApp {
             egui::ScrollArea::vertical()
                 .id_salt("library-track-scroll")
                 .auto_shrink([false, false])
+                // egui's default 64 px minimum is taller than this short list
+                // at 720x500; without this the painted rows leak past the
+                // detail card into the action bar below.
+                .min_scrolled_height(0.0)
                 .show(&mut track_child, |ui| {
+                    let painter = ui.painter().clone();
                     ui.set_width(list_rect.width());
                     for (i, track) in work.tracks.iter().enumerate() {
                         let (row, _) = ui.allocate_exact_size(
@@ -7589,21 +7699,23 @@ impl MuranApp {
         #[cfg(debug_assertions)]
         library_stage!("end");
     }
-    pub(crate) fn preferences(&mut self, ui: &mut Ui, rect: Rect) {
+    pub(crate) fn preferences(&mut self, ui: &mut Ui, rect: Rect, header_y: f32) {
         let outer = ui.painter().clone();
         let (w, bottom) = (rect.width(), rect.bottom());
         let left = 48.0;
         let right = w - 48.0;
         let usable = right - left;
         outer.text(
-            Pos2::new(left, 96.0),
+            Pos2::new(left, header_y),
             Align2::LEFT_TOP,
             "设置",
             theme::display(32.0),
             theme::PAPER,
         );
-        let shortcuts_button =
-            Rect::from_min_size(Pos2::new(right - 112.0, 94.0), Vec2::new(112.0, 36.0));
+        let shortcuts_button = Rect::from_min_size(
+            Pos2::new(right - 112.0, header_y - 2.0),
+            Vec2::new(112.0, 36.0),
+        );
         if widgets::button(
             ui,
             shortcuts_button,

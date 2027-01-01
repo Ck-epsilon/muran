@@ -36,6 +36,10 @@ pub struct ArtStore {
     thumb_tx: Sender<ThumbDecoded>,
     thumb_rx: Receiver<ThumbDecoded>,
     thumb_queue: VecDeque<ThumbRequest>,
+    /// Requests the page marked as currently visible (main cover, selected
+    /// spread). These start before ordinary shelf thumbnails, while each queue
+    /// still keeps its own FIFO order.
+    thumb_priority_queue: VecDeque<ThumbRequest>,
     pending_thumbs: HashSet<String>,
     thumb_generation: u64,
     thumb_in_flight: usize,
@@ -74,6 +78,7 @@ impl Default for ArtStore {
             thumb_tx,
             thumb_rx,
             thumb_queue: VecDeque::new(),
+            thumb_priority_queue: VecDeque::new(),
             pending_thumbs: HashSet::new(),
             thumb_generation: 0,
             thumb_in_flight: 0,
@@ -87,6 +92,15 @@ struct ThumbEntry {
     /// Approximate CPU frames plus the uploaded texture bytes.
     weight: usize,
     player: Option<AnimationPlayer>,
+}
+
+/// Take the next thumbnail to decode. Priority requests always run first;
+/// requests inside one queue keep the order in which the page asked for them.
+fn next_queued_request(
+    priority: &mut VecDeque<ThumbRequest>,
+    normal: &mut VecDeque<ThumbRequest>,
+) -> Option<ThumbRequest> {
+    priority.pop_front().or_else(|| normal.pop_front())
 }
 
 struct AnimationPlayer {
@@ -229,6 +243,7 @@ impl ArtStore {
         self.thumb_generation = self.thumb_generation.wrapping_add(1);
         self.pending_thumbs.clear();
         self.thumb_queue.clear();
+        self.thumb_priority_queue.clear();
         self.thumb_in_flight = 0;
     }
 
@@ -514,7 +529,9 @@ impl ArtStore {
 
     fn start_queued_thumbs(&mut self) {
         while self.thumb_in_flight < MAX_CONCURRENT_THUMB_DECODES {
-            let Some(request) = self.thumb_queue.pop_front() else {
+            let Some(request) =
+                next_queued_request(&mut self.thumb_priority_queue, &mut self.thumb_queue)
+            else {
                 break;
             };
             if request.generation != self.thumb_generation {
@@ -555,6 +572,30 @@ impl ArtStore {
     /// immediately; a miss queues one background decode and returns `None` so
     /// the page can paint its placeholder and remain interactive.
     pub fn thumb_async(&mut self, ctx: &egui::Context, path: &str, size: u32) -> Option<TextureId> {
+        self.thumb_async_queued(ctx, path, size, false)
+    }
+
+    /// Same as [`ArtStore::thumb_async`], but the request is queued ahead of
+    /// ordinary shelf thumbnails. The catalogue uses this for the currently
+    /// selected main cover and spread so they do not wait behind every visible
+    /// 160px sleeve. Cache hits, animation sync, failure caching and pending
+    /// deduplication are identical.
+    pub fn thumb_async_priority(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        size: u32,
+    ) -> Option<TextureId> {
+        self.thumb_async_queued(ctx, path, size, true)
+    }
+
+    fn thumb_async_queued(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        size: u32,
+        priority: bool,
+    ) -> Option<TextureId> {
         self.poll_thumb_decodes(ctx);
         let key = format!("{size}:{path}");
         let frame = self.frame;
@@ -582,13 +623,18 @@ impl ArtStore {
             return None;
         }
         self.pending_thumbs.insert(key.clone());
-        self.thumb_queue.push_back(ThumbRequest {
+        let request = ThumbRequest {
             key,
             path: path.to_owned(),
             size,
             generation: self.thumb_generation,
             ctx: ctx.clone(),
-        });
+        };
+        if priority {
+            self.thumb_priority_queue.push_back(request);
+        } else {
+            self.thumb_queue.push_back(request);
+        }
         self.start_queued_thumbs();
         None
     }
@@ -1175,6 +1221,116 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(store.pending_thumbs.len(), 0);
+        assert_eq!(store.thumb_in_flight, 0);
+    }
+
+    #[test]
+    fn priority_thumb_starts_before_earlier_normal_requests_and_preserves_fifo_within_tiers() {
+        let first = TempArt::new("png", &png_still());
+        let second = TempArt::new("png", &png_still());
+        let cover = TempArt::new("png", &png_still());
+        let ctx = egui::Context::default();
+        let mut store = ArtStore::default();
+        // Hold both decode slots so the test controls when work is dispatched;
+        // no decoder threads start while requests are being enqueued.
+        store.thumb_in_flight = MAX_CONCURRENT_THUMB_DECODES;
+        assert!(store.thumb_async(&ctx, first.path(), 160).is_none());
+        assert!(store.thumb_async(&ctx, second.path(), 160).is_none());
+        assert!(store
+            .thumb_async_priority(&ctx, cover.path(), 384)
+            .is_none());
+        assert_eq!(store.thumb_queue.len(), 2, "ordinary requests stay FIFO");
+        assert_eq!(store.thumb_priority_queue.len(), 1);
+        assert_eq!(store.pending_thumbs.len(), 3);
+
+        // One slot frees up. Even though `first` was enqueued earlier, the
+        // priority cover is the request that actually starts.
+        store.thumb_in_flight = MAX_CONCURRENT_THUMB_DECODES - 1;
+        store.start_queued_thumbs();
+        assert_eq!(store.thumb_in_flight, MAX_CONCURRENT_THUMB_DECODES);
+        assert!(store.thumb_priority_queue.is_empty());
+        assert_eq!(store.thumb_queue.len(), 2);
+        assert_eq!(store.thumb_queue[0].path, first.path());
+        assert_eq!(store.thumb_queue[1].path, second.path());
+
+        // Once priority work is dispatched, ordinary requests resume in order.
+        store.thumb_in_flight = MAX_CONCURRENT_THUMB_DECODES - 1;
+        store.start_queued_thumbs();
+        assert_eq!(store.thumb_in_flight, MAX_CONCURRENT_THUMB_DECODES);
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(
+            store.thumb_queue[0].path,
+            second.path(),
+            "the second ordinary request still waits behind the first"
+        );
+        assert!(store
+            .pending_thumbs
+            .contains(&format!("384:{}", cover.path())));
+        assert!(store
+            .pending_thumbs
+            .contains(&format!("160:{}", first.path())));
+    }
+
+    #[test]
+    fn thumbnail_requests_deduplicate_across_both_queues_by_key() {
+        let normal = TempArt::new("png", &png_still());
+        let cover = TempArt::new("png", &png_still());
+        let ctx = egui::Context::default();
+        let mut store = ArtStore::default();
+        store.thumb_in_flight = MAX_CONCURRENT_THUMB_DECODES;
+
+        assert!(store.thumb_async(&ctx, normal.path(), 160).is_none());
+        assert!(store.thumb_async(&ctx, normal.path(), 160).is_none());
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(store.thumb_priority_queue.len(), 0);
+        assert_eq!(store.pending_thumbs.len(), 1);
+
+        // A key already pending in the ordinary queue is not duplicated into
+        // the priority queue.
+        assert!(store
+            .thumb_async_priority(&ctx, normal.path(), 160)
+            .is_none());
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(store.thumb_priority_queue.len(), 0);
+        assert_eq!(store.pending_thumbs.len(), 1);
+
+        assert!(store
+            .thumb_async_priority(&ctx, cover.path(), 384)
+            .is_none());
+        assert!(store
+            .thumb_async_priority(&ctx, cover.path(), 384)
+            .is_none());
+        assert_eq!(store.thumb_priority_queue.len(), 1);
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(store.pending_thumbs.len(), 2);
+
+        // Overtaking an ordinary key does not move it; the same key in normal
+        // mode is a pending hit and must not enqueue a second decode.
+        assert!(store.thumb_async(&ctx, cover.path(), 384).is_none());
+        assert_eq!(store.thumb_priority_queue.len(), 1);
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(store.pending_thumbs.len(), 2);
+    }
+
+    #[test]
+    fn clear_empties_priority_and_normal_thumbnail_queues() {
+        let normal = TempArt::new("png", &png_still());
+        let cover = TempArt::new("png", &png_still());
+        let ctx = egui::Context::default();
+        let mut store = ArtStore::default();
+        store.thumb_in_flight = MAX_CONCURRENT_THUMB_DECODES;
+        assert!(store.thumb_async(&ctx, normal.path(), 160).is_none());
+        assert!(store
+            .thumb_async_priority(&ctx, cover.path(), 384)
+            .is_none());
+        assert_eq!(store.thumb_queue.len(), 1);
+        assert_eq!(store.thumb_priority_queue.len(), 1);
+        assert_eq!(store.pending_thumbs.len(), 2);
+
+        store.clear();
+        assert!(store.thumb_queue.is_empty());
+        assert!(store.thumb_priority_queue.is_empty());
+        assert!(store.pending_thumbs.is_empty());
         assert_eq!(store.thumb_in_flight, 0);
     }
 }

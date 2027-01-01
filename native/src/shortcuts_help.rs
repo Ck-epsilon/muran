@@ -339,15 +339,13 @@ fn paint_note(ui: &mut Ui, text: &str, width: f32) {
     if text.is_empty() {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
     let painter = ui.painter().clone();
-    painter.text(
-        Pos2::new(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        theme::ui(9.8),
-        theme::MUTED,
-    );
+    // Long notes must wrap instead of being clipped by the viewport. Lay the
+    // text out first, then reserve exactly the height the galley needs so the
+    // scroll area can reach the final wrapped line.
+    let galley = painter.layout(text.to_owned(), theme::ui(9.8), theme::MUTED, width);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, galley.size().y), Sense::hover());
+    painter.galley(rect.left_top(), galley, theme::MUTED);
 }
 
 /// Draw the open sheet at the top of the app's modal layer. Keyboard state is
@@ -359,7 +357,11 @@ pub fn show(ctx: &Context, state: &mut ShortcutsHelp) {
     }
     let screen = ctx.content_rect();
     let width = (screen.width() - 100.0).clamp(620.0, 760.0);
-    let max_content_height = (screen.height() - 230.0).clamp(140.0, 420.0);
+    // The fixed chrome around the scroll area (inner margins, header, tabs,
+    // rule and footer) is about 228 px. Keeping a further ~21 px of breathing
+    // room above and below leaves the frame inside a 500 px tall window with
+    // an explicit safe margin instead of nearly touching both screen edges.
+    let max_content_height = (screen.height() - 270.0).clamp(120.0, 420.0);
     let frame = Frame::NONE
         .fill(Color32::from_rgb(34, 20, 28))
         .stroke(Stroke::new(1.0, alpha(theme::COPPER, 0.42)))
@@ -503,13 +505,20 @@ pub fn show(ctx: &Context, state: &mut ShortcutsHelp) {
                 .id_salt(("shortcuts-help-scroll", state.section))
                 .max_height(max_content_height)
                 .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
-                    ui.set_width(width);
+                    // Once content overflows, the scroll bar reserves a strip
+                    // inside the viewport. Wrap rows and notes to the space
+                    // that is actually left so the right edge stays unclipped.
+                    let content_width = ui.available_width().min(width);
+                    ui.set_width(content_width);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let painter = ui.painter().clone();
                     for entry in section.entries {
-                        let (row, _) =
-                            ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(content_width, ROW_HEIGHT),
+                            Sense::hover(),
+                        );
                         let key_galley = painter.layout_no_wrap(
                             entry.keys.to_owned(),
                             theme::ui(10.2),
@@ -543,7 +552,7 @@ pub fn show(ctx: &Context, state: &mut ShortcutsHelp) {
                             theme::PAPER,
                         );
                     }
-                    paint_note(ui, section.note, width);
+                    paint_note(ui, section.note, content_width);
                 });
 
             ui.add_space(9.0);
@@ -595,7 +604,10 @@ pub fn show(ctx: &Context, state: &mut ShortcutsHelp) {
 mod tests {
     use super::*;
     use crate::keymap::{route, Chord, HelpCommand, InputMode, Modifier, UiCommand};
-    use eframe::egui::Key;
+    use eframe::egui::epaint::{ClippedShape, Shape};
+    use eframe::egui::{
+        Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase,
+    };
 
     #[test]
     fn starts_closed_and_opens_on_listen_with_close_focused() {
@@ -831,5 +843,250 @@ mod tests {
         assert!(!help.is_open());
         assert!(ctx.memory(|memory| memory.focused()).is_none());
         assert!(key_input_available(&ctx, false));
+    }
+
+    const MODAL_FILL: Color32 = Color32::from_rgb(34, 20, 28);
+
+    #[derive(Clone, Debug)]
+    struct PaintedRect {
+        rect: Rect,
+        fill: Color32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct PaintedText {
+        text: String,
+        pos: Pos2,
+        size: Vec2,
+        clip: Rect,
+    }
+
+    fn help_screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 500.0))
+    }
+
+    fn help_input(time: f64) -> RawInput {
+        RawInput {
+            screen_rect: Some(help_screen()),
+            time: Some(time),
+            ..Default::default()
+        }
+    }
+
+    fn run_help_frame(
+        ctx: &Context,
+        help: &mut ShortcutsHelp,
+        input: RawInput,
+    ) -> Vec<ClippedShape> {
+        let output = ctx.run_pass(input, |ctx| show(ctx, help));
+        let shapes = output.shapes.clone();
+        output.drop_without_applying_deltas();
+        shapes
+    }
+
+    /// The modal area centres itself from the size it measured last frame, and
+    /// the scroll bar only reserves its strip after content was found too tall.
+    /// Run a few frames with advancing time so fade-in, centring and the bar
+    /// have all settled before inspecting the painted shapes.
+    fn settle_help(ctx: &Context, help: &mut ShortcutsHelp) -> Vec<ClippedShape> {
+        let mut shapes = Vec::new();
+        for frame in 0..4 {
+            shapes = run_help_frame(ctx, help, help_input(100.0 + frame as f64));
+        }
+        shapes
+    }
+
+    fn collect_painted(shapes: &[ClippedShape]) -> (Vec<PaintedRect>, Vec<PaintedText>) {
+        fn walk(
+            shape: &Shape,
+            clip: Rect,
+            rects: &mut Vec<PaintedRect>,
+            texts: &mut Vec<PaintedText>,
+        ) {
+            match shape {
+                Shape::Rect(rect) => rects.push(PaintedRect {
+                    rect: rect.rect,
+                    fill: rect.fill,
+                }),
+                Shape::Text(text) => texts.push(PaintedText {
+                    text: text.galley.text().to_owned(),
+                    pos: text.pos,
+                    size: text.galley.size(),
+                    clip,
+                }),
+                Shape::Vec(inner) => {
+                    for shape in inner {
+                        walk(shape, clip, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut rects, &mut texts);
+        }
+        (rects, texts)
+    }
+
+    fn modal_frame_rect(rects: &[PaintedRect]) -> Rect {
+        rects
+            .iter()
+            .filter(|painted| painted.fill == MODAL_FILL)
+            .max_by(|a, b| {
+                (a.rect.width() * a.rect.height()).total_cmp(&(b.rect.width() * b.rect.height()))
+            })
+            .map(|painted| painted.rect)
+            .expect("the modal frame fill should be painted")
+    }
+
+    fn painted_text<'a>(texts: &'a [PaintedText], exact: &str) -> &'a PaintedText {
+        texts
+            .iter()
+            .find(|painted| painted.text == exact)
+            .unwrap_or_else(|| panic!("expected painted text {exact:?}"))
+    }
+
+    #[test]
+    fn help_modal_fits_720_by_500_with_safe_margins_and_wrapped_notes() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut help = ShortcutsHelp::default();
+        help.open(&ctx);
+        let shapes = settle_help(&ctx, &mut help);
+        assert!(help.is_open());
+        let (rects, texts) = collect_painted(&shapes);
+        let screen = help_screen();
+
+        let frame = modal_frame_rect(&rects);
+        assert!(
+            frame.min.x >= screen.min.x + 12.0
+                && frame.max.x <= screen.max.x - 12.0
+                && frame.min.y >= screen.min.y + 12.0
+                && frame.max.y <= screen.max.y - 12.0,
+            "modal frame {frame:?} must keep a safe margin inside {screen:?}"
+        );
+
+        // The long listening note must be a real multi-line galley and stay
+        // inside the width the scroll content actually offers.
+        let note = painted_text(&texts, LISTEN_NOTES);
+        assert!(
+            note.size.y >= 22.0,
+            "the long listening note should wrap onto multiple lines, got height {}",
+            note.size.y
+        );
+        assert!(
+            note.size.x <= note.clip.width() + 0.5,
+            "note width {} exceeds the available content width {}",
+            note.size.x,
+            note.clip.width()
+        );
+        let note_rect = Rect::from_min_size(note.pos, note.size);
+        assert!(
+            note_rect.right() <= note.clip.right() + 0.5,
+            "note rect {note_rect:?} is clipped by {:?}",
+            note.clip
+        );
+
+        // The close button label must be fully on screen and clear of the
+        // bottom edge, not squeezed against it.
+        let close = painted_text(&texts, "关闭");
+        let close_rect = Rect::from_min_size(close.pos, close.size);
+        assert!(
+            screen.contains_rect(close_rect),
+            "close label {close_rect:?} must be inside {screen:?}"
+        );
+        assert!(
+            close_rect.bottom() <= screen.max.y - 12.0,
+            "close label {close_rect:?} is too close to the bottom edge"
+        );
+    }
+
+    #[test]
+    fn long_notes_wrap_and_scroll_fully_into_view() {
+        for (section, note, prefix) in [
+            (0usize, LISTEN_NOTES, "先选好聆听文件夹"),
+            (3usize, WINDOW_NOTES, "悬浮字幕没有关闭按钮"),
+        ] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            let mut help = ShortcutsHelp::default();
+            help.open(&ctx);
+            help.select_section(section);
+            let shapes = settle_help(&ctx, &mut help);
+            let (rects, texts) = collect_painted(&shapes);
+            let frame = modal_frame_rect(&rects);
+
+            let initial = painted_text(&texts, note).clone();
+            assert!(
+                initial.text.starts_with(prefix),
+                "unexpected note text {:?}",
+                initial.text
+            );
+            assert!(
+                initial.size.y >= 22.0,
+                "section {section} note should wrap, got height {}",
+                initial.size.y
+            );
+            assert!(
+                initial.size.x <= initial.clip.width() + 0.5,
+                "section {section} note width {} exceeds content width {}",
+                initial.size.x,
+                initial.clip.width()
+            );
+            let initial_rect = Rect::from_min_size(initial.pos, initial.size);
+            assert!(
+                initial_rect.bottom() > initial.clip.bottom() + 0.5,
+                "section {section} note {initial_rect:?} should start below the scroll viewport {:?}",
+                initial.clip
+            );
+
+            // Scroll with the wheel over the modal until the last wrapped line
+            // is fully visible; the whole galley must fit inside the viewport.
+            let pointer = frame.center();
+            let mut time = 200.0;
+            let mut reached = None;
+            for _ in 0..120 {
+                time += 1.0 / 60.0;
+                let input = RawInput {
+                    screen_rect: Some(help_screen()),
+                    time: Some(time),
+                    events: vec![
+                        Event::PointerMoved(pointer),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -120.0),
+                            phase: TouchPhase::Move,
+                            source: MouseWheelSource::Unknown,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let shapes = run_help_frame(&ctx, &mut help, input);
+                let (_, texts) = collect_painted(&shapes);
+                let Some(current) = texts.into_iter().find(|painted| painted.text == note) else {
+                    continue;
+                };
+                let rect = Rect::from_min_size(current.pos, current.size);
+                if rect.top() >= current.clip.top() - 0.5
+                    && rect.bottom() <= current.clip.bottom() + 0.5
+                {
+                    reached = Some((rect, current.clip));
+                    break;
+                }
+            }
+            let (rect, clip) = reached.unwrap_or_else(|| {
+                panic!(
+                    "section {section} note should scroll fully into view inside {:?}",
+                    initial.clip
+                )
+            });
+            assert!(
+                clip.contains_rect(rect),
+                "section {section} note {rect:?} should sit inside viewport {clip:?}"
+            );
+        }
     }
 }
