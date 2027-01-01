@@ -18,7 +18,7 @@ mod verify;
 mod view;
 
 pub(crate) use controller::{FailureStage, UpdateController};
-pub(crate) use view::{banner, BannerAction};
+pub(crate) use view::{banner, banner_bottom, banner_bottom_value, BannerAction};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -29,9 +29,28 @@ use tempfile::TempDir;
 
 /// The only manifest endpoint the production build ever requests.
 pub(crate) const UPDATE_ENDPOINT: &str =
-    "https://github.com/Ck-epsilon/muran/releases/latest/download/latest-native.json";
+    "https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json";
+
+/// Why an update job stopped. Kept alongside the stage so the banner can say
+/// what actually went wrong (offline, bad manifest, checksum mismatch, disk
+/// error, installer launch) instead of a single generic network message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateFailure {
+    /// The network request itself failed or timed out.
+    Network,
+    /// The server answered with unusable or disallowed manifest data, or an
+    /// implausible installer length (signed metadata, never local paths).
+    Manifest,
+    /// The downloaded installer failed the signature/version verification.
+    Verify,
+    /// Writing, flushing, syncing or renaming the staging files failed.
+    Disk,
+    /// Launching the verified installer failed (or the job was cancelled
+    /// before it could be launched).
+    Installer,
+}
 /// The one platform key the native installer channel uses. There is no
-/// fallback to the old Tauri target keys.
+/// fallback to any other platform key.
 pub(crate) const UPDATE_TARGET: &str = "windows-x86_64-nsis";
 
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -175,6 +194,7 @@ pub(crate) enum UpdateEvent {
         job: u64,
         stage: FailureStage,
         version: Option<String>,
+        failure: UpdateFailure,
     },
     InstallSpawned {
         job: u64,
@@ -182,6 +202,10 @@ pub(crate) enum UpdateEvent {
     InstallFailed {
         job: u64,
         version: String,
+        failure: UpdateFailure,
+        /// The verified installer is still on disk and can be launched again
+        /// without downloading it; only a launch failure retains it.
+        prepared: Option<PreparedUpdate>,
     },
 }
 
@@ -327,7 +351,7 @@ mod tests {
     fn updater_channel_contract_is_pinned() {
         assert_eq!(
             UPDATE_ENDPOINT,
-            "https://github.com/Ck-epsilon/muran/releases/latest/download/latest-native.json"
+            "https://github.com/Ck-epsilon/aura-muran/releases/latest/download/latest-native.json"
         );
         assert_eq!(UPDATE_TARGET, "windows-x86_64-nsis");
         assert_eq!(STAGED_INSTALLER_NAME, "setup.exe");
@@ -350,7 +374,7 @@ mod tests {
     #[test]
     fn update_urls_are_https_without_credentials_except_explicit_loopback_http() {
         assert!(allowed(
-            "https://github.com/Ck-epsilon/muran/releases/",
+            "https://github.com/Ck-epsilon/aura-muran/releases/",
             false
         ));
         assert!(allowed("https://example.com/latest.json?x=1#frag", false));
@@ -436,9 +460,19 @@ mod tests {
         let events: Vec<UpdateEvent> = rx.try_iter().collect();
         assert_eq!(events.len(), 1);
         match &events[0] {
-            UpdateEvent::InstallFailed { job, version } => {
+            UpdateEvent::InstallFailed {
+                job,
+                version,
+                failure,
+                prepared,
+            } => {
                 assert_eq!(*job, 42);
                 assert_eq!(version, "1.21.0");
+                assert_eq!(*failure, UpdateFailure::Installer);
+                assert!(
+                    prepared.is_none(),
+                    "a cancelled launch must not retain an installer for retry"
+                );
             }
             _ => panic!("a cancelled install must report InstallFailed, not go silent"),
         }

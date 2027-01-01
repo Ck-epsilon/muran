@@ -25,6 +25,41 @@ pub fn button(
     kind: ButtonKind,
     enabled: bool,
 ) -> Response {
+    // `Active` is this family's pressed/selected look, so it must not be
+    // conveyed by colour alone: expose it as a toggled button as well.
+    let selected = (kind == ButtonKind::Active).then_some(true);
+    button_with_selected_state(ui, rect, id, label, kind, enabled, selected)
+}
+
+/// A button which keeps a pressed/selected state, announced to assistive
+/// technology as toggled. Use it for mutually exclusive choices (for example
+/// the two tone modes) and on/off actions which keep a button appearance.
+pub fn button_toggle(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> Response {
+    let kind = if selected {
+        ButtonKind::Active
+    } else {
+        ButtonKind::Ghost
+    };
+    button_with_selected_state(ui, rect, id, label, kind, enabled, Some(selected))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button_with_selected_state(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+    selected: Option<bool>,
+) -> Response {
     let response = if enabled {
         ui.interact(rect, ui.scope_id().with(id), Sense::click())
     } else {
@@ -126,6 +161,11 @@ pub fn button(
             StrokeKind::Outside,
         );
     }
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, enabled, label);
+        info.selected = selected;
+        info
+    });
     response
 }
 
@@ -255,10 +295,20 @@ pub fn mode_button(
             StrokeKind::Outside,
         );
     }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     if hover && !tooltip.is_empty() {
         response.clone().on_hover_text(tooltip);
+    } else if !tooltip.is_empty()
+        && response.has_focus()
+        && matches!(
+            response.focused_via(),
+            Some(egui::FocusDirection::Next | egui::FocusDirection::Previous)
+        )
+    {
+        // The mode control is icon-only as well; keyboard focus needs the
+        // same complete explanation that pointer hover provides.
+        response.show_tooltip_text(tooltip);
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     response
 }
 
@@ -795,6 +845,32 @@ pub fn draw_icon(painter: &egui::Painter, icon: &str, c: Pos2, s: f32, color: Co
     }
 }
 
+/// The accessible name of a control, with the disabled explanation included
+/// when it cannot currently be used. `Response::widget_info` has no separate
+/// description field, so a screen reader receives the reason through the
+/// name rather than losing it.
+fn accessible_name(label: &str, enabled: bool, disabled_reason: &str) -> String {
+    if enabled || disabled_reason.is_empty() {
+        label.to_owned()
+    } else if label.is_empty() {
+        disabled_reason.to_owned()
+    } else {
+        format!("{label}（{disabled_reason}）")
+    }
+}
+
+/// The hint a disabled custom control shows when no caller-specific reason
+/// was supplied, so even legacy call sites never leave a dead control silent.
+fn disabled_reason<'a>(enabled: bool, hint: &'a str) -> &'a str {
+    if enabled {
+        ""
+    } else if hint.trim().is_empty() {
+        "当前不可用"
+    } else {
+        hint
+    }
+}
+
 /// A slim slider with a warm filled track, custom draw and immediate response.
 pub fn slider(
     ui: &mut Ui,
@@ -806,6 +882,28 @@ pub fn slider(
     enabled: bool,
     color: Color32,
 ) -> (Response, Option<f32>) {
+    slider_labeled(ui, rect, id, value, min, max, enabled, color, "", "")
+}
+
+/// [`slider`] with an accessible name and an explanation for the disabled
+/// state. When `enabled` is false the track, fill and thumb are clearly muted,
+/// hovering shows `disabled_hint`, and the reason is appended to the
+/// accessible name. An empty hint falls back to "当前不可用"; callers should
+/// pass the specific condition whenever they know it.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_labeled(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    value: f32,
+    min: f32,
+    max: f32,
+    enabled: bool,
+    color: Color32,
+    label: &str,
+    disabled_hint: &str,
+) -> (Response, Option<f32>) {
+    let reason = disabled_reason(enabled, disabled_hint);
     let response = if enabled {
         ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
     } else {
@@ -815,7 +913,14 @@ pub fn slider(
     let x = rect.left() + rect.width() * t;
     let center = Pos2::new(x, rect.center().y);
     let hover = enabled && (response.hovered() || response.dragged());
-    let track_color = alpha(theme::PAPER, 0.18);
+    // Disabled controls need to read as disabled before they are touched:
+    // the track keeps only a ghost of its line, the filled part and thumb
+    // lose most of their colour, and no hover halo is drawn.
+    let track_color = if enabled {
+        alpha(theme::PAPER, 0.18)
+    } else {
+        alpha(theme::PAPER, 0.07)
+    };
     ui.painter().rect_filled(
         Rect::from_min_max(
             Pos2::new(rect.left(), rect.center().y - 1.3),
@@ -831,7 +936,7 @@ pub fn slider(
                 Pos2::new(x, rect.center().y + 1.3),
             ),
             2.0,
-            color,
+            if enabled { color } else { alpha(color, 0.28) },
         );
     }
     if hover {
@@ -841,16 +946,25 @@ pub fn slider(
     ui.painter().circle_filled(
         center,
         if hover { 6.0 } else { 5.0 },
-        Color32::from_rgb(255, 241, 222),
+        if enabled {
+            Color32::from_rgb(255, 241, 222)
+        } else {
+            alpha(theme::PAPER, 0.30)
+        },
     );
     ui.painter().circle_stroke(
         center,
         if hover { 6.7 } else { 5.7 },
-        Stroke::new(1.5, color),
+        Stroke::new(1.5, if enabled { color } else { alpha(color, 0.32) }),
     );
     if response.has_focus() {
         ui.painter()
             .circle_stroke(center, 10.0, Stroke::new(1.5, theme::COPPER_BRIGHT));
+    }
+    let name = accessible_name(label, enabled, reason);
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(value), name.as_str()));
+    if !enabled && !reason.is_empty() && response.hovered() {
+        response.clone().on_hover_text(reason);
     }
     let mut next = None;
     if enabled {
@@ -919,7 +1033,36 @@ pub fn scrub_slider(
     enabled: bool,
     color: Color32,
 ) -> ScrubSliderOutput {
-    let (response, changed) = slider(ui, rect, id, value, min, max, enabled, color);
+    scrub_slider_labeled(ui, rect, id, value, min, max, enabled, color, "", "")
+}
+
+/// [`scrub_slider`] with an accessible name and a disabled explanation passed
+/// through to the underlying slider.
+#[allow(clippy::too_many_arguments)]
+pub fn scrub_slider_labeled(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    value: f32,
+    min: f32,
+    max: f32,
+    enabled: bool,
+    color: Color32,
+    label: &str,
+    disabled_hint: &str,
+) -> ScrubSliderOutput {
+    let (response, changed) = slider_labeled(
+        ui,
+        rect,
+        id,
+        value,
+        min,
+        max,
+        enabled,
+        color,
+        label,
+        disabled_hint,
+    );
     let pointer_down = response.is_pointer_button_down_on();
     let ended = response.clicked() || response.drag_stopped();
     let pointer_fraction = if pointer_down || ended {
@@ -968,17 +1111,38 @@ pub fn scrub_slider(
 }
 
 pub fn toggle(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug, on: bool) -> Response {
-    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
-    let track = Rect::from_center_size(rect.center(), Vec2::new(38.0, 22.0));
-    let fill = if on {
-        theme::COPPER
+    toggle_labeled(ui, rect, id, on, true, "", "")
+}
+
+/// [`toggle`] with an accessible name, an enabled flag and a disabled
+/// explanation. The report is a switch whose checked state is `on`; a
+/// disabled toggle is clearly muted and explains itself on hover.
+pub fn toggle_labeled(
+    ui: &mut Ui,
+    rect: Rect,
+    id: impl Hash + std::fmt::Debug,
+    on: bool,
+    enabled: bool,
+    label: &str,
+    disabled_hint: &str,
+) -> Response {
+    let reason = disabled_reason(enabled, disabled_hint);
+    let response = if enabled {
+        ui.interact(rect, ui.scope_id().with(id), Sense::click())
     } else {
-        alpha(theme::PAPER, 0.13)
+        ui.interact(rect, ui.scope_id().with(id), Sense::hover())
+    };
+    let track = Rect::from_center_size(rect.center(), Vec2::new(38.0, 22.0));
+    let fill = match (enabled, on) {
+        (false, true) => alpha(theme::COPPER, 0.26),
+        (false, false) => alpha(theme::PAPER, 0.06),
+        (true, true) => theme::COPPER,
+        (true, false) => alpha(theme::PAPER, 0.13),
     };
     ui.painter().rect_filled(
         track,
         11.0,
-        if response.hovered() && on {
+        if enabled && response.hovered() && on {
             theme::COPPER_BRIGHT
         } else {
             fill
@@ -992,7 +1156,9 @@ pub fn toggle(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug, on: bool
     ui.painter().circle_filled(
         Pos2::new(x, track.center().y),
         8.0,
-        if on {
+        if !enabled {
+            alpha(theme::PAPER, 0.34)
+        } else if on {
             Color32::from_rgb(39, 22, 17)
         } else {
             theme::PAPER
@@ -1005,6 +1171,12 @@ pub fn toggle(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug, on: bool
             Stroke::new(1.5, theme::COPPER_BRIGHT),
             StrokeKind::Outside,
         );
+    }
+    let name = accessible_name(label, enabled, reason);
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, name.as_str()));
+    if !enabled && !reason.is_empty() && response.hovered() {
+        response.clone().on_hover_text(reason);
     }
     response
 }
@@ -1060,6 +1232,7 @@ pub fn card(painter: &egui::Painter, rect: Rect, fill: Color32, radius: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::Toggled;
     use egui::{Context, Event, Key, Modifiers, RawInput};
 
     #[test]
@@ -1135,6 +1308,256 @@ mod tests {
             assert!(
                 ctx.memory(|memory| memory.has_focus(id)),
                 "{key:?} must not move focus away from the slider"
+            );
+        }
+    }
+
+    #[derive(Debug)]
+    struct AccessNode {
+        role: egui::Role,
+        label: Option<String>,
+        disabled: bool,
+        numeric_value: Option<f64>,
+        toggled: Option<Toggled>,
+    }
+
+    fn access_node(ctx: &Context, id: egui::Id) -> AccessNode {
+        ctx.accesskit_node_builder(id, |node| AccessNode {
+            role: node.role(),
+            label: node.label().map(str::to_owned),
+            disabled: node.is_disabled(),
+            numeric_value: node.numeric_value(),
+            toggled: node.toggled(),
+        })
+        .expect("the custom control should publish an AccessKit node")
+    }
+
+    #[test]
+    fn custom_controls_report_accessible_roles_names_states_and_enabled() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut input = RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 320.0)));
+        let mut found: Vec<(&str, AccessNode)> = Vec::new();
+        let output = ctx.run_ui(input, |ui| {
+            let rect = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(140.0, 34.0));
+            let button_on = button(ui, rect, "probe-button", "再试一次", ButtonKind::Soft, true);
+            let button_off = button(
+                ui,
+                rect,
+                "probe-button-off",
+                "不可用按钮",
+                ButtonKind::Ghost,
+                false,
+            );
+            let button_active = button(
+                ui,
+                rect,
+                "probe-button-active",
+                "跟读中",
+                ButtonKind::Active,
+                true,
+            );
+            let button_toggle_on =
+                button_toggle(ui, rect, "probe-button-toggle-on", "调音", true, true);
+            let button_toggle_off =
+                button_toggle(ui, rect, "probe-button-toggle-off", "原声", false, true);
+            let icon = icon_button(ui, rect, "probe-icon", "play", true, false, "播放");
+            let icon_active = icon_button(
+                ui,
+                rect,
+                "probe-icon-active",
+                "volume",
+                true,
+                true,
+                "取消静音",
+            );
+            let mode = mode_button(
+                ui,
+                rect,
+                "probe-mode",
+                "shuffle",
+                "播放顺序：随机播放（点击切换）",
+            );
+            let (slider_on, _) = slider_labeled(
+                ui,
+                rect,
+                "probe-slider",
+                0.25,
+                0.0,
+                1.0,
+                true,
+                theme::COPPER,
+                "颅内凝聚",
+                "先切到调音",
+            );
+            let (slider_off, _) = slider_labeled(
+                ui,
+                rect,
+                "probe-slider-off",
+                0.40,
+                0.0,
+                1.0,
+                false,
+                theme::COPPER,
+                "颅内凝聚",
+                "先切到调音",
+            );
+            let (slider_plain_off, _) = slider(
+                ui,
+                rect,
+                "probe-slider-plain-off",
+                0.50,
+                0.0,
+                1.0,
+                false,
+                theme::COPPER,
+            );
+            let toggle_on = toggle_labeled(ui, rect, "probe-toggle", true, true, "随声微光", "");
+            let toggle_off = toggle_labeled(
+                ui,
+                rect,
+                "probe-toggle-off",
+                true,
+                false,
+                "随声微光",
+                "先打开随声微光",
+            );
+            let toggle_plain = toggle(ui, rect, "probe-toggle-plain", false);
+            for (name, response) in [
+                ("button", button_on),
+                ("button-off", button_off),
+                ("button-active", button_active),
+                ("button-toggle-on", button_toggle_on),
+                ("button-toggle-off", button_toggle_off),
+                ("icon", icon),
+                ("icon-active", icon_active),
+                ("mode", mode),
+                ("slider", slider_on),
+                ("slider-off", slider_off),
+                ("slider-plain-off", slider_plain_off),
+                ("toggle", toggle_on),
+                ("toggle-off", toggle_off),
+                ("toggle-plain", toggle_plain),
+            ] {
+                found.push((name, access_node(ui.ctx(), response.id)));
+            }
+        });
+        output.drop_without_applying_deltas();
+        let get = |name: &str| -> &AccessNode {
+            &found
+                .iter()
+                .find(|(candidate, _)| *candidate == name)
+                .unwrap_or_else(|| panic!("missing probe {name}"))
+                .1
+        };
+
+        let button = get("button");
+        assert_eq!(button.role, egui::Role::Button);
+        assert_eq!(button.label.as_deref(), Some("再试一次"));
+        assert!(!button.disabled);
+        assert_eq!(
+            button.toggled, None,
+            "ordinary action buttons do not claim a pressed state"
+        );
+        let button_off = get("button-off");
+        assert_eq!(button_off.role, egui::Role::Button);
+        assert_eq!(button_off.label.as_deref(), Some("不可用按钮"));
+        assert!(button_off.disabled);
+        let button_active = get("button-active");
+        assert_eq!(button_active.label.as_deref(), Some("跟读中"));
+        assert_eq!(
+            button_active.toggled,
+            Some(Toggled::True),
+            "the Active look is the pressed state and must not be colour-only"
+        );
+        let button_toggle_on = get("button-toggle-on");
+        assert_eq!(button_toggle_on.role, egui::Role::Button);
+        assert_eq!(button_toggle_on.label.as_deref(), Some("调音"));
+        assert_eq!(button_toggle_on.toggled, Some(Toggled::True));
+        let button_toggle_off = get("button-toggle-off");
+        assert_eq!(button_toggle_off.label.as_deref(), Some("原声"));
+        assert_eq!(
+            button_toggle_off.toggled,
+            Some(Toggled::False),
+            "the unselected half of a two-way choice must also report its state"
+        );
+
+        let icon = get("icon");
+        assert_eq!(icon.role, egui::Role::Button);
+        assert_eq!(icon.label.as_deref(), Some("播放"));
+        assert!(!icon.disabled);
+        let icon_active = get("icon-active");
+        assert_eq!(icon_active.label.as_deref(), Some("取消静音"));
+        assert_eq!(icon_active.toggled, Some(Toggled::True));
+
+        let mode = get("mode");
+        assert_eq!(mode.role, egui::Role::Button);
+        assert_eq!(
+            mode.label.as_deref(),
+            Some("播放顺序：随机播放（点击切换）")
+        );
+        assert!(!mode.disabled);
+
+        let slider = get("slider");
+        assert_eq!(slider.role, egui::Role::Slider);
+        assert_eq!(slider.label.as_deref(), Some("颅内凝聚"));
+        assert_eq!(slider.numeric_value, Some(0.25));
+        assert!(!slider.disabled);
+        let slider_off = get("slider-off");
+        assert_eq!(slider_off.role, egui::Role::Slider);
+        assert_eq!(
+            slider_off.label.as_deref(),
+            Some("颅内凝聚（先切到调音）"),
+            "the disabled reason must reach assistive technology"
+        );
+        assert!(
+            (slider_off.numeric_value.expect("disabled slider value") - 0.40).abs() < 1e-6,
+            "the slider value stays readable while disabled"
+        );
+        assert!(slider_off.disabled);
+        let slider_plain_off = get("slider-plain-off");
+        assert_eq!(slider_plain_off.role, egui::Role::Slider);
+        assert_eq!(slider_plain_off.label.as_deref(), Some("当前不可用"));
+        assert!(slider_plain_off.disabled);
+
+        let toggle = get("toggle");
+        assert_eq!(toggle.role, egui::Role::Switch);
+        assert_eq!(toggle.label.as_deref(), Some("随声微光"));
+        assert_eq!(toggle.toggled, Some(Toggled::True));
+        assert!(!toggle.disabled);
+        let toggle_off = get("toggle-off");
+        assert_eq!(toggle_off.role, egui::Role::Switch);
+        assert_eq!(
+            toggle_off.label.as_deref(),
+            Some("随声微光（先打开随声微光）")
+        );
+        assert_eq!(toggle_off.toggled, Some(Toggled::True));
+        assert!(toggle_off.disabled);
+        let toggle_plain = get("toggle-plain");
+        assert_eq!(toggle_plain.role, egui::Role::Switch);
+        assert_eq!(toggle_plain.toggled, Some(Toggled::False));
+        assert!(!toggle_plain.disabled);
+    }
+
+    #[test]
+    fn manifest_and_lock_keep_system_clipboard_and_accesskit_enabled() {
+        let manifest = include_str!("../Cargo.toml");
+        let eframe = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("eframe ="))
+            .expect("eframe dependency line");
+        for feature in ["glow", "clipboard", "accesskit"] {
+            assert!(
+                eframe.contains(&format!("\"{feature}\"")),
+                "eframe must keep the {feature} feature: {eframe}"
+            );
+        }
+        let lock = include_str!("../Cargo.lock");
+        for package in ["arboard", "accesskit_winit"] {
+            assert!(
+                lock.contains(&format!("name = \"{package}\"")),
+                "Cargo.lock should resolve {package} so Ctrl+V / AccessKit can compile"
             );
         }
     }

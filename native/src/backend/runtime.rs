@@ -1441,7 +1441,10 @@ impl Runtime {
                 if work.is_some() && track.is_some() {
                     Some((work, track, position))
                 } else {
-                    Some((None, None, 0.0))
+                    // An explicit choice with nothing to restore is not a
+                    // saved-root resume. `open_root` must report an empty
+                    // folder instead of accepting it silently.
+                    None
                 },
                 data.playing,
             )
@@ -1897,8 +1900,8 @@ impl Runtime {
 
     /// Nudge one track's subtitle offset and report whether the clamped value
     /// actually changed. Callers use this to avoid announcing an adjustment at
-    /// the bounds. Keeping the old method as a wrapper preserves the Tauri
-    /// command signature.
+    /// the bounds. Keeping the older method as a wrapper preserves its
+    /// existing callers.
     pub fn nudge_offset_changed(&self, delta_ms: f64) -> Result<bool, String> {
         if !delta_ms.is_finite() {
             return Ok(false);
@@ -3437,6 +3440,23 @@ mod tests {
             Some(library::NO_AUDIO_MESSAGE)
         );
         drop(manual);
+
+        // The real chooser route must report the same failure. Previously it
+        // fabricated a resume tuple, which made the empty folder look like a
+        // saved root and produced no feedback at all.
+        let chosen = Runtime::new(Some(base.join("fresh-choice")));
+        assert_eq!(
+            chosen.select_folder(&root).unwrap_err(),
+            library::NO_AUDIO_MESSAGE
+        );
+        let after = chosen.snapshot();
+        assert!(after.library.is_none());
+        assert_eq!(
+            after.playback.error.as_deref(),
+            Some(library::NO_AUDIO_MESSAGE)
+        );
+        assert_eq!(after.root.as_deref(), Some(saved_root.as_str()));
+        drop(chosen);
         let _ = fs::remove_dir_all(&base);
     }
 

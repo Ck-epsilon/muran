@@ -4,7 +4,7 @@
 
 use super::{
     cleanup_stale_staging, production_enabled, run_job, EventSink, PreparedUpdate, UpdateConfig,
-    UpdateEvent, UpdateJob, CHECK_INTERVAL_MS, CURRENT_VISIBLE_MS, FIRST_CHECK_MS,
+    UpdateEvent, UpdateFailure, UpdateJob, CHECK_INTERVAL_MS, CURRENT_VISIBLE_MS, FIRST_CHECK_MS,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -55,6 +55,12 @@ pub(crate) struct UpdateView {
     /// True when the UI may interact with the updater (enabled Release build
     /// or the debug-only visual preview).
     pub(crate) enabled: bool,
+    /// Why the last job failed, when it did. Cleared when a new job starts or
+    /// succeeds so a stale reason never describes a different failure.
+    pub(crate) failure: Option<UpdateFailure>,
+    /// A failed install still holds its verified installer on disk; retrying
+    /// relaunches it without downloading again.
+    pub(crate) reinstall: bool,
 }
 
 impl UpdateView {
@@ -88,7 +94,7 @@ impl UpdateView {
         }
     }
 
-    /// The legacy `updateActionLabel` text, used as the icon tooltip.
+    /// The update action label, used as the icon tooltip.
     pub(crate) fn action_label(&self) -> String {
         match &self.phase {
             Phase::Idle => "检查更新".to_owned(),
@@ -130,6 +136,7 @@ pub(crate) struct UpdateController {
     current_hide_at_ms: Option<u64>,
     active_cancel: Option<Arc<AtomicBool>>,
     prepared: Option<PreparedUpdate>,
+    failure: Option<UpdateFailure>,
     exit_requested: bool,
 }
 
@@ -157,6 +164,7 @@ impl UpdateController {
             current_hide_at_ms: None,
             active_cancel: None,
             prepared: None,
+            failure: None,
             exit_requested: false,
         }
     }
@@ -269,6 +277,14 @@ impl UpdateController {
             phase: self.phase.clone(),
             visible: self.visible,
             enabled: self.enabled || self.preview,
+            failure: self.failure,
+            reinstall: matches!(
+                self.phase,
+                Phase::Failed {
+                    stage: FailureStage::Install,
+                    ..
+                }
+            ) && self.prepared.is_some(),
         }
     }
 
@@ -365,9 +381,40 @@ impl UpdateController {
                 self.visible = true;
                 return;
             }
+            Phase::Failed { .. } => {
+                self.retry(now_ms, true);
+                return;
+            }
             _ => {}
         }
         self.check_now(now_ms, true);
+    }
+
+    /// Retry the last failed step. A failed install that still owns its
+    /// verified installer relaunches that installer without downloading it
+    /// again; everything else starts a fresh check.
+    pub(crate) fn retry(&mut self, now_ms: u64, manual: bool) {
+        if !self.enabled || self.active_job.is_some() {
+            return;
+        }
+        if let Phase::Failed {
+            stage: FailureStage::Install,
+            version,
+            ..
+        } = &self.phase
+        {
+            if self.prepared.is_some() {
+                let version = version
+                    .clone()
+                    .or_else(|| self.prepared.as_ref().map(|p| p.version.to_string()));
+                if let Some(version) = version {
+                    self.phase = Phase::Ready { version };
+                    self.install_now();
+                    return;
+                }
+            }
+        }
+        self.check_now(now_ms, manual);
     }
 
     /// Starts (or reveals) a manual check. While checking/downloading/ready
@@ -421,6 +468,7 @@ impl UpdateController {
         self.phase = Phase::Installing {
             version: version.clone(),
         };
+        self.failure = None;
         self.job_manual = true;
         self.current_hide_at_ms = None;
         let job = UpdateJob::Install {
@@ -436,6 +484,7 @@ impl UpdateController {
             None => {
                 self.active_job = None;
                 self.active_cancel = None;
+                self.failure = Some(UpdateFailure::Installer);
                 self.phase = Phase::Failed {
                     stage: FailureStage::Install,
                     version: Some(version),
@@ -453,6 +502,7 @@ impl UpdateController {
         self.next_auto_due_ms = Some(now_ms.saturating_add(CHECK_INTERVAL_MS));
         self.current_hide_at_ms = None;
         self.phase = Phase::Checking { manual };
+        self.failure = None;
         if manual {
             self.visible = true;
         }
@@ -509,9 +559,10 @@ impl UpdateController {
                 }
                 self.finish_job();
                 let manual = self.job_manual;
-                // Legacy observable behavior: an automatic up-to-date check
-                // hides any banner left over from a previous failure; a manual
-                // check shows "已是最新版本" for a short while.
+                self.failure = None;
+                // An automatic up-to-date check hides any banner left over
+                // from a previous failure; a manual check shows
+                // "已是最新版本" for a short while.
                 self.phase = Phase::Current { manual };
                 self.visible = manual;
                 self.current_hide_at_ms = if manual {
@@ -530,6 +581,7 @@ impl UpdateController {
                     total: None,
                     percent: None,
                 };
+                self.failure = None;
                 self.visible = true;
             }
             UpdateEvent::Progress {
@@ -556,36 +608,46 @@ impl UpdateController {
                 }
                 self.finish_job();
                 let version = prepared.version.to_string();
+                self.failure = None;
                 self.phase = Phase::Ready { version };
                 self.prepared = Some(prepared);
                 // `visible` stays as it was: a hidden download stays hidden
                 // until the user opens it from the attention dot.
             }
-            UpdateEvent::Failed { stage, version, .. } => match (stage, &self.phase) {
-                (FailureStage::Check, Phase::Checking { .. }) => {
-                    self.finish_job();
-                    let manual = self.job_manual;
-                    self.phase = Phase::Failed {
-                        stage: FailureStage::Check,
-                        version: None,
-                        manual,
-                    };
-                    if manual {
-                        self.visible = true;
+            UpdateEvent::Failed {
+                stage,
+                version,
+                failure,
+                ..
+            } => {
+                match (stage, &self.phase) {
+                    (FailureStage::Check, Phase::Checking { .. }) => {
+                        self.finish_job();
+                        let manual = self.job_manual;
+                        self.failure = Some(failure);
+                        self.phase = Phase::Failed {
+                            stage: FailureStage::Check,
+                            version: None,
+                            manual,
+                        };
+                        if manual {
+                            self.visible = true;
+                        }
+                        self.current_hide_at_ms = None;
                     }
-                    self.current_hide_at_ms = None;
+                    (FailureStage::Download, Phase::Downloading { .. }) => {
+                        self.finish_job();
+                        self.failure = Some(failure);
+                        self.phase = Phase::Failed {
+                            stage: FailureStage::Download,
+                            version,
+                            manual: self.job_manual,
+                        };
+                        // Download failures keep the previous visibility.
+                    }
+                    _ => {}
                 }
-                (FailureStage::Download, Phase::Downloading { .. }) => {
-                    self.finish_job();
-                    self.phase = Phase::Failed {
-                        stage: FailureStage::Download,
-                        version,
-                        manual: self.job_manual,
-                    };
-                    // Legacy download failures keep the previous visibility.
-                }
-                _ => {}
-            },
+            }
             UpdateEvent::InstallSpawned { .. } => {
                 if !matches!(self.phase, Phase::Installing { .. }) {
                     return;
@@ -595,11 +657,18 @@ impl UpdateController {
                 // Phase stays Installing: the UI never claims "installed";
                 // the app now takes the normal shutdown path.
             }
-            UpdateEvent::InstallFailed { version, .. } => {
+            UpdateEvent::InstallFailed {
+                version,
+                failure,
+                prepared,
+                ..
+            } => {
                 if !matches!(self.phase, Phase::Installing { .. }) {
                     return;
                 }
                 self.finish_job();
+                self.failure = Some(failure);
+                self.prepared = prepared;
                 self.phase = Phase::Failed {
                     stage: FailureStage::Install,
                     version: Some(version),
@@ -892,6 +961,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             200,
         );
@@ -941,6 +1011,7 @@ mod tests {
                 job,
                 stage: FailureStage::Download,
                 version: Some("1.21.0".to_owned()),
+                failure: UpdateFailure::Network,
             },
             120,
         );
@@ -981,6 +1052,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             1_900,
         );
@@ -1010,6 +1082,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             200,
         );
@@ -1032,6 +1105,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             100 + CHECK_INTERVAL_MS + 100,
         );
@@ -1059,6 +1133,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             200,
         );
@@ -1341,6 +1416,7 @@ mod tests {
                 job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             400,
         );
@@ -1493,6 +1569,8 @@ mod tests {
             UpdateEvent::InstallFailed {
                 job: install_job,
                 version: "1.21.0".to_owned(),
+                failure: UpdateFailure::Installer,
+                prepared: None,
             },
             130,
         );
@@ -1670,10 +1748,13 @@ mod tests {
                 job: first_job,
                 stage: FailureStage::Check,
                 version: None,
+                failure: UpdateFailure::Network,
             },
             UpdateEvent::InstallFailed {
                 job: first_job,
                 version: "9.9.9".to_owned(),
+                failure: UpdateFailure::Installer,
+                prepared: None,
             },
             UpdateEvent::InstallSpawned { job: first_job },
         ] {
@@ -1730,6 +1811,8 @@ mod tests {
                 phase: Phase::Idle,
                 visible: false,
                 enabled: false,
+                failure: None,
+                reinstall: false,
             }
         );
         assert!(!rig.controller.icon_visible());
@@ -1880,5 +1963,106 @@ mod tests {
         assert!(dir.is_dir());
         drop(rig);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn retained_install_failure_retries_the_installer_without_downloading_again() {
+        let mut rig = Rig::enabled();
+        rig.controller.check_now(100, true);
+        let (check_job, _, _) = rig.last_job();
+        rig.send_poll(
+            UpdateEvent::UpdateFound {
+                job: check_job,
+                version: "1.21.0".to_owned(),
+            },
+            110,
+        );
+        let (prepared, _first_dir) = rig.prepared("1.21.0");
+        rig.send_poll(
+            UpdateEvent::Ready {
+                job: check_job,
+                prepared,
+            },
+            120,
+        );
+        rig.controller.install_now();
+        let (install_job, _, _) = rig.last_job();
+        assert_eq!(rig.spawn_count(), 2);
+
+        // The install job returns its verified installer after the launcher
+        // failed to start it.
+        let (prepared, dir) = rig.prepared("1.21.0");
+        rig.send_poll(
+            UpdateEvent::InstallFailed {
+                job: install_job,
+                version: "1.21.0".to_owned(),
+                failure: UpdateFailure::Installer,
+                prepared: Some(prepared),
+            },
+            130,
+        );
+        let view = rig.controller.view();
+        assert_eq!(view.failure, Some(UpdateFailure::Installer));
+        assert!(view.reinstall, "the retained installer can be relaunched");
+        assert!(dir.is_dir());
+        assert_eq!(rig.spawn_count(), 2);
+
+        rig.controller.retry(200, true);
+        assert_eq!(
+            rig.spawn_count(),
+            3,
+            "retry relaunches the installer instead of starting a check"
+        );
+        assert_eq!(
+            rig.kind(2),
+            JobKind::Install {
+                version: "1.21.0".to_owned(),
+                parent_pid: std::process::id(),
+            }
+        );
+        assert_eq!(
+            rig.controller.view().phase,
+            Phase::Installing {
+                version: "1.21.0".to_owned()
+            }
+        );
+        assert_eq!(rig.controller.view().failure, None);
+        assert!(
+            dir.is_dir(),
+            "the prepared installer moved into the new job"
+        );
+        drop(rig);
+        assert!(
+            !dir.exists(),
+            "dropping the rig still cleans the retained directory"
+        );
+    }
+
+    #[test]
+    fn a_failure_reason_survives_until_the_next_job_and_icon_retry_uses_it() {
+        let mut rig = Rig::enabled();
+        rig.controller.check_now(100, true);
+        let (job, _, _) = rig.last_job();
+        rig.send_poll(
+            UpdateEvent::Failed {
+                job,
+                stage: FailureStage::Check,
+                version: None,
+                failure: UpdateFailure::Manifest,
+            },
+            110,
+        );
+        let view = rig.controller.view();
+        assert_eq!(view.failure, Some(UpdateFailure::Manifest));
+        assert!(!view.reinstall);
+
+        // A check failure with no retained installer falls back to a fresh
+        // check on retry, and that new job clears the reason.
+        rig.controller.retry(120, true);
+        assert_eq!(rig.spawn_count(), 2);
+        assert_eq!(rig.kind(1), JobKind::Check);
+        let view = rig.controller.view();
+        assert_eq!(view.failure, None);
+        assert_eq!(view.phase, Phase::Checking { manual: true });
     }
 }

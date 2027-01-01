@@ -1,7 +1,3 @@
-node_modules
-dist
-src-tauri/target
-src-tauri/gen
 *.log
 .muran-test
 release/
@@ -14,3 +10,4 @@ Thumbs.db
 # Native release build trees; the tracked native snapshot lives under native/.
 native/target
 scripts/native-release/verify-signature/target
+scripts/native-release/sign-native/target

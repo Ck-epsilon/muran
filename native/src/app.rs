@@ -3,7 +3,7 @@ use crate::backend::classical::ClassicalManager;
 use crate::backend::model::{Caption, PlaybackView, SentenceLoopView, Snapshot, WorkView};
 use crate::backend::runtime::Runtime;
 use crate::backend::{app_data_directory, NativeEvents};
-use crate::close_dialog::{self, DialogDecision};
+use crate::close_dialog::{self, CloseDialogAvailability, DialogDecision};
 use crate::floating::FloatingOverlay;
 use crate::gravity::{Gravity, LensFocus};
 use crate::instance::ActivationWatch;
@@ -705,6 +705,8 @@ fn draw_room_feedback(ui: &mut Ui, layout: &RoomFeedbackLayout) -> Option<RoomPl
 const WELCOME_CHOOSE_LABEL: &str = "选择文件夹";
 const WELCOME_CHOOSE_ANOTHER_LABEL: &str = "选择另一个文件夹";
 const WELCOME_RETRY_LABEL: &str = "再试一次";
+const WELCOME_FAILURE_EMPTY_HEADING: &str = "已选的文件夹里现在没有可播放的音频";
+const WELCOME_EMPTY_RESCAN_NOTICE: &str = "重新扫描完成，这里还没有可播放的音频。";
 const WELCOME_FAILURE_FOLDER_HEADING: &str = "上次的文件夹现在打不开";
 const WELCOME_FAILURE_CHOICE_HEADING: &str = "这次没能选择聆听文件夹";
 const WELCOME_ACTIONS_TOP: f32 = 158.0;
@@ -723,12 +725,16 @@ const WELCOME_SCORES_SIZE: Vec2 = Vec2::new(142.0, 38.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WelcomeFailureKind {
-    /// A folder the shared runtime tried to open. The old Tauri page showed
-    /// this as "上次的文件夹现在打不开：{PlaybackView::error}".
+    /// A folder the shared runtime tried to open, shown as
+    /// "上次的文件夹现在打不开：{PlaybackView::error}".
     Folder,
     /// A refusal before any folder was opened, for example the incoming-transfer
     /// guard. It must not claim the folder itself could not be opened.
     Choice,
+    /// A saved folder opened fine but currently contains no playable audio.
+    /// This is a calm state, not an error, yet it must not look like "no
+    /// folder has ever been chosen".
+    EmptyRoot,
 }
 
 /// The failure block on the welcome page. The message is always the runtime's
@@ -754,12 +760,40 @@ impl WelcomeFailure {
         }
     }
 
+    fn empty_root() -> Self {
+        Self {
+            kind: WelcomeFailureKind::EmptyRoot,
+            message: "重新扫描、选择另一个文件夹，或先浏览开放古典都可以。".to_owned(),
+        }
+    }
+
     fn heading(&self) -> &'static str {
         match self.kind {
             WelcomeFailureKind::Folder => WELCOME_FAILURE_FOLDER_HEADING,
             WelcomeFailureKind::Choice => WELCOME_FAILURE_CHOICE_HEADING,
+            WelcomeFailureKind::EmptyRoot => WELCOME_FAILURE_EMPTY_HEADING,
         }
     }
+}
+
+/// Whether the welcome page should show the calm "the saved folder is now
+/// empty" block. It only applies when a folder is actually remembered, there
+/// is no library with playable works (no library at all, or an empty one),
+/// and the runtime is not already reporting a playback error.
+fn calm_empty_root_is_welcome(
+    root: Option<&str>,
+    library_has_works: Option<bool>,
+    playback_error: Option<&str>,
+) -> bool {
+    root.is_some() && !library_has_works.unwrap_or(false) && playback_error.is_none()
+}
+
+/// "Retry" on the calm saved-empty page rescans the same folder. The runtime
+/// reports that it still has no playable audio as an error, just like choosing
+/// an empty folder for the first time. Only the first case must stay in the
+/// calm empty state; an explicit empty-folder choice still gets its error.
+fn retry_empty_root_stays_calm(was_calm_empty: bool, message: &str) -> bool {
+    was_calm_empty && message == crate::backend::library::NO_AUDIO_MESSAGE
 }
 
 /// The welcome page's only local recovery memory. Folder-open errors already
@@ -772,9 +806,8 @@ struct WelcomeRecovery {
 
 impl WelcomeRecovery {
     /// The block to paint. While the runtime snapshot carries a folder error
-    /// it is the source, exactly like the old Tauri `playback.error` block;
-    /// a local refusal (for example the incoming-transfer guard) fills in
-    /// when the snapshot has no error to show.
+    /// it is the source; a local refusal (for example the incoming-transfer
+    /// guard) fills in when the snapshot has no error to show.
     fn failure(&self, playback_error: Option<&str>) -> Option<WelcomeFailure> {
         playback_error
             .map(WelcomeFailure::folder)
@@ -795,7 +828,7 @@ impl WelcomeRecovery {
     /// The chooser returned Ok. `resolved` is whether that snapshot carries
     /// a new outcome: a library, an error, or a changed root. Ok without any
     /// of those is the dialog's cancel path: no failure is added or cleared,
-    /// just like the old Tauri page.
+    /// as in the earlier welcome page.
     fn chosen(&mut self, resolved: bool) {
         if resolved {
             self.local = None;
@@ -869,8 +902,8 @@ fn welcome_vignette_panel(rect: Rect) -> Rect {
 }
 
 /// Lay out the welcome page's text and its real controls. Without a failure
-/// every coordinate is the original welcome page. With one, the old Tauri
-/// failure block takes the slot above the actions and both actions move down.
+/// every coordinate is the original welcome page. With one, the failure block
+/// takes the slot above the actions and both actions move down.
 fn welcome_layout(
     painter: &egui::Painter,
     rect: Rect,
@@ -1175,6 +1208,17 @@ fn draw_room_caption(ui: &mut Ui, block: &RoomCaptionBlock, loop_active: bool) -
             StrokeKind::Outside,
         );
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            if loop_active {
+                ROOM_CAPTION_LOOP_HINT_STOP
+            } else {
+                ROOM_CAPTION_LOOP_HINT_START
+            },
+        )
+    });
     response.on_hover_text(if loop_active {
         ROOM_CAPTION_LOOP_HINT_STOP
     } else {
@@ -1549,8 +1593,25 @@ impl MuranApp {
     }
 
     fn welcome_failure(&self) -> Option<WelcomeFailure> {
-        self.welcome_recovery
+        if let Some(failure) = self
+            .welcome_recovery
             .failure(self.snapshot.playback.error.as_deref())
+        {
+            return Some(failure);
+        }
+        // A saved folder can open calmly empty (for example after the user
+        // moved its files away). The runtime reports neither an error nor a
+        // library, so without this the welcome page would look exactly like
+        // a first launch and never mention the folder that is already chosen.
+        let calm_empty = calm_empty_root_is_welcome(
+            self.snapshot.root.as_deref(),
+            self.snapshot
+                .library
+                .as_ref()
+                .map(|library| !library.works.is_empty()),
+            self.snapshot.playback.error.as_deref(),
+        );
+        calm_empty.then(WelcomeFailure::empty_root)
     }
 
     /// The welcome page's real choose-folder action. A failure keeps its
@@ -1576,6 +1637,9 @@ impl MuranApp {
     /// The welcome failure block's real retry: reopen the saved root again.
     /// The old page's "再试一次" called the same rescan entry point.
     fn welcome_retry(&mut self) {
+        let was_calm_empty = self
+            .welcome_failure()
+            .is_some_and(|failure| failure.kind == WelcomeFailureKind::EmptyRoot);
         match self.runtime.rescan() {
             Ok(next) => {
                 let has_library = next.library.is_some();
@@ -1586,6 +1650,10 @@ impl MuranApp {
                 if let Some(error) = playback_error {
                     self.error(error);
                 }
+            }
+            Err(error) if retry_empty_root_stays_calm(was_calm_empty, &error) => {
+                self.refresh();
+                self.notice(WELCOME_EMPTY_RESCAN_NOTICE);
             }
             Err(error) => {
                 self.refresh();
@@ -1707,6 +1775,12 @@ impl MuranApp {
             return;
         }
         let hotkey_error = self.window_shell.enable_hotkey().err();
+        if hotkey_error.is_some() && !self.window_shell.tray_available() {
+            // The tray may only have failed at startup because Explorer was
+            // not ready yet. Retry it on demand before refusing to hide the
+            // root, so a recovered tray still counts as a way back.
+            let _ = self.window_shell.ensure_tray();
+        }
         if let Some(error) = &hotkey_error {
             if !self.window_shell.tray_available() {
                 let message = format!(
@@ -1720,20 +1794,33 @@ impl MuranApp {
         self.window_mode = WindowMode::Floating;
         self.floating.open = true;
         self.apply_runtime_window_mode("floating");
-        if let Some(error) = hotkey_error {
-            let message = format!("{error}。可以点击系统托盘的“返回幕间”回到主窗。");
+        let failure_hint = if let Some(error) = &hotkey_error {
+            let message = format!("{error}。请点托盘图标或再次打开幕间返回主窗。");
             eprintln!("[window-shell] {message}");
-            self.window_warning = Some(message);
+            self.window_warning = Some(message.clone());
+            Some(message)
         } else {
             self.window_warning = None;
-        }
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+            None
+        };
         let had_caption = self
             .snapshot
             .playback
             .caption
             .as_ref()
             .is_some_and(|caption| !caption.lines.is_empty());
+        // The overlay has no close button of its own. Paint the way back (and
+        // a reason when the global hotkey failed) on the caption surface
+        // itself, including when no caption is currently visible.
+        let hint = failure_hint.unwrap_or_else(|| {
+            if had_caption {
+                "按 Ctrl+Alt+B 或点托盘图标可返回主窗；拖动字幕可换位置。".to_owned()
+            } else {
+                "悬浮字幕已打开。按 Ctrl+Alt+B 或点托盘图标返回主窗；拖动可换位置。".to_owned()
+            }
+        });
+        self.floating.set_hint(hint);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
         self.notice(if had_caption {
             "悬浮字幕已打开。拖动字幕窗口可以换位置。"
         } else {
@@ -1746,14 +1833,16 @@ impl MuranApp {
         ctx.request_repaint();
     }
 
-    fn enter_sill(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        self.refresh();
-        let has_work = self
-            .snapshot
+    fn sill_available(&self) -> bool {
+        self.snapshot
             .library
             .as_ref()
-            .is_some_and(|library| !library.works.is_empty());
-        if !has_work {
+            .is_some_and(|library| !library.works.is_empty())
+    }
+
+    fn enter_sill(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.refresh();
+        if !self.sill_available() {
             return Err("书库还是空的，暂时不能打开窗台。请先放入一张作品，再回来。".to_owned());
         }
         let hotkey_problem = self.window_shell.enable_hotkey().err();
@@ -1793,6 +1882,16 @@ impl MuranApp {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
         ctx.request_repaint();
         Ok(())
+    }
+
+    /// Open the close prompt. A tray that failed at startup gets a fresh
+    /// chance on demand, so the dialog never presents a stale unavailable
+    /// state for the rest of the process lifetime.
+    fn open_close_dialog(&mut self) {
+        if !self.window_shell.tray_available() {
+            let _ = self.window_shell.ensure_tray();
+        }
+        self.close_dialog.open();
     }
 
     fn handle_close_dialog(&mut self, ctx: &egui::Context, decision: DialogDecision) {
@@ -1846,10 +1945,18 @@ impl MuranApp {
             // exit is requested by the updater once that succeeds.
             return;
         }
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         if self.window_mode != WindowMode::Main {
             self.restore_main(ctx);
+        } else if minimized {
+            // A minimized root cannot show the dialog. Restore it first so a
+            // close request (Alt+F4, taskbar close) never opens the prompt on
+            // a window the user cannot see.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
         }
-        self.close_dialog.open();
+        self.open_close_dialog();
         ctx.request_repaint_of(ViewportId::ROOT);
     }
 
@@ -2183,31 +2290,63 @@ impl MuranApp {
                 ui.painter().circle_filled(dot, 2.8, theme::COPPER_BRIGHT);
             }
         }
+        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let controls = [
-            ("minimize", rect.width() - 128.0, "最小化"),
-            ("maximize", rect.width() - 85.0, "最大化"),
-            ("close", rect.width() - 42.0, "关闭"),
+            ("minimize", "minimize", rect.width() - 128.0, "最小化"),
+            (
+                "maximize",
+                if is_maximized { "restore" } else { "maximize" },
+                rect.width() - 85.0,
+                if is_maximized { "还原" } else { "最大化" },
+            ),
+            ("close", "close", rect.width() - 42.0, "关闭"),
         ];
-        for (icon, cx, label) in controls {
+        for (action, icon, cx, label) in controls {
             let r = Rect::from_center_size(Pos2::new(cx, 31.0), Vec2::splat(38.0));
-            let resp = widgets::icon_button(ui, r, ("window", icon), icon, true, false, label);
+            // The id stays keyed by the action, not the glyph, so focus and
+            // hover survive the maximize/restore icon swap.
+            let resp = widgets::icon_button(ui, r, ("window", action), icon, true, false, label);
+            if action == "maximize" && is_maximized {
+                // widgets::draw_icon has no "restore" glyph yet; its unknown
+                // icon arm draws nothing, so paint the two overlapping frames
+                // here in the same colour the icon button would have used.
+                let visual =
+                    Rect::from_center_size(r.center(), Vec2::new(r.width(), r.height().min(34.0)));
+                let c = visual.center();
+                let s = visual.width().min(visual.height()) * 0.44;
+                let color = if resp.hovered() {
+                    theme::PAPER
+                } else {
+                    theme::COPPER
+                };
+                let painter = ui.painter();
+                for offset in [
+                    Vec2::new(s * 0.28, -s * 0.28),
+                    Vec2::new(-s * 0.28, s * 0.28),
+                ] {
+                    painter.rect_stroke(
+                        Rect::from_center_size(c + offset, Vec2::splat(s * 0.86)),
+                        (s * 0.14).max(1.0),
+                        Stroke::new((s * 0.13).clamp(1.35, 2.2), color),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
             if resp.clicked() {
-                match icon {
+                match action {
                     "minimize" => ui
                         .ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                    "maximize" => {
-                        let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                    }
+                    "maximize" => ui
+                        .ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized)),
                     "close" => {
                         // An installer hand-off is already on its way to the
                         // exit path. Do not let its close prompt put the root
                         // into the tray, where the /WAITPID installer could
                         // wait for a process that is no longer being polled.
                         if !self.update.is_installing() {
-                            self.close_dialog.open();
+                            self.open_close_dialog();
                         }
                     }
                     _ => {}
@@ -2476,7 +2615,7 @@ impl MuranApp {
             theme::ui(11.0),
             theme::MUTED,
         );
-        let slider = widgets::scrub_slider(
+        let slider = widgets::scrub_slider_labeled(
             ui,
             timeline,
             "seek",
@@ -2485,6 +2624,8 @@ impl MuranApp {
             1.0,
             playback.duration_ms > 0,
             theme::COPPER,
+            "播放进度",
+            "当前曲目还不能跳转",
         );
         let outcome = self.scrub.apply(playback, slider.input);
         if outcome.preview_ms.is_some()
@@ -2556,6 +2697,16 @@ impl MuranApp {
                 24.5,
                 Stroke::new(1.6, theme::COPPER_BRIGHT),
             );
+        }
+        play.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                if playing { "暂停" } else { "播放" },
+            )
+        });
+        if play.hovered() {
+            play.clone().on_hover_text("播放 / 暂停（空格）");
         }
         let next = widgets::icon_button(
             ui,
@@ -2632,24 +2783,54 @@ impl MuranApp {
             self.runtime.toggle_mute();
             self.refresh();
         }
+        if playback.muted {
+            // The volume glyph is the same whether muted or not, so a slash
+            // over it carries the muted state even without colour perception.
+            let c = Pos2::new(right - 278.0, cy);
+            let s = 32.0_f32.min(34.0) * 0.44;
+            let color = if vol_icon.hovered() {
+                theme::PAPER
+            } else {
+                theme::COPPER_BRIGHT
+            };
+            ui.painter().line_segment(
+                [
+                    c + Vec2::new(-s * 0.36, s * 0.36),
+                    c + Vec2::new(s * 0.36, -s * 0.36),
+                ],
+                Stroke::new(2.0, color),
+            );
+        }
         let volume = Rect::from_min_max(
             Pos2::new(right - 257.0, cy - 12.0),
             Pos2::new(right - 179.0, cy + 12.0),
         );
-        let (_, v) = widgets::slider(
+        let shown_volume = if playback.muted {
+            0.0
+        } else {
+            playback.volume.clamp(0.0, 1.0)
+        };
+        let (vol_resp, v) = widgets::slider_labeled(
             ui,
             volume,
             "volume",
-            if playback.muted {
-                0.0
-            } else {
-                playback.volume.clamp(0.0, 1.0)
-            },
+            shown_volume,
             0.0,
             1.0,
             true,
             theme::COPPER,
+            "音量",
+            "",
         );
+        if v.is_some() || vol_resp.dragged() {
+            painter.text(
+                Pos2::new(volume.center().x, volume.top() - 10.0),
+                Align2::CENTER_BOTTOM,
+                format!("{}%", volume_percent(v.unwrap_or(shown_volume))),
+                theme::ui(10.5),
+                alpha(theme::PAPER, 0.84),
+            );
+        }
         if let Some(value) = v {
             self.runtime.set_volume(value);
             if playback.muted {
@@ -2926,7 +3107,30 @@ impl MuranApp {
         }
     }
 
-    fn global_keys(&mut self, ui: &mut Ui) {
+    /// Reserve Space for play/pause when focus is on a non-text control.
+    /// Must run before any widget is built: egui turns a focused button's
+    /// Space into a synthetic click when the widget is created, so consuming
+    /// the event in `global_keys` (after the chrome) would be too late, and
+    /// the focused chrome button would click instead of toggling playback.
+    fn claim_space_playback(&self, ctx: &egui::Context) -> bool {
+        if self.update.is_installing()
+            || self.close_dialog.is_open()
+            || self.pages.any_modal()
+            || self.shortcuts_help.is_open()
+            || self.screen == Screen::Ripples
+        {
+            return false;
+        }
+        if !self.has_listening_target() {
+            return false;
+        }
+        if !keymap::control_has_focus(ctx) {
+            return false;
+        }
+        ctx.input_mut(|input| keymap::take_space_play(input))
+    }
+
+    fn global_keys(&mut self, ui: &mut Ui, space_playback: bool) {
         if self.update.is_installing() || self.close_dialog.is_open() {
             return;
         }
@@ -2948,6 +3152,10 @@ impl MuranApp {
             return;
         }
         if self.screen == Screen::Ripples {
+            return;
+        }
+        if space_playback {
+            self.perform_shortcut(Shortcut::TogglePlay, ui.ctx());
             return;
         }
         if !keymap::key_input_available(ui.ctx(), false) {
@@ -3024,6 +3232,7 @@ impl MuranApp {
                 let target = keymap::volume_target(self.snapshot.playback.volume, step);
                 self.runtime.set_volume(target);
                 self.refresh();
+                self.notice(format!("音量 {}%。", volume_percent(target)));
             }
             Shortcut::ToggleMute => {
                 self.runtime.toggle_mute();
@@ -3188,7 +3397,7 @@ impl MuranApp {
         }
     }
 
-    fn toast(&mut self, ui: &mut Ui, rect: Rect) {
+    fn toast(&mut self, ui: &mut Ui, rect: Rect, banner_visible: bool) {
         let now = Instant::now();
         let Some(toast) = &self.toast else {
             return;
@@ -3197,6 +3406,16 @@ impl MuranApp {
             self.toast = None;
             return;
         }
+        // The toast shares the top-right corner with the update banner and
+        // the room's storage warning. Measure both and move below whatever
+        // is actually on screen this frame.
+        let warning_height = if self.screen == Screen::Room {
+            self.storage_warning_galley(ui.painter(), rect)
+                .map_or(0.0, |(_, galley)| galley.size().y)
+        } else {
+            0.0
+        };
+        let top = toast_top(banner_visible, warning_height);
         let painter = ui.painter();
         let color = if toast.warm {
             theme::PAPER
@@ -3205,7 +3424,7 @@ impl MuranApp {
         };
         let galley = painter.layout(toast.text.clone(), theme::ui(13.0), color, 390.0);
         let size = Vec2::new(galley.size().x + 38.0, galley.size().y + 22.0);
-        let r = Rect::from_min_size(Pos2::new(rect.right() - size.x - 24.0, 80.0), size);
+        let r = Rect::from_min_size(Pos2::new(rect.right() - size.x - 24.0, top), size);
         painter.rect_filled(r, 10.0, Color32::from_rgb(46, 29, 33));
         painter.rect_stroke(
             r,
@@ -3280,6 +3499,24 @@ impl MuranApp {
     }
 }
 
+/// Top edge of the toast: below the update banner and the room's storage
+/// warning when either is on screen. Kept as a pure helper so the stacking
+/// rule is testable without a window.
+fn toast_top(banner_visible: bool, warning_height: f32) -> f32 {
+    let mut top = 80.0_f32;
+    if banner_visible {
+        top = top.max(crate::update::banner_bottom_value() + 10.0);
+    }
+    if warning_height > 0.0 {
+        top = top.max(80.0 + warning_height + 10.0);
+    }
+    top
+}
+
+fn volume_percent(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
 impl eframe::App for MuranApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
@@ -3310,17 +3547,17 @@ impl eframe::App for MuranApp {
         if self.activation.requested() {
             // A later launch of this same native app signals us instead of
             // showing a notice it cannot use to recover a hidden window.
-            // Tauri does the same for a second launch.
             self.restore_main(ctx);
         }
-        let events = self.window_shell.poll(self.window_mode);
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        let events = self.window_shell.poll(self.window_mode, minimized);
         if events.quit {
             self.begin_exit(ctx, ExitTrigger::TrayQuit);
             if self.exiting {
                 return;
             }
         }
-        if events.restore && self.window_mode != WindowMode::Main {
+        if events.restore && (self.window_mode != WindowMode::Main || minimized) {
             self.restore_main(ctx);
         }
         if self.exiting {
@@ -3362,6 +3599,9 @@ impl eframe::App for MuranApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Reserve Space for playback before any widget (including chrome) is
+        // built; the focused button must not also see it as a click.
+        let space_playback = self.claim_space_playback(ui.ctx());
         if self.pinned && self.frames == 0 {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -3482,7 +3722,7 @@ impl eframe::App for MuranApp {
         self.chrome(ui, rect);
         let content = Rect::from_min_max(Pos2::new(0.0, 64.0), rect.max);
         let help_was_open = self.shortcuts_help.is_open();
-        self.global_keys(ui);
+        self.global_keys(ui, space_playback);
         self.sync_scrub();
         // Keep Ripples' own P/Space/Backspace/Delete/digit keys asleep for
         // the frame *in which the sheet closes* as well: its Escape or Enter
@@ -3522,22 +3762,23 @@ impl eframe::App for MuranApp {
             Stroke::new(1.0, alpha(theme::PAPER, 0.13)),
             StrokeKind::Inside,
         );
-        self.toast(ui, rect);
         crate::shortcuts_help::show(ui.ctx(), &mut self.shortcuts_help);
         let installing = self.update.is_installing();
         let modal_open = self.pages.any_modal() || self.shortcuts_help.is_open();
+        let update_view = self.update.view();
+        let banner_visible = !modal_open && update::banner_bottom(&update_view).is_some();
+        self.toast(ui, rect, banner_visible);
         if installing && !modal_open {
             self.update_installing_guard(ui.ctx(), rect);
         }
         if !modal_open {
             let now_ms = self.started.elapsed().as_millis() as u64;
-            let view = self.update.view();
-            let output = update::banner(ui.ctx(), rect, &view);
+            let output = update::banner(ui.ctx(), rect, &update_view);
             match output.action {
                 BannerAction::None => {}
                 BannerAction::Dismiss => self.update.dismiss(),
                 BannerAction::Install => self.update.install_now(),
-                BannerAction::Retry => self.update.check_now(now_ms, true),
+                BannerAction::Retry => self.update.retry(now_ms, true),
             }
             if output.action != BannerAction::None {
                 let now_ms = self.started.elapsed().as_millis() as u64;
@@ -3547,7 +3788,11 @@ impl eframe::App for MuranApp {
             }
         }
         self.capture(ui);
-        if let Some(decision) = close_dialog::show(ui.ctx(), &mut self.close_dialog) {
+        let availability = CloseDialogAvailability {
+            tray_available: self.window_shell.tray_available(),
+            sill_available: self.sill_available(),
+        };
+        if let Some(decision) = close_dialog::show(ui.ctx(), &mut self.close_dialog, availability) {
             self.handle_close_dialog(ui.ctx(), decision);
         }
         let ctx = ui.ctx().clone();
@@ -4226,7 +4471,11 @@ mod background_inbox_tests {
             .toast
             .as_ref()
             .expect("a failed inspection reports safely");
-        assert_eq!(toast.text, "这次没能完成，请检查后稍后再试。");
+        assert_eq!(
+            toast.text,
+            crate::pages::reception_error("延迟超时".into()),
+            "background inspection errors keep the same classified safe copy as the inbox"
+        );
         assert!(!toast.warm);
         assert!(!toast.text.contains("延迟超时"));
         let inbox = app.pages.inbox.as_ref().unwrap();
@@ -5353,6 +5602,86 @@ mod playback_feedback_tests {
             "egui turns Enter into the focused button's own activation"
         );
     }
+
+    #[test]
+    fn space_on_a_focused_button_is_playback_not_a_click() {
+        let ctx = feedback_context();
+        let room = screen(1180.0, 760.0);
+        let button_rect = Rect::from_min_size(Pos2::new(100.0, 200.0), Vec2::new(110.0, 34.0));
+        let mut first = egui::RawInput::default();
+        first.screen_rect = Some(room);
+        let output = ctx.run_ui(first, |ui| {
+            let response = widgets::button(
+                ui,
+                button_rect,
+                "space-focus-probe",
+                "聚焦按钮",
+                ButtonKind::Primary,
+                true,
+            );
+            response.request_focus();
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "the probe must establish keyboard focus"
+        );
+
+        let mut reserved = false;
+        let mut button_activated = false;
+        let mut leftover = Vec::new();
+        let mut input = feedback_input(vec![
+            egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        input.screen_rect = Some(room);
+        let output = ctx.run_ui(input, |ui| {
+            // Mirrors MuranApp::claim_space_playback at the top of ui(): a
+            // focused non-text control is detected before any widget exists.
+            let context = ui.ctx().clone();
+            reserved = keymap::control_has_focus(&context)
+                && context.input_mut(|state| keymap::take_space_play(state));
+            let response = widgets::button(
+                ui,
+                button_rect,
+                "space-focus-probe",
+                "聚焦按钮",
+                ButtonKind::Primary,
+                true,
+            );
+            button_activated = response.clicked();
+            leftover = context.input(|state| state.events.clone());
+        });
+        output.drop_without_applying_deltas();
+        assert!(
+            reserved,
+            "a focused button must not swallow the global Space play/pause key"
+        );
+        assert!(
+            !button_activated,
+            "Space is playback, not a click on the focused button"
+        );
+        assert_eq!(leftover.len(), 1, "only the unrelated M event remains");
+        assert!(matches!(
+            &leftover[0],
+            egui::Event::Key {
+                key: egui::Key::M,
+                ..
+            }
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -6003,5 +6332,111 @@ mod welcome_recovery_tests {
             assert!(frame.texts.iter().any(|text| text == "再试一次"));
             assert!(frame.texts.iter().any(|text| text == "选择另一个文件夹"));
         }
+    }
+
+    #[test]
+    fn calm_empty_saved_folder_gets_its_own_heading_and_keeps_recovery_actions() {
+        let failure = WelcomeFailure::empty_root();
+        assert_eq!(failure.kind, WelcomeFailureKind::EmptyRoot);
+        assert_eq!(failure.heading(), "已选的文件夹里现在没有可播放的音频");
+        for (width, height) in WELCOME_SIZES {
+            let rect = screen(width, height);
+            let ctx = welcome_context();
+            let frame = welcome_frame(&ctx, rect, 0.0, Some(&failure), egui::RawInput::default());
+            assert_eq!(frame.action, None);
+            for wanted in [
+                "已选的文件夹里现在没有可播放的音频",
+                "重新扫描、选择另一个文件夹，或先浏览开放古典都可以。",
+                "再试一次",
+                "选择另一个文件夹",
+                "浏览开放古典",
+            ] {
+                assert!(
+                    frame.texts.iter().any(|text| text == wanted),
+                    "{width}x{height}: missing painted text {wanted}: {:?}",
+                    frame.texts
+                );
+            }
+            assert_eq!(
+                frame.probe.heading.as_deref(),
+                Some("已选的文件夹里现在没有可播放的音频")
+            );
+            assert!(
+                !frame
+                    .texts
+                    .iter()
+                    .any(|text| text == "上次的文件夹现在打不开"),
+                "{width}x{height}: an empty saved folder is not an error opening it"
+            );
+            let panel = frame.probe.panel.expect("calm empty panel");
+            assert!(rect.contains_rect(panel));
+            assert!(panel.contains_rect(frame.probe.retry.expect("retry hit rect")));
+            assert!(frame.probe.retry.is_some());
+            assert!(panel.bottom() <= frame.probe.choose.top() - 8.0);
+            assert!(rect.contains_rect(frame.probe.choose));
+            assert!(rect.contains_rect(frame.probe.scores));
+        }
+    }
+
+    #[test]
+    fn calm_empty_gate_needs_a_saved_root_no_works_and_no_error() {
+        // Saved folder, no library yet (empty scan) or an empty library.
+        assert!(calm_empty_root_is_welcome(Some("D:\\音乐"), None, None));
+        assert!(calm_empty_root_is_welcome(
+            Some("D:\\音乐"),
+            Some(false),
+            None
+        ));
+        // Unselected folder, playable works, or an existing runtime error:
+        // those states own the welcome page themselves.
+        assert!(!calm_empty_root_is_welcome(None, None, None));
+        assert!(!calm_empty_root_is_welcome(
+            Some("D:\\音乐"),
+            Some(true),
+            None
+        ));
+        assert!(!calm_empty_root_is_welcome(
+            Some("D:\\音乐"),
+            None,
+            Some("上次的文件夹现在打不开")
+        ));
+        assert!(!calm_empty_root_is_welcome(None, Some(false), None));
+    }
+
+    #[test]
+    fn retrying_a_calm_empty_saved_root_does_not_turn_it_into_an_open_error() {
+        let no_audio = crate::backend::library::NO_AUDIO_MESSAGE;
+        assert!(retry_empty_root_stays_calm(true, no_audio));
+        // The same runtime message is still an error when the user explicitly
+        // chose an empty folder: that path never starts from the calm block.
+        assert!(!retry_empty_root_stays_calm(false, no_audio));
+        // A real rescan failure on the calm page keeps its error block.
+        assert!(!retry_empty_root_stays_calm(true, "拒绝访问"));
+    }
+}
+
+#[cfg(test)]
+mod shell_helper_tests {
+    use super::*;
+
+    #[test]
+    fn toast_starts_below_whatever_banner_and_warning_are_painted() {
+        assert_eq!(toast_top(false, 0.0), 80.0);
+        assert_eq!(toast_top(true, 0.0), 135.0);
+        assert_eq!(toast_top(false, 40.0), 130.0);
+        assert_eq!(toast_top(true, 40.0), 135.0);
+        assert_eq!(toast_top(false, 100.0), 190.0);
+        assert_eq!(toast_top(true, 100.0), 190.0);
+    }
+
+    #[test]
+    fn volume_percent_clamps_and_rounds_to_whole_percent() {
+        assert_eq!(volume_percent(0.0), 0);
+        assert_eq!(volume_percent(0.254), 25);
+        assert_eq!(volume_percent(0.256), 26);
+        assert_eq!(volume_percent(0.5), 50);
+        assert_eq!(volume_percent(1.0), 100);
+        assert_eq!(volume_percent(1.4), 100);
+        assert_eq!(volume_percent(-0.2), 0);
     }
 }

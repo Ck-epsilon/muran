@@ -1,9 +1,10 @@
-//! Native update banner. It mirrors the legacy web banner: a one-line,
-//! top-centre notice at y=82 px, separate from the window chrome, with the
-//! same copy, progress bar and action order. The banner is a pure projection:
-//! it returns the action the user chose, never changes controller state.
+//! Native update banner: a one-line, top-centre notice at y=82 px, separate
+//! from the window chrome, with the action copy, progress bar and action
+//! order. The banner is a pure projection: it returns the action the user
+//! chose, never changes controller state.
 
 use super::controller::{FailureStage, Phase, UpdateView};
+use super::UpdateFailure;
 use crate::theme::{self, alpha};
 use crate::widgets::{self, ButtonKind};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2};
@@ -108,16 +109,47 @@ fn plan(view: &UpdateView) -> Option<Plan> {
             attention: false,
         },
         Phase::Failed { stage, version, .. } => {
-            let (title, detail) = match stage {
-                FailureStage::Check => ("暂时无法检查更新".to_owned(), "网络不可用不影响聆听。"),
-                FailureStage::Download => (
-                    match version {
-                        Some(version) => format!("新版本 {version} 下载未完成"),
-                        None => "新版本下载未完成".to_owned(),
-                    },
+            let download_title = match version {
+                Some(version) => format!("新版本 {version} 下载未完成"),
+                None => "新版本下载未完成".to_owned(),
+            };
+            // The stage says what was interrupted; the reason says why. Only
+            // reachable, user-actionable facts appear here (no paths, no
+            // internal error strings).
+            let (title, detail): (String, &'static str) = match (stage, view.failure) {
+                (FailureStage::Check, None | Some(UpdateFailure::Network)) => (
+                    "暂时无法检查更新".to_owned(),
+                    "网络不可用不影响聆听。",
+                ),
+                (FailureStage::Check, Some(_)) => (
+                    "暂时无法检查更新".to_owned(),
+                    "更新源没有返回可用的版本信息，当前版本不受影响，稍后再试。",
+                ),
+                (FailureStage::Download, Some(UpdateFailure::Network)) => (
+                    download_title,
+                    "下载时网络中断了，当前版本不受影响，稍后再试。",
+                ),
+                (FailureStage::Download, Some(UpdateFailure::Verify)) => (
+                    download_title,
+                    "下载的文件没有通过校验，已丢弃；当前版本不受影响。",
+                ),
+                (FailureStage::Download, Some(UpdateFailure::Disk)) => (
+                    download_title,
+                    "无法写入更新文件，请检查磁盘空间或权限后重试。",
+                ),
+                (FailureStage::Download, _) => (
+                    download_title,
                     "当前版本不受影响，稍后再试。",
                 ),
-                FailureStage::Install => (
+                (FailureStage::Install, Some(UpdateFailure::Verify)) => (
+                    "新版本没有安装成功".to_owned(),
+                    "安装前的校验没有通过，已停止安装；当前版本仍然保留。",
+                ),
+                (FailureStage::Install, Some(UpdateFailure::Installer)) if view.reinstall => (
+                    "新版本没有安装成功".to_owned(),
+                    "安装程序没有启动成功，当前版本仍然保留；点「重试」只重新启动安装，不会重新下载。",
+                ),
+                (FailureStage::Install, _) => (
                     "新版本没有安装成功".to_owned(),
                     "当前版本仍然保留，请稍后再试。",
                 ),
@@ -134,6 +166,17 @@ fn plan(view: &UpdateView) -> Option<Plan> {
         }
     };
     Some(plan)
+}
+
+/// The banner's bottom edge when it is actually painted this frame. The app
+/// uses this to keep toasts below the banner; a hidden banner reserves no
+/// space.
+pub(crate) fn banner_bottom(view: &UpdateView) -> Option<f32> {
+    (view.visible && !matches!(view.phase, Phase::Idle)).then_some(BANNER_TOP + BANNER_HEIGHT)
+}
+
+pub(crate) fn banner_bottom_value() -> f32 {
+    BANNER_TOP + BANNER_HEIGHT
 }
 
 fn text_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
@@ -370,7 +413,37 @@ mod tests {
             phase,
             visible: true,
             enabled: true,
+            failure: None,
+            reinstall: false,
         }
+    }
+
+    fn failed(
+        stage: FailureStage,
+        version: Option<&str>,
+        failure: Option<UpdateFailure>,
+        reinstall: bool,
+    ) -> UpdateView {
+        UpdateView {
+            phase: Phase::Failed {
+                stage,
+                version: version.map(str::to_owned),
+                manual: true,
+            },
+            visible: true,
+            enabled: true,
+            failure,
+            reinstall,
+        }
+    }
+
+    fn failed_copy(view: &UpdateView) -> (String, &'static str) {
+        let plan = plan(view).expect("a failed phase always has a plan");
+        (
+            plan.title,
+            plan.detail
+                .expect("failure plans always explain themselves"),
+        )
     }
 
     fn visible_phases() -> Vec<Phase> {
@@ -658,5 +731,101 @@ mod tests {
             click(&ctx, &view_failed, 860.0, 620.0, dismiss_center(rect)).action,
             BannerAction::Dismiss
         );
+    }
+
+    #[test]
+    fn failure_copy_distinguishes_network_checksum_manifest_disk_and_installer() {
+        // Check: offline keeps the calm line; a bad manifest says the source
+        // did not return usable version data.
+        let (_, offline) = failed_copy(&failed(FailureStage::Check, None, None, false));
+        assert!(offline.contains("网络不可用不影响聆听"));
+        let (_, network) = failed_copy(&failed(
+            FailureStage::Check,
+            None,
+            Some(UpdateFailure::Network),
+            false,
+        ));
+        assert_eq!(network, offline);
+        let (_, manifest) = failed_copy(&failed(
+            FailureStage::Check,
+            None,
+            Some(UpdateFailure::Manifest),
+            false,
+        ));
+        assert!(manifest.contains("更新源没有返回可用的版本信息"));
+        assert_ne!(manifest, offline);
+
+        // Download: each cause gets its own sentence, and none leaks a path
+        // or an internal identifier.
+        let download = |failure: Option<UpdateFailure>| {
+            failed_copy(&failed(
+                FailureStage::Download,
+                Some("1.21.0"),
+                failure,
+                false,
+            ))
+        };
+        let (title, network) = download(Some(UpdateFailure::Network));
+        assert_eq!(title, "新版本 1.21.0 下载未完成");
+        assert!(network.contains("下载时网络中断了"));
+        let (_, verify) = download(Some(UpdateFailure::Verify));
+        assert!(verify.contains("没有通过校验"));
+        let (_, disk) = download(Some(UpdateFailure::Disk));
+        assert!(disk.contains("无法写入更新文件"));
+        let (_, fallback) = download(Some(UpdateFailure::Manifest));
+        assert!(fallback.contains("当前版本不受影响"));
+        for (_, detail) in [
+            download(Some(UpdateFailure::Network)),
+            download(Some(UpdateFailure::Verify)),
+            download(Some(UpdateFailure::Disk)),
+            download(Some(UpdateFailure::Manifest)),
+        ] {
+            assert!(!detail.contains("staging") && !detail.contains("setup.exe"));
+            assert!(!detail.contains('/') && !detail.contains('\\'));
+        }
+        assert_ne!(network, verify);
+        assert_ne!(verify, disk);
+
+        // Install: a retained installer says retry only relaunches it; a
+        // drained failure does not make that promise.
+        let (_, relaunch) = failed_copy(&failed(
+            FailureStage::Install,
+            Some("1.21.0"),
+            Some(UpdateFailure::Installer),
+            true,
+        ));
+        assert!(relaunch.contains("不会重新下载"));
+        let (_, launch_no_installer) = failed_copy(&failed(
+            FailureStage::Install,
+            Some("1.21.0"),
+            Some(UpdateFailure::Installer),
+            false,
+        ));
+        assert!(!launch_no_installer.contains("不会重新下载"));
+        assert!(launch_no_installer.contains("当前版本仍然保留"));
+        let (_, verify_install) = failed_copy(&failed(
+            FailureStage::Install,
+            Some("1.21.0"),
+            Some(UpdateFailure::Verify),
+            false,
+        ));
+        assert!(verify_install.contains("安装前的校验没有通过"));
+        assert_ne!(relaunch, verify_install);
+    }
+
+    #[test]
+    fn banner_bottom_matches_what_is_actually_painted() {
+        let visible = view(Phase::Failed {
+            stage: FailureStage::Check,
+            version: None,
+            manual: true,
+        });
+        assert_eq!(banner_bottom(&visible), Some(BANNER_TOP + BANNER_HEIGHT));
+        let mut hidden = visible;
+        hidden.visible = false;
+        assert_eq!(banner_bottom(&hidden), None);
+        let idle = view(Phase::Idle);
+        assert_eq!(banner_bottom(&idle), None);
+        assert_eq!(banner_bottom_value(), BANNER_TOP + BANNER_HEIGHT);
     }
 }

@@ -20,11 +20,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// while still leaving generous room for real page fragments.
 pub(crate) const MAX_FORMAT_BYTES: usize = 1024 * 1024;
 
-/// The four text slots `Transfer.tsx::droppedText` reads, in that order.
+/// The four text slots the transfer drop handler reads, in that order.
 ///
 /// `seen` records whether at least one format was offered, even when its data
-/// could not be read. Tauri distinguishes "the type can carry a link" (show
-/// the drop overlay and try to inspect) from "the type was not offered".
+/// could not be read. Distinguish "the type can carry a link" (show the drop
+/// overlay and try to inspect) from "the type was not offered".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DroppedText {
     pub(crate) seen: bool,
@@ -35,8 +35,8 @@ pub(crate) struct DroppedText {
 }
 
 impl DroppedText {
-    /// Mirrors `[uri-list, DownloadURL, plain, html].filter(Boolean).join("\n")`
-    /// from the old Tauri window drop handler.
+    /// Joins the non-empty slots in the same order the native drop handler
+    /// consumes them.
     pub(crate) fn joined(&self) -> String {
         let values = [
             self.uri_list.as_deref(),
@@ -1160,7 +1160,7 @@ mod win {
                 assert!(!text.joined().contains("evil.test"));
                 assert!(!text.joined().contains("SourceURL"));
                 eprintln!(
-                    "[ole-integration] registered text/uri-list + DownloadURL + CF_UNICODETEXT + real CF_HTML fragment decoded in Tauri order; SourceURL metadata not exposed"
+                    "[ole-integration] registered text/uri-list + DownloadURL + CF_UNICODETEXT + real CF_HTML fragment decoded in drop order; SourceURL metadata not exposed"
                 );
             }
 

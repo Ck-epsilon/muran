@@ -6,7 +6,8 @@
 
 use super::verify::{decode_public_key, decode_signature_b64, verify_reader};
 use super::{
-    EventSink, PreparedUpdate, UpdateConfig, UpdateEvent, STAGED_INSTALLER_NAME, STAGING_PREFIX,
+    EventSink, PreparedUpdate, UpdateConfig, UpdateEvent, UpdateFailure, STAGED_INSTALLER_NAME,
+    STAGING_PREFIX,
 };
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -130,24 +131,24 @@ pub(crate) fn install_prepared(
 ) -> Result<(), InstallError> {
     let version_label = prepared.version.to_string();
     if cancel.load(Ordering::SeqCst) {
-        return install_failed(job, &version_label, sink, InstallError::Cancelled);
+        return install_failed(job, &version_label, sink, InstallError::Cancelled, None);
     }
 
     let plan = match plan_installer(&prepared, config.staging_root(), parent_pid) {
         Ok(plan) => plan,
         Err(error) => {
-            return install_failed(job, &version_label, sink, error);
+            return install_failed(job, &version_label, sink, error, None);
         }
     };
     if cancel.load(Ordering::SeqCst) {
-        return install_failed(job, &version_label, sink, InstallError::Cancelled);
+        return install_failed(job, &version_label, sink, InstallError::Cancelled, None);
     }
     // Do not close this handle before `spawn` has opened the image. On
     // Windows, sharing only read denies another writer/delete/rename while
     // the signature check reads the same file object that CreateProcess gets.
     let mut installer_file = match open_verification_handle(&plan.program) {
         Ok(file) => file,
-        Err(error) => return install_failed(job, &version_label, sink, error),
+        Err(error) => return install_failed(job, &version_label, sink, error, None),
     };
     let verified = (|| {
         let key = decode_public_key(config.public_key_text())?;
@@ -156,11 +157,11 @@ pub(crate) fn install_prepared(
     })();
     if verified.is_err() {
         drop(installer_file);
-        return install_failed(job, &version_label, sink, InstallError::Verify);
+        return install_failed(job, &version_label, sink, InstallError::Verify, None);
     }
     if cancel.load(Ordering::SeqCst) {
         drop(installer_file);
-        return install_failed(job, &version_label, sink, InstallError::Cancelled);
+        return install_failed(job, &version_label, sink, InstallError::Cancelled, None);
     }
     let launch_result = launcher.launch(&plan);
     drop(installer_file);
@@ -171,7 +172,13 @@ pub(crate) fn install_prepared(
             sink.send(UpdateEvent::InstallSpawned { job });
             Ok(())
         }
-        Err(_message) => install_failed(job, &version_label, sink, InstallError::Launch),
+        Err(_message) => install_failed(
+            job,
+            &version_label,
+            sink,
+            InstallError::Launch,
+            Some(prepared),
+        ),
     }
 }
 
@@ -192,10 +199,19 @@ fn install_failed(
     version: &str,
     sink: &EventSink,
     error: InstallError,
+    prepared: Option<PreparedUpdate>,
 ) -> Result<(), InstallError> {
+    let failure = match error {
+        InstallError::Verify => UpdateFailure::Verify,
+        InstallError::InvalidPlan | InstallError::Cancelled | InstallError::Launch => {
+            UpdateFailure::Installer
+        }
+    };
     sink.send(UpdateEvent::InstallFailed {
         job,
         version: version.to_owned(),
+        failure,
+        prepared,
     });
     Err(error)
 }
@@ -302,12 +318,24 @@ mod tests {
         }
     }
 
-    fn assert_single_install_failed(events: &[UpdateEvent], expected_version: &str) {
+    fn assert_single_install_failed(
+        events: &[UpdateEvent],
+        expected_version: &str,
+        expected_failure: UpdateFailure,
+        expect_prepared: bool,
+    ) {
         assert_eq!(events.len(), 1, "one terminal event expected");
         match &events[0] {
-            UpdateEvent::InstallFailed { job, version } => {
+            UpdateEvent::InstallFailed {
+                job,
+                version,
+                failure,
+                prepared,
+            } => {
                 assert_eq!(*job, 7);
                 assert_eq!(version, expected_version);
+                assert_eq!(*failure, expected_failure);
+                assert_eq!(prepared.is_some(), expect_prepared);
             }
             _ => panic!("expected InstallFailed"),
         }
@@ -390,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_failure_emits_install_failed_and_cleans_its_directory() {
+    fn launch_failure_emits_install_failed_and_keeps_the_installer_for_retry() {
         let harness = Harness::new();
         let prepared = harness.prepared();
         let dir = prepared.dir.path().to_path_buf();
@@ -408,9 +436,66 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, InstallError::Launch);
         assert_eq!(launcher.plans().len(), 1);
-        assert_single_install_failed(&harness.drain(), "1.21.0");
+        let events = harness.drain();
+        assert_single_install_failed(&events, "1.21.0", UpdateFailure::Installer, true);
+        assert!(
+            dir.is_dir(),
+            "a launch failure keeps the verified installer for retry"
+        );
+        // Only dropping the retained update cleans its private directory.
+        drop(events);
         assert!(!dir.exists());
         assert!(harness.staging_entries().is_empty());
+    }
+
+    #[test]
+    fn a_retained_installer_relaunches_without_downloading_again() {
+        let harness = Harness::new();
+        let prepared = harness.prepared();
+        let dir = prepared.dir.path().to_path_buf();
+        let cancel = AtomicBool::new(false);
+        let failing = FakeLauncher::failing();
+        let error = install_prepared(
+            7,
+            prepared,
+            &harness.config,
+            4321,
+            &cancel,
+            &failing,
+            &harness.sink,
+        )
+        .unwrap_err();
+        assert_eq!(error, InstallError::Launch);
+        let retained = match harness.drain().into_iter().next() {
+            Some(UpdateEvent::InstallFailed {
+                failure: UpdateFailure::Installer,
+                prepared: Some(prepared),
+                ..
+            }) => prepared,
+            _ => panic!("launch failure must retain the verified installer"),
+        };
+        assert!(dir.is_dir());
+        // The retry re-verifies and launches the same on-disk installer; no
+        // download or check job is involved in this path.
+        let ok = FakeLauncher::ok();
+        install_prepared(
+            8,
+            retained,
+            &harness.config,
+            4321,
+            &cancel,
+            &ok,
+            &harness.sink,
+        )
+        .unwrap();
+        assert_eq!(ok.plans().len(), 1);
+        let second = harness.drain();
+        assert!(matches!(
+            second.first(),
+            Some(UpdateEvent::InstallSpawned { job: 8 })
+        ));
+        assert!(dir.join(STAGED_INSTALLER_NAME).is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -435,7 +520,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, InstallError::Verify);
         assert!(launcher.plans().is_empty());
-        assert_single_install_failed(&harness.drain(), "1.21.0");
+        assert_single_install_failed(&harness.drain(), "1.21.0", UpdateFailure::Verify, false);
         assert!(!dir.exists());
         assert!(harness.staging_entries().is_empty());
     }
@@ -458,7 +543,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, InstallError::Verify);
         assert!(launcher.plans().is_empty());
-        assert_single_install_failed(&harness.drain(), "1.22.0");
+        assert_single_install_failed(&harness.drain(), "1.22.0", UpdateFailure::Verify, false);
     }
 
     #[test]
@@ -482,7 +567,7 @@ mod tests {
         assert!(launcher.plans().is_empty());
         // The controller is already in `Installing` when it hands the
         // prepared file to this job; silence would leave it stuck there.
-        assert_single_install_failed(&harness.drain(), "1.21.0");
+        assert_single_install_failed(&harness.drain(), "1.21.0", UpdateFailure::Installer, false);
         assert!(!dir.exists());
         assert!(harness.staging_entries().is_empty());
     }

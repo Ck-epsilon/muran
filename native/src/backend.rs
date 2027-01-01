@@ -1,36 +1,22 @@
-//! The production listening backend, shared file-for-file with the legacy
-//! shell. Only its change notifications are abstracted; playback, scanning,
-//! downloads, checksums, subtitles, preferences and deletion are the exact
-//! same Rust implementations and the same on-disk state format.
+//! The native listening backend. Playback, scanning, downloads, checksums,
+//! subtitles, preferences and deletion all live directly in this crate; the
+//! UI receives change notifications through [`events::AppEvents`].
 
-#[path = "../src-tauri/src/audio.rs"]
 pub mod audio;
-#[path = "../src-tauri/src/classical.rs"]
 pub mod classical;
-#[path = "../src-tauri/src/download.rs"]
 pub mod download;
-#[path = "../src-tauri/src/events.rs"]
 pub mod events;
-#[path = "../src-tauri/src/identity.rs"]
 pub mod identity;
-#[path = "../src-tauri/src/library.rs"]
 pub mod library;
-#[path = "../src-tauri/src/model.rs"]
 pub mod model;
-#[path = "../src-tauri/src/moments.rs"]
 pub mod moments;
-#[path = "../src-tauri/src/organize.rs"]
 pub mod organize;
-#[path = "../src-tauri/src/prefs.rs"]
 pub mod prefs;
-#[path = "../src-tauri/src/runtime.rs"]
 pub mod runtime;
-#[path = "../src-tauri/src/subtitles.rs"]
 pub mod subtitles;
 
 use crate::backend::classical::ClassicalProgress;
 use crate::backend::model::{PlaybackView, Snapshot};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Wake the native event loop when a background worker makes the visible
@@ -53,10 +39,9 @@ impl NativeEvents {
 }
 
 fn playback_event_changes(last: &mut Option<Vec<u8>>, view: &PlaybackView) -> bool {
-    // PlaybackView deliberately has no equality contract in the shared
-    // backend. Its serialized form is a deterministic, exact snapshot of
-    // every field that can affect the native UI, without changing that
-    // shared type or its public behaviour.
+    // PlaybackView deliberately has no equality contract. Its serialized form
+    // is a deterministic, exact snapshot of every field that can affect the
+    // native UI, without changing the type or its public behaviour.
     let Ok(encoded) = serde_json::to_vec(view) else {
         return true;
     };
@@ -86,10 +71,6 @@ impl events::AppEvents for NativeEvents {
 
     fn classical_progress_changed(&self, _progress: &ClassicalProgress) {
         self.context.request_repaint();
-    }
-
-    fn allow_artwork_root(&self, _root: &Path) {
-        // No asset protocol: the renderer reads the sleeve directly.
     }
 }
 

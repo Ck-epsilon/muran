@@ -153,7 +153,7 @@ mod tests {
     }
 
     fn valid_url() -> &'static str {
-        "https://github.com/Ck-epsilon/muran/releases/download/native-v1.21.0/Muran-Native_1.21.0_x64-setup.exe"
+        "https://github.com/Ck-epsilon/aura-muran/releases/download/native-v1.21.0/Muran-Native_1.21.0_x64-setup.exe"
     }
 
     fn parse(value: &serde_json::Value) -> Result<Manifest, ManifestError> {
@@ -173,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_tauri_shape_yields_the_exact_native_candidate() {
+    fn standard_manifest_shape_yields_the_exact_native_candidate() {
         let manifest = valid_manifest();
         let candidate = manifest
             .candidate_for(&current(), false)
